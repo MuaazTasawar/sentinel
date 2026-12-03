@@ -88,17 +88,30 @@ jobs:
       - run: cargo build --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
 
-  # NOT a gate yet. Cargo.toml declares rust-version = 1.87; this checks that a
-  # 1.87 toolchain can really build the workspace (a dependency may need newer).
+  # NOT a gate yet. Cargo.toml declares rust-version = 1.88; this checks that a
+  # 1.88 toolchain can really build the workspace (a dependency may need newer).
   # If it fails, either raise `rust-version` or pin the dependency.
+  # rust-toolchain.toml pins `stable`, and rustup prefers a toolchain file in the
+  # directory over the default the action installs, so before phase 24 this job
+  # very probably built with stable and never tested 1.87 (which cannot build the
+  # locked dependencies). RUSTUP_TOOLCHAIN overrides the file, and the "Which
+  # compiler" step fails the job unless rustc really is 1.88.
   msrv:
-    name: minimum Rust version 1.87 (non-blocking)
+    name: minimum Rust version 1.88 (non-blocking)
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.88"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.87
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: Which compiler is this job using?
+        run: |
+          rustc --version
+          cargo --version
+          rustup show active-toolchain
+          rustc --version | grep -q '^rustc 1\.88\.' || { echo "expected rustc 1.88.x"; exit 1; }
       - uses: Swatinem/rust-cache@v2
       - name: Install PC/SC development files (Linux)
         run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
