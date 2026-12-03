@@ -2,7 +2,7 @@ use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::middleware::mtls::ClientIdentity;
 
@@ -36,21 +36,84 @@ async fn require_audit_healthy(state: &AppState) -> Result<(), AppError> {
     }
 }
 
+/// A write that takes at least this long to commit and apply is logged as slow
+/// even when it succeeds, so a disk or a peer that is dragging shows up long
+/// before it turns into a timeout.
+const SLOW_COMMIT: Duration = Duration::from_secs(1);
+
 /// Proposes `command` and returns only once a **majority of the cluster has
 /// committed it** and this node's state machine has applied it. Handlers never
 /// write storage themselves, so a 2xx from here means the change is durable on
 /// a majority, not just accepted by a leader that might be about to lose its
 /// majority.
+///
+/// A 504 can come from two different places, and the client sees the same
+/// answer for both, so each one is logged with what it was waiting for:
+/// `stage = "raft"` (the cluster did not commit the entry in time) or the
+/// apply wait (the entry committed but this node's state machine did not
+/// report it applied in time, or has stopped).
 async fn commit(state: &AppState, command: Command) -> Result<(), AppError> {
-    let index = state
+    let started = Instant::now();
+    let index = match state
         .raft
         .propose_and_wait(command.encode(), state.commit_timeout)
-        .await?;
+        .await
+    {
+        Ok(index) => index,
+        Err(e) => {
+            if matches!(e, sentinel_consensus::ConsensusError::CommitTimeout) {
+                tracing::error!(
+                    stage = "raft",
+                    elapsed_ms = started.elapsed().as_millis(),
+                    timeout_ms = state.commit_timeout.as_millis(),
+                    "a write timed out waiting for the cluster to commit it"
+                );
+            }
+            return Err(e.into());
+        }
+    };
+    let raft_took = started.elapsed();
 
     let mut applied = state.applied.clone();
-    match tokio::time::timeout(state.commit_timeout, applied.wait_for(|&v| v >= index)).await {
-        Ok(Ok(_)) => Ok(()),
-        _ => Err(AppError::CommitTimeout),
+    // The guard `wait_for` returns is dropped at once (it would otherwise keep
+    // `applied` borrowed, and a held watch guard can block the sender).
+    let outcome = tokio::time::timeout(state.commit_timeout, applied.wait_for(|&v| v >= index))
+        .await
+        .map(|waited| waited.map(|_| ()));
+    let total = started.elapsed();
+    match outcome {
+        Ok(Ok(_)) => {
+            if total >= SLOW_COMMIT {
+                tracing::warn!(
+                    index,
+                    raft_ms = raft_took.as_millis(),
+                    apply_ms = (total - raft_took).as_millis(),
+                    "a write was slow to commit and apply"
+                );
+            }
+            Ok(())
+        }
+        Ok(Err(_)) => {
+            tracing::error!(
+                stage = "apply",
+                index,
+                raft_ms = raft_took.as_millis(),
+                "the state machine has stopped, so a committed write cannot be applied"
+            );
+            Err(AppError::CommitTimeout)
+        }
+        Err(_) => {
+            tracing::error!(
+                stage = "apply",
+                index,
+                applied_index = *applied.borrow(),
+                raft_ms = raft_took.as_millis(),
+                apply_ms = (total - raft_took).as_millis(),
+                timeout_ms = state.commit_timeout.as_millis(),
+                "a write committed but this node did not apply it in time"
+            );
+            Err(AppError::CommitTimeout)
+        }
     }
 }
 
