@@ -113,6 +113,21 @@ pub mod test_support {
         AnomalyDetector::new(std::time::Duration::from_secs(3600), 20, 3.0)
     }
 
+    /// Sends the tests' `tracing` output to the test harness, so that a test
+    /// which fails (for example with a 504) prints the commit diagnostics
+    /// instead of leaving only the status code. Safe to call from every test.
+    fn init_test_logging() {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .try_init();
+        });
+    }
+
     /// Builds a `AppState` backed by a real Raft actor and the real apply
     /// loop, in a fresh temp dir. By default it is a single-node cluster
     /// (which commits instantly) with a 5 s commit timeout.
@@ -124,6 +139,7 @@ pub mod test_support {
         transport: Arc<dyn sentinel_consensus::Transport>,
         commit_timeout: Duration,
     ) -> (AppState, tempfile::TempDir) {
+        init_test_logging();
         let dir = tempfile::tempdir().unwrap();
         let storage: Arc<dyn Storage> =
             Arc::new(SledStorage::open(dir.path().to_str().unwrap()).unwrap());
