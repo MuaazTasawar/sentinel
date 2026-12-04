@@ -88,18 +88,21 @@ jobs:
       - run: cargo build --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
 
-  # NOT a gate yet. Cargo.toml declares rust-version = 1.88; this checks that a
-  # 1.88 toolchain can really build the workspace (a dependency may need newer).
-  # If it fails, either raise `rust-version` or pin the dependency.
+  # A gate since phase 27 (it was non-blocking, `continue-on-error`, in phases 24
+  # to 26). Cargo.toml declares rust-version = 1.88 and every crate inherits it;
+  # this checks that a 1.88 toolchain really builds the workspace, which catches a
+  # dependency update that silently needs a newer compiler. If it fails, either
+  # raise `rust-version` (and say why in the README) or pin the dependency.
   # rust-toolchain.toml pins `stable`, and rustup prefers a toolchain file in the
   # directory over the default the action installs, so before phase 24 this job
   # very probably built with stable and never tested 1.87 (which cannot build the
   # locked dependencies). RUSTUP_TOOLCHAIN overrides the file, and the "Which
   # compiler" step fails the job unless rustc really is 1.88.
+  # A red result only blocks a merge if the repository rules require this check by
+  # its name ("minimum Rust version 1.88"); that is a GitHub setting, not code.
   msrv:
-    name: minimum Rust version 1.88 (non-blocking)
+    name: minimum Rust version 1.88
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: "1.88"

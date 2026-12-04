@@ -87,7 +87,7 @@ Everything below is implemented, tested, and — for the cluster behaviour — e
 | Rolling z-score anomaly detector (counts **successful reads only**) | ✅ | 18 detector tests, the 404-flood test and a lone-read-after-idle regression test |
 | Web dashboard (`/`, `/api/status`) | ✅ | Router tests; served over mTLS |
 | Deterministic simulator: **replication, crashes, loss, duplication** + 4 safety checkers | ✅ | 31 sim tests incl. 200 random fault schedules |
-| CI on **Linux and Windows**, with a **rustfmt gate** and clippy `-D warnings` | ✅ | `.github/workflows/ci.yml` |
+| CI on **Linux and Windows**, with a **rustfmt gate**, clippy `-D warnings` and an **MSRV (1.88) gate** | ✅ | `.github/workflows/ci.yml` |
 | **Dependency audit** (RustSec) on every lockfile change and daily | ✅ | `.github/workflows/audit.yml`; accepted advisories are listed with reasons in `.cargo/audit.toml` |
 | CLI survives a closed pipe (`sentinel-cli ... \| head`) with unchanged exit codes | ✅ | Unit tests + an integration test that runs the real binary with a reader-less stdout |
 | **YubiKey PIV decryption on real hardware** | ⚠️ **Unverified, probably wrong** | Never run on a device; see [§13](#13-known-limitations--findings) |
@@ -847,7 +847,7 @@ A fully commented example is in [`.env.toml.example`](.env.toml.example).
 
 ### 10.1 Prerequisites
 
-Rust 1.88 or newer (edition 2024; `rust-toolchain.toml` selects `stable`). A CI job checks that 1.88 really builds the workspace; it is non-blocking until it has been seen green. The minimum was 1.87 until phase 24: the locked dependencies (`time` 0.3.55 and the `icu_*` 2.3 crates, among others) need 1.88, and an earlier version of that CI job did not test what its name said (see the comment above the `msrv` job in `ci.yml`). Until phase 26 no crate inherited the workspace's `rust-version`, so cargo enforced nothing for this workspace; now all nine crates declare 1.88 and an older compiler is refused up front, with a list of the packages that need a newer one. No `openssl` is needed: the CLI creates the PKI.
+Rust 1.88 or newer (edition 2024; `rust-toolchain.toml` selects `stable`). A CI job (`msrv`) checks that 1.88 really builds the workspace; it was non-blocking in phases 24 to 26 and has been a gate since phase 27. The minimum was 1.87 until phase 24: the locked dependencies (`time` 0.3.55 and the `icu_*` 2.3 crates, among others) need 1.88, and an earlier version of that CI job did not test what its name said (see the comment above the `msrv` job in `ci.yml`). Until phase 26 no crate inherited the workspace's `rust-version`, so cargo enforced nothing for this workspace; now all nine crates declare 1.88 and an older compiler is refused up front, with a list of the packages that need a newer one. No `openssl` is needed: the CLI creates the PKI.
 
 **Linux only, for building and running `sentinel-cli`:** its (unverified) YubiKey support links the PC/SC smart-card library, so install `pkg-config` and `libpcsclite-dev` to build (`sudo apt install pkg-config libpcsclite-dev` on Debian/Ubuntu; `pcsc-lite-devel` on Fedora; `pcsclite` on Arch) and `libpcsclite1` to run it. **`sentinel-node` does not need it**: build it alone with `cargo build -p sentinel-node` on a machine with no smart-card stack. Windows needs nothing extra (it uses the built-in smart-card API). macOS is untested.
 
@@ -1245,8 +1245,8 @@ sentinel/
 ├── rust-toolchain.toml
 ├── .env.toml.example             # every setting, commented
 ├── .github/workflows/
-│   ├── ci.yml                    # Linux + Windows build/test, rustfmt and clippy gates, server-has-no-PC/SC guard;
-│   │                             # non-blocking: macOS, MSRV 1.88, 45 s fuzz smoke,
+│   ├── ci.yml                    # Linux + Windows build/test, MSRV 1.88 check, rustfmt and clippy gates, server-has-no-PC/SC guard;
+│   │                             # non-blocking: macOS, 45 s fuzz smoke,
 │   │                             # real 3-node cluster scenarios on Windows (§11.6)
 │   ├── audit.yml                 # cargo audit: on dependency changes and daily
 │   └── scheduled.yml             # weekly: 10-minute-per-target fuzzing
