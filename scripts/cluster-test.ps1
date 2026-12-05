@@ -397,6 +397,9 @@ function Get-NodeLogText([int]$i) {
 # ---------------------------------------------------------------- talking to a node
 function Invoke-Sentinel([int]$Node, [string]$Method, [string]$Path, [string]$Identity = 'alice-admin',
                          $Body = $null, [string]$ContentType = 'application/octet-stream', [int]$TimeoutMs = 4000) {
+    # A node number that is not in the cluster (0 means "no leader found") is answered like an unreachable node.
+    # Without this, strict mode turns $script:Nodes[0].Port into an exception.
+    if (-not $script:Nodes.ContainsKey($Node)) { return @{ Status = 0; Body = ''; Error = "no such node: $Node" } }
     $url = 'https://127.0.0.1:{0}{1}' -f $script:Nodes[$Node].Port, $Path
     $bytes = $null
     if ($null -ne $Body) { $bytes = [Text.Encoding]::UTF8.GetBytes([string]$Body) }
@@ -453,6 +456,80 @@ function Find-Leader {
         if (($null -ne $s) -and ($s.role -eq 'Leader') -and ($s.term -gt $bestTerm)) { $best = $i; $bestTerm = $s.term }
     }
     return $best
+}
+
+# The applied index of a node, or $null when it cannot be read right now (node down or paused, or one slow answer).
+# Reading .applied_index straight from a missing status is an exception under strict mode, so every wait goes through this.
+function Get-AppliedIndex([int]$i) {
+    $s = Get-NodeStatus $i
+    if ($null -eq $s) { return $null }
+    if ($null -eq $s.PSObject.Properties['applied_index']) { return $null }
+    return [int64]$s.applied_index
+}
+
+# Like Get-AppliedIndex, but keeps asking for up to $TimeoutSec seconds and then stops with a clear message.
+function Read-AppliedIndex([int]$i, [int]$TimeoutSec = 10) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $v = Get-AppliedIndex $i
+        if ($null -ne $v) { return $v }
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { throw "the applied index of node $i could not be read within $TimeoutSec seconds" }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# The highest applied index among the reachable nodes other than $Except, or $null when none of them can be read.
+function Get-ReferenceIndex([int]$Except) {
+    $best = $null
+    foreach ($n in ($script:Nodes.Keys | Sort-Object)) {
+        if ($n -eq $Except) { continue }
+        if (-not (Test-Reachable $n)) { continue }
+        $v = Get-AppliedIndex $n
+        if (($null -ne $v) -and (($null -eq $best) -or ($v -gt $best))) { $best = $v }
+    }
+    return $best
+}
+
+# True when the node has applied at least as much as every other reachable node. It is looked at again on every call, so
+# a leader change cannot leave it comparing against a node that is no longer the leader. False when either side cannot be
+# read, so a Wait-Until keeps polling instead of throwing.
+function Test-CaughtUp([int]$i) {
+    $mine = Get-AppliedIndex $i
+    if ($null -eq $mine) { return $false }
+    $ref = Get-ReferenceIndex $i
+    if ($null -eq $ref) { return $false }
+    return ($mine -ge $ref)
+}
+
+# Waits for a reachable leader and returns its node number; stops with a clear message instead of returning 0.
+function Wait-ForLeader([int]$TimeoutSec = 20) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $l = Find-Leader
+        if ($l -ne 0) { return $l }
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { throw "no leader was found within $TimeoutSec seconds" }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# Leadership can move while a scenario writes before its fault. Returns $Candidate if it is not the leader right now,
+# otherwise another node.
+function Select-Victim([int]$Candidate) {
+    $l = Find-Leader
+    if (($l -ne 0) -and ($l -eq $Candidate)) {
+        $v = Pick-Follower $l
+        Log "leadership moved: node $Candidate is the leader now, the victim is node $v instead"
+        return $v
+    }
+    return $Candidate
+}
+
+# True when the current leader's snapshot index is above $Index. The leader is looked up on every call.
+function Test-LogTrimmedPast([int64]$Index) {
+    $l = Find-Leader
+    if ($l -eq 0) { return $false }
+    $v = Get-Metric $l 'sentinel_raft_snapshot_index'
+    return (($null -ne $v) -and ($v -gt $Index))
 }
 
 function Put-Secret([string]$Key, [string]$Value) {
@@ -588,7 +665,7 @@ function Scenario-Smoke {
     Ensure-ClusterReady $true
     $leader = Find-Leader
     $leaders = 0
-    foreach ($i in 1..3) { $s = Get-NodeStatus $i; if ($s.role -eq 'Leader') { $leaders++ } }
+    foreach ($i in 1..3) { $s = Get-NodeStatus $i; if (($null -ne $s) -and ($s.role -eq 'Leader')) { $leaders++ } }
     Check 'exactly one leader' ($leaders -eq 1) "leader is node $leader"
 
     $withLine = 0
@@ -615,14 +692,15 @@ function Scenario-Smoke {
     $gone = $true
     foreach ($i in 1..3) { $t = Test-NodeHasKeys $i @{} @('smoke-1') 15; if (-not $t.Ok) { $gone = $false } }
     Check 'a deleted key is 404 on every node' ($del -and $gone)
-    $w = Invoke-Sentinel $script:LeaderHint 'PUT' '/secrets/smoke-denied' 'app-reader' 'x' 'application/octet-stream' 4000
+    $wl = Wait-ForLeader
+    $w = Invoke-Sentinel $wl 'PUT' '/secrets/smoke-denied' 'app-reader' 'x' 'application/octet-stream' 4000
     Check 'a reader certificate cannot write (authorization is enforced)' ($w.Status -eq 403) "http $($w.Status)"
 }
 
 function Scenario-Restart {
     Section 'restart: kill a follower, write past a snapshot, restart it'
     Ensure-ClusterReady
-    $leader = Find-Leader
+    $leader = Wait-ForLeader
     $f = Pick-Follower $leader
     Log "leader is node $leader, victim is node $f"
     $exp = @{}
@@ -631,9 +709,9 @@ function Scenario-Restart {
         if (Put-SecretRetry $key $val) { $exp[$key] = $val }
     }
     Check '25 writes acknowledged before the kill' ($exp.Count -eq 25)
-    $ls = Get-NodeStatus $leader
-    [void](Wait-Until { (Get-NodeStatus $f).applied_index -ge $ls.applied_index } 20)
-    $appliedBefore = (Get-NodeStatus $f).applied_index
+    $f = Select-Victim $f
+    [void](Wait-Until { Test-CaughtUp $f } 20)
+    $appliedBefore = Read-AppliedIndex $f
     $installedBefore = Get-Metric $f 'sentinel_raft_snapshots_installed_total'
     Stop-NodeHard $f
     Log "node $f killed with it applied up to index $appliedBefore"
@@ -647,13 +725,13 @@ function Scenario-Restart {
     $dels = 0
     foreach ($k in $absent) { if (Remove-SecretRetry $k) { $dels++ }; $exp.Remove($k) }
     Check '40 writes and 2 deletes acknowledged while the node was down' (($more -eq 40) -and ($dels -eq 2))
-    $trimmed = Wait-Until { (Get-Metric $leader 'sentinel_raft_snapshot_index') -gt $appliedBefore } 30
+    $trimmed = Wait-Until { Test-LogTrimmedPast $appliedBefore } 30
     Check 'the survivors trimmed their log past where the dead node stopped' $trimmed
 
     Start-Node $f
     Check 'the killed node answers again after a restart' (Wait-Until { $null -ne (Get-NodeStatus $f) } 30)
     Check 'a restarted node comes back sealed (sentinel_sealed 1)' ((Get-Sealed $f) -eq 1) (Get-ReadyDetail $f)
-    $caught = Wait-Until { (Get-NodeStatus $f).applied_index -ge (Get-NodeStatus $leader).applied_index } 30
+    $caught = Wait-Until { Test-CaughtUp $f } 30
     Check 'it catches up while sealed' $caught
     $installedAfter = Get-Metric $f 'sentinel_raft_snapshots_installed_total'
     Check 'it was caught up by a snapshot (installed counter went up)' (($null -ne $installedAfter) -and ($installedAfter -ge 1)) "installed $installedBefore -> $installedAfter"
@@ -678,7 +756,7 @@ function Scenario-Restart {
 function Scenario-Pause {
     Section 'pause: suspend an unsealed follower, seal the cluster, trim past the seal, resume'
     Ensure-ClusterReady
-    $leader = Find-Leader
+    $leader = Wait-ForLeader
     $f = Pick-Follower $leader
     $others = @()
     foreach ($i in 1..3) { if ($i -ne $f) { $others += $i } }
@@ -688,14 +766,17 @@ function Scenario-Pause {
         $key = 'ps-pre-{0}' -f $k; $val = 'pre-{0}-{1}' -f $k, ([guid]::NewGuid().ToString('N'))
         if (Put-SecretRetry $key $val) { $exp[$key] = $val }
     }
-    $ls = Get-NodeStatus $leader
-    [void](Wait-Until { (Get-NodeStatus $f).applied_index -ge $ls.applied_index } 20)
+    $f = Select-Victim $f
+    $others = @()
+    foreach ($i in 1..3) { if ($i -ne $f) { $others += $i } }
+    [void](Wait-Until { Test-CaughtUp $f } 20)
     Check 'the victim is unsealed before it is paused (sentinel_sealed 0, readyz 200)' (((Get-Sealed $f) -eq 0) -and ((Get-Ready $f) -eq 200))
-    $appliedBefore = (Get-NodeStatus $f).applied_index
+    $appliedBefore = Read-AppliedIndex $f
     $installedBefore = Get-Metric $f 'sentinel_raft_snapshots_installed_total'
     Suspend-Node $f
     Log "node $f suspended at applied index $appliedBefore"
 
+    $leader = Wait-ForLeader
     $r = Invoke-Sentinel $leader 'POST' '/raft/seal-request' 'node1' '{"reason":"cluster-test: seal while a node is paused"}' 'application/json' 6000
     Check 'a node certificate can ask the leader to seal the whole cluster (202)' ($r.Status -eq 202) "http $($r.Status) $($r.Error)"
     $sealed = Wait-Until { ((Get-Sealed $others[0]) -eq 1) -and ((Get-Sealed $others[1]) -eq 1) } 15
@@ -711,13 +792,12 @@ function Scenario-Pause {
         if (Put-SecretRetry $key $val) { $exp[$key] = $val; $more++ }
     }
     Check '40 writes acknowledged while the node was paused' ($more -eq 40)
-    $leader = Find-Leader
-    $trimmed = Wait-Until { (Get-Metric $leader 'sentinel_raft_snapshot_index') -gt $appliedBefore } 30
+    $trimmed = Wait-Until { Test-LogTrimmedPast $appliedBefore } 30
     Check 'the running nodes trimmed their log past the paused node' $trimmed
 
     Resume-Node $f
     Log "node $f resumed"
-    $caught = Wait-Until { (Get-NodeStatus $f).applied_index -ge (Get-NodeStatus $leader).applied_index } 40
+    $caught = Wait-Until { Test-CaughtUp $f } 40
     Check 'the resumed node catches up' $caught
     $installedAfter = Get-Metric $f 'sentinel_raft_snapshots_installed_total'
     Check 'it was caught up by a snapshot' (($null -ne $installedAfter) -and ($installedAfter -gt $installedBefore)) "installed $installedBefore -> $installedAfter"
@@ -781,7 +861,9 @@ function Scenario-Chaos {
     Check 'writes were acknowledged during the chaos' ($acked.Count -gt 0) "$($acked.Count) of $attempted"
 
     Ensure-ClusterReady
-    $term = (Get-NodeStatus (Find-Leader)).term
+    $term = $null
+    $tl = Find-Leader
+    if ($tl -ne 0) { $ts = Get-NodeStatus $tl; if (($null -ne $ts) -and ($null -ne $ts.PSObject.Properties['term'])) { $term = $ts.term } }
     Log "leadership term after the chaos: $term"
 
     Log 'cold restart: killing all three nodes, then starting them from disk'
