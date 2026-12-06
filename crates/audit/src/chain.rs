@@ -1,6 +1,7 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::timestamp::Timestamp;
 
 pub const GENESIS_HASH: [u8; 32] = [0u8; 32];
 
@@ -31,18 +32,13 @@ pub enum AuditError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub index: u64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub event: String,
     pub prev_hash: [u8; 32],
     pub hash: [u8; 32],
 }
 
-fn compute_hash(
-    index: u64,
-    timestamp: &DateTime<Utc>,
-    event: &str,
-    prev_hash: &[u8; 32],
-) -> [u8; 32] {
+fn compute_hash(index: u64, timestamp: &Timestamp, event: &str, prev_hash: &[u8; 32]) -> [u8; 32] {
     // Explicit, ordered byte concatenation rather than serde_json - this
     // is the artifact that gets hashed and later re-verified, so its
     // encoding needs to be unambiguous and stable by construction, not
@@ -134,7 +130,7 @@ impl AuditChain {
     pub fn append(&mut self, event: impl Into<String>) -> &AuditEntry {
         let index = self.entries.len() as u64;
         let prev_hash = self.entries.last().map(|e| e.hash).unwrap_or(GENESIS_HASH);
-        let timestamp = Utc::now();
+        let timestamp = Timestamp::now();
         let event = event.into();
         let hash = compute_hash(index, &timestamp, &event, &prev_hash);
 
@@ -230,7 +226,10 @@ mod tests {
     fn tampering_with_timestamp_breaks_verification() {
         let mut chain = AuditChain::new();
         chain.append("event a");
-        chain.entries[0].timestamp += chrono::Duration::days(1);
+        let day = 86_400_000_000_000;
+        let t = chain.entries[0].timestamp;
+        chain.entries[0].timestamp =
+            Timestamp::from_unix_timestamp_nanos(t.unix_timestamp_nanos() + day).unwrap();
         let err = chain.verify().unwrap_err();
         assert!(matches!(err, AuditError::HashMismatch { index: 0 }));
     }
