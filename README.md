@@ -12,7 +12,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 ![Axum](https://img.shields.io/badge/HTTP-Axum%200.8-5b21b6)
 ![TLS](https://img.shields.io/badge/TLS-rustls%20mTLS-2ea043)
 ![Crypto](https://img.shields.io/badge/AEAD-AES--256--GCM-0f766e)
-![Tests](https://img.shields.io/badge/tests-459%20passing-2ea043)
+![Tests](https://img.shields.io/badge/tests-466%20passing-2ea043)
 ![Crates](https://img.shields.io/badge/workspace-9%20crates-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -66,7 +66,7 @@ It is also a **learning artifact**: the code is heavily commented with the *why*
 
 ## 2. Project Status — What Works Today
 
-Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (459 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
+Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (466 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
 
 | Layer | Status | Evidence |
 |---|:-:|---|
@@ -462,11 +462,13 @@ Split a secret into `N` shares so that any `K` reconstruct it but any `K−1` re
 **Code:** `crates/crypto/src/shamir.rs` — hand-rolled over **GF(2⁸)** (the AES field, reduction constant `0x1B`):
 
 - Each secret byte is an *independent* polynomial; a share is `{ x: u8, y: Vec<u8> }` with `x ∈ 1..=N`.
-- `gf_mul` is a shift-and-XOR multiply; `gf_inv` is exponentiation (`a²⁵⁴`); a test verifies **all 255** nonzero inverses.
-- Validation: threshold ≥ 2, total ≥ threshold, no duplicate `x`, equal share lengths.
+- `gf_mul` is a shift-and-XOR multiply with **no secret-dependent branches** (phase 32): each conditional step is a mask (`(b & 1).wrapping_neg()`), and the loop always runs 8 times. A test checks it against the textbook branching version on all 65,536 input pairs, plus the FIPS-197 known answers. `gf_inv` is a fixed exponentiation chain (`a²⁵⁴`); a test verifies **all 255** nonzero inverses. This is constant-time in the source, not formally verified in the compiled code.
+- The Lagrange coefficients depend only on the (public) x-coordinates, so they are computed once per share set instead of once per byte.
+- Validation: threshold ≥ 2, total ≥ threshold, no duplicate `x`, **no `x = 0`**, equal share lengths. A share at `x = 0` is refused because it would not be a share at all: the secret is the polynomial's value at 0, and with 0 in the set every other share's coefficient is 0, so one forged share would *set* the reconstructed key. (The key canary would reject that key, but the input is refused before it gets that far.)
+- Memory: the polynomial coefficients (the first is the secret byte) are zeroized after each split, and a `ShamirShare` zeroizes its `y` bytes when dropped, clones included.
 - Randomness comes from a caller-supplied `RngCore` (tests use `OsRng`).
 
-**Why hand-rolled:** an earlier attempt with the `vsss-rs` crate pulled in elliptic-curve scalar machinery just to split 32 raw bytes. GF(256) does it in ~120 lines with no extra surface. *(Housekeeping note: `vsss-rs` is still listed in `crates/crypto/Cargo.toml` but no code uses it — it can be removed.)*
+**Why hand-rolled:** an earlier attempt with the `vsss-rs` crate pulled in elliptic-curve scalar machinery just to split 32 raw bytes. GF(256) does it in ~150 lines with no extra surface.
 
 > **A property worth understanding:** Shamir has **no integrity check**. Combining too few or wrong shares does not error — it silently returns garbage that looks like a secret. That is why the node verifies every reconstructed KEK against a **key canary** (`sentinel_crypto::canary`: a known plaintext encrypted under the KEK, created by `sentinel-cli init` and installed at startup) before accepting it. `combine_shares` does not know the threshold and `QuorumUnseal` only guards the count, so the canary is what turns "some bytes came out" into "this is the vault's key".
 
@@ -735,7 +737,7 @@ Without compaction the Raft log grows with every write and a node that was offli
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` | 26 + 8 + 7 + 8 |
 | `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki`, `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `verify`, `unseal` | 32 + 2 |
 
-**Total: 459 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 466 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `sled 0.34`, `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
 
@@ -1181,7 +1183,7 @@ Running the PowerShell 7 step for the first time on that sandbox (one core, debu
 - **Byzantine peers.** Raft tolerates crashes, not malicious nodes. Anyone holding a `peer_cns` certificate is fully trusted by the cluster.
 - **Defence against a fully compromised, *unsealed* node.** The KEK is in its memory.
 - **Protection of secret *names*.** Names appear in the audit log, and in storage keys.
-- **Side channels, core dumps and swap while unsealed** beyond best-effort `mlock`.
+- **Side channels, core dumps and swap while unsealed** beyond best-effort `mlock` and source-level constant-time field arithmetic in Shamir (§5.2).
 
 ---
 
