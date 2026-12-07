@@ -5,6 +5,7 @@ mod handlers;
 mod metrics;
 mod middleware;
 mod routes;
+mod secret_codec;
 mod snapshot;
 mod state;
 mod statemachine;
@@ -65,6 +66,11 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!("vault key canary already installed")
             }
         }
+    }
+    if !cfg.allow_legacy_envelopes {
+        tracing::info!(
+            "allow_legacy_envelopes is off: secrets stored before values were bound to their names cannot be read until rewritten"
+        );
     }
     if cfg.allow_canary_bootstrap {
         tracing::warn!(
@@ -197,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
         metrics: Arc::new(metrics::Metrics::default()),
         seal_forwarder,
         allow_canary_bootstrap: cfg.allow_canary_bootstrap,
+        allow_legacy_envelopes: cfg.allow_legacy_envelopes,
     };
     let router = routes::build_router(app_state);
 

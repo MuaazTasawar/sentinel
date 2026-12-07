@@ -93,6 +93,16 @@ pub struct NodeConfig {
     /// 1000.
     #[serde(default = "default_snapshot_threshold")]
     pub snapshot_threshold: u64,
+
+    // ---- stored-value format ----
+    /// Whether secrets written before values were bound to their names (the
+    /// legacy envelope format) may still be read. On by default so an
+    /// upgraded vault stays readable. A legacy value is not bound to its
+    /// name, so someone who can write to storage could swap two of them;
+    /// turn this off once `sentinel_secret_legacy_envelope_reads_total`
+    /// stays at zero (rewriting a secret stores it in the bound format).
+    #[serde(default = "default_allow_legacy_envelopes")]
+    pub allow_legacy_envelopes: bool,
 }
 
 fn default_unseal_threshold() -> u8 {
@@ -109,6 +119,10 @@ fn default_anomaly_min_burst() -> u32 {
 
 fn default_snapshot_threshold() -> u64 {
     1000
+}
+
+fn default_allow_legacy_envelopes() -> bool {
+    true
 }
 
 impl NodeConfig {
@@ -388,6 +402,22 @@ mod tests {
         let mut env = base_env();
         env.insert("SENTINEL__SNAPSHOT_THRESHOLD".into(), "lots".into());
         assert!(NodeConfig::build(None, Some(env)).is_err());
+    }
+
+    #[test]
+    fn legacy_envelope_reads_are_allowed_by_default_and_can_be_turned_off() {
+        let cfg = NodeConfig::build(None, Some(base_env())).unwrap();
+        assert!(
+            cfg.allow_legacy_envelopes,
+            "an upgraded vault must stay readable"
+        );
+        let mut env = base_env();
+        env.insert("SENTINEL__ALLOW_LEGACY_ENVELOPES".into(), "false".into());
+        assert!(
+            !NodeConfig::build(None, Some(env))
+                .unwrap()
+                .allow_legacy_envelopes
+        );
     }
 
     #[test]
