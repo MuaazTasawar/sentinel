@@ -47,6 +47,16 @@ enum Commands {
         #[command(flatten)]
         node: NodeArgs,
     },
+    /// Re-seal every secret still stored in the legacy envelope format so it
+    /// is bound to its name. Run it against the leader. Once it reports no
+    /// legacy values, `allow_legacy_envelopes` can be turned off.
+    Rewrap {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// Only count legacy values; change nothing. Works on any node.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Discard a half-finished unseal session on the node.
     ResetUnseal {
         #[command(flatten)]
@@ -140,6 +150,49 @@ enum PkiCommand {
     },
 }
 
+/// Turns the node's rewrap report into lines for the operator.
+fn rewrap_summary(report: &serde_json::Value) -> Vec<String> {
+    let n = |field: &str| report.get(field).and_then(|v| v.as_u64()).unwrap_or(0);
+    let dry_run = report
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let failed: Vec<&str> = report
+        .get("failed")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    let mut lines = vec![format!(
+        "{}scanned {}, already bound {}, legacy {}, upgraded {}, changed meanwhile {}, failed {}",
+        if dry_run { "dry run: " } else { "" },
+        n("scanned"),
+        n("already_bound"),
+        n("legacy"),
+        n("upgraded"),
+        n("changed_meanwhile"),
+        failed.len()
+    )];
+    for name in &failed {
+        lines.push(format!("could not decrypt with the current key: {name}"));
+    }
+    let remaining = if dry_run {
+        n("legacy")
+    } else {
+        n("legacy") - n("upgraded").min(n("legacy"))
+    };
+    if remaining == 0 && failed.is_empty() {
+        lines.push("no legacy values remain: allow_legacy_envelopes can be turned off".into());
+    } else if dry_run {
+        lines.push(format!("{remaining} legacy value(s) would be rewritten"));
+    } else {
+        lines.push(format!(
+            "{remaining} value(s) not upgraded; run the rewrap again, or look at the failures"
+        ));
+    }
+    lines
+}
+
 fn passphrase_for(holder: &str, prefix: &Option<String>) -> anyhow::Result<String> {
     if let Some(prefix) = prefix {
         let var = format!(
@@ -199,6 +252,13 @@ fn main() -> anyhow::Result<()> {
         Commands::Seal { node } => {
             NodeClient::connect(&node)?.seal()?;
             outln!("sealed");
+            Ok(())
+        }
+        Commands::Rewrap { node, dry_run } => {
+            let report = NodeClient::connect(&node)?.rewrap(dry_run)?;
+            for line in rewrap_summary(&report) {
+                outln!("{line}");
+            }
             Ok(())
         }
         Commands::ResetUnseal { node } => {
@@ -310,5 +370,50 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrap_summary;
+    use serde_json::json;
+
+    #[test]
+    fn a_finished_rewrap_says_legacy_reads_can_be_turned_off() {
+        let lines = rewrap_summary(&json!({
+            "dry_run": false, "scanned": 3, "already_bound": 1, "legacy": 2,
+            "upgraded": 2, "changed_meanwhile": 0, "failed": []
+        }));
+        assert_eq!(
+            lines[0],
+            "scanned 3, already bound 1, legacy 2, upgraded 2, changed meanwhile 0, failed 0"
+        );
+        assert!(lines[1].contains("allow_legacy_envelopes can be turned off"));
+    }
+
+    #[test]
+    fn a_dry_run_says_what_would_change() {
+        let lines = rewrap_summary(&json!({
+            "dry_run": true, "scanned": 5, "already_bound": 2, "legacy": 3,
+            "upgraded": 0, "changed_meanwhile": 0, "failed": []
+        }));
+        assert!(lines[0].starts_with("dry run: scanned 5"));
+        assert_eq!(lines[1], "3 legacy value(s) would be rewritten");
+    }
+
+    #[test]
+    fn failures_are_listed_by_name_and_block_the_all_clear() {
+        let lines = rewrap_summary(&json!({
+            "dry_run": false, "scanned": 2, "already_bound": 0, "legacy": 2,
+            "upgraded": 1, "changed_meanwhile": 0, "failed": ["broken"]
+        }));
+        assert!(lines.contains(&"could not decrypt with the current key: broken".to_string()));
+        assert!(!lines.iter().any(|l| l.contains("can be turned off")));
+    }
+
+    #[test]
+    fn a_malformed_report_does_not_panic() {
+        assert!(!rewrap_summary(&json!(null)).is_empty());
+        assert!(!rewrap_summary(&json!({"legacy": "lots"})).is_empty());
     }
 }

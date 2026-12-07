@@ -32,6 +32,8 @@ pub struct Metrics {
     /// bound to their name). Once this stays at zero across a full read of
     /// the vault, `allow_legacy_envelopes` can be turned off.
     pub legacy_envelope_reads: AtomicU64,
+    /// Legacy values rewritten in the bound format by `POST /sys/rewrap`.
+    pub secret_rewraps: AtomicU64,
 }
 
 impl Metrics {

@@ -245,6 +245,11 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
             "Secrets returned that were stored in the legacy envelope format, not bound to their name.",
             &m.legacy_envelope_reads,
         ),
+        (
+            "sentinel_secret_rewraps_total",
+            "Legacy values rewritten in the bound envelope format by a rewrap.",
+            &m.secret_rewraps,
+        ),
     ] {
         metric(&mut out, name, "counter", help, Metrics::get(counter));
     }
@@ -419,6 +424,7 @@ mod tests {
             "sentinel_unseals_total",
             "sentinel_unseal_failures_total",
             "sentinel_secret_legacy_envelope_reads_total",
+            "sentinel_secret_rewraps_total",
         ] {
             assert!(
                 text.contains(&format!("# TYPE {counter} counter")),

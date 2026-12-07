@@ -3,7 +3,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 
-use crate::handlers::{cluster, dashboard, ops, raft, secrets, unseal};
+use crate::handlers::{cluster, dashboard, ops, raft, rewrap, secrets, unseal};
 use crate::middleware::authz::{
     require_admin, require_cluster_rpc, require_observe, require_read, require_view, require_write,
 };
@@ -40,6 +40,8 @@ pub fn build_router(state: AppState) -> Router {
             post(unseal::submit_share).delete(unseal::reset_session),
         )
         .route("/sys/seal", post(unseal::seal))
+        // Re-seal legacy values bound to their names; returns counts only.
+        .route("/sys/rewrap", post(rewrap::rewrap))
         .route_layer(from_fn_with_state(state.clone(), require_admin));
 
     // Health, readiness and metrics: monitors and admins. Deliberately a
@@ -241,6 +243,7 @@ mod tests {
             (Method::POST, "/sys/seal"),
             (Method::POST, "/sys/unseal"),
             (Method::DELETE, "/sys/unseal"),
+            (Method::POST, "/sys/rewrap"),
             (Method::POST, "/raft/vote"),
             (Method::POST, "/raft/append-entries"),
             (Method::POST, "/raft/install-snapshot"),
@@ -447,6 +450,32 @@ mod tests {
                 "{intruder}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_admins_may_rewrap() {
+        let (mut state, _dir) = unsealed_state().await;
+        state.policy = Arc::new(real_policy());
+        for who in ["app-w", "app-r", "node2", "watcher", "stranger"] {
+            for uri in ["/sys/rewrap", "/sys/rewrap?dry_run=true"] {
+                assert_eq!(
+                    call(&state, Some(who), Method::POST, uri, "").await,
+                    StatusCode::FORBIDDEN,
+                    "{who} {uri}"
+                );
+            }
+        }
+        assert_eq!(
+            call(
+                &state,
+                Some("root"),
+                Method::POST,
+                "/sys/rewrap?dry_run=true",
+                ""
+            )
+            .await,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

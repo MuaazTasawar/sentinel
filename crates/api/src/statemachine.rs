@@ -67,6 +67,22 @@ pub enum Command {
     Seal {
         reason: String,
     },
+    /// Compare-and-swap: store `value` under `key` **only if** the value
+    /// stored there now is exactly `expected`; otherwise do nothing. Used by
+    /// the envelope rewrap (`POST /sys/rewrap`), so that a secret written or
+    /// deleted between the rewrap reading it and this command committing is
+    /// never overwritten with its older content. Every node holds the same
+    /// value at the same log index, so every node makes the same decision.
+    ///
+    /// Added in phase 33, as the last variant so the encoding of the others
+    /// is unchanged. A node from before phase 33 cannot decode it and skips
+    /// it (visibly, in its audit log), keeping the old bytes for that key:
+    /// upgrade every node before running a rewrap.
+    Replace {
+        key: String,
+        expected: Vec<u8>,
+        value: Vec<u8>,
+    },
 }
 
 fn codec() -> impl Options {
@@ -317,6 +333,19 @@ async fn apply_entry(
             Ok(()) | Err(StorageError::NotFound(_)) => {}
             Err(e) => return Err(e),
         },
+        Some(Command::Replace {
+            key,
+            expected,
+            value,
+        }) => {
+            let slot = storage_key(&key);
+            match storage.get(&slot).await {
+                Ok(current) if current == expected => storage.put(&slot, value).await?,
+                // Changed or deleted since the proposer read it: leave it.
+                Ok(_) | Err(StorageError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         Some(Command::Seal { reason }) => {
             *kek.lock().await = None;
             audit.lock().await.append(format!(
@@ -349,6 +378,11 @@ mod tests {
             Command::Delete { key: "db".into() },
             Command::Seal {
                 reason: "anomaly".into(),
+            },
+            Command::Replace {
+                key: "db".into(),
+                expected: vec![1, 2, 3],
+                value: vec![4, 5],
             },
         ];
         for c in cmds {
@@ -456,6 +490,66 @@ mod tests {
         // The checkpoint is durable and lives outside the secrets namespace.
         assert_eq!(load_applied_index(&*h.storage).await.unwrap(), 3);
         assert!(h.storage.list("secrets/").await.unwrap().is_empty());
+    }
+
+    /// The variants that existed before `Replace` must keep their exact
+    /// encoding, or every existing Raft log would stop decoding.
+    #[test]
+    fn adding_replace_did_not_change_the_encoding_of_the_older_commands() {
+        assert_eq!(
+            Command::Delete { key: "k".into() }.encode(),
+            vec![1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, b'k']
+        );
+        assert_eq!(
+            Command::Replace {
+                key: String::new(),
+                expected: vec![],
+                value: vec![]
+            }
+            .encode()[1..5],
+            [3, 0, 0, 0],
+            "Replace is variant 3, after Put, Delete and Seal"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replace_applies_only_when_the_current_value_is_the_expected_one() {
+        let h = harness_with_applied(None).await;
+        let put = |v: u8| Command::Put {
+            key: "k".into(),
+            value: vec![v],
+        };
+        let replace = |expected: u8, value: u8| Command::Replace {
+            key: "k".into(),
+            expected: vec![expected],
+            value: vec![value],
+        };
+
+        h.tx.send(entry(1, &put(1))).unwrap();
+        h.tx.send(entry(2, &replace(1, 2))).unwrap();
+        wait_applied(&h, 2).await;
+        assert_eq!(
+            h.storage.get("secrets/k").await.unwrap(),
+            vec![2],
+            "matched: swapped"
+        );
+
+        h.tx.send(entry(3, &replace(1, 9))).unwrap();
+        wait_applied(&h, 3).await;
+        assert_eq!(
+            h.storage.get("secrets/k").await.unwrap(),
+            vec![2],
+            "a stale expectation changes nothing"
+        );
+
+        h.tx.send(entry(4, &Command::Delete { key: "k".into() }))
+            .unwrap();
+        h.tx.send(entry(5, &replace(2, 3))).unwrap();
+        wait_applied(&h, 5).await;
+        assert!(
+            h.storage.get("secrets/k").await.is_err(),
+            "a deleted secret is not brought back"
+        );
     }
 
     #[tokio::test]

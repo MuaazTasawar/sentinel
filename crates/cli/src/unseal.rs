@@ -96,6 +96,33 @@ impl NodeClient {
         }
     }
 
+    /// Asks the node to re-seal every legacy secret value bound to its name
+    /// (`POST /sys/rewrap`). Returns the node's JSON report. A rewrap commits
+    /// one change per legacy value through Raft, so it can take a while on a
+    /// large vault: this request gets ten minutes, not the usual ten seconds.
+    pub fn rewrap(&self, dry_run: bool) -> anyhow::Result<Value> {
+        let resp = self
+            .http
+            .post(format!("{}/sys/rewrap?dry_run={dry_run}", self.base))
+            .timeout(Duration::from_secs(600))
+            .send()
+            .context("could not reach the node")?;
+        let status = resp.status();
+        let body: Value = resp.json().unwrap_or(Value::Null);
+        if status.is_success() {
+            Ok(body)
+        } else {
+            let why = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no details");
+            if status.as_u16() == 421 {
+                bail!("this node is not the leader; run the rewrap against the leader ({why})")
+            }
+            bail!("node refused the rewrap: HTTP {status}: {why}")
+        }
+    }
+
     pub fn reset_session(&self) -> anyhow::Result<()> {
         let resp = self
             .http
