@@ -1,14 +1,44 @@
+//! Shamir's Secret Sharing over GF(2^8), one independent polynomial per
+//! secret byte.
+//!
+//! # Side channels
+//!
+//! The field arithmetic has **no branches and no table lookups that depend
+//! on secret data**: [`gf_mul`] selects with masks instead of `if`, and the
+//! inverse is a fixed chain of multiplications. The only values that steer
+//! control flow are share counts, lengths and x-coordinates, which are
+//! public. This is constant-time *in the source*; the compiler is not
+//! formally prevented from reintroducing a branch, so treat it as best
+//! effort, not a verified guarantee.
+//!
+//! # Memory hygiene
+//!
+//! Polynomial coefficients (which include the secret byte itself) are
+//! zeroized after use, and a [`ShamirShare`]'s `y` bytes are zeroized when
+//! the share is dropped, clones included.
+
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// A single Shamir share: an x-coordinate and the y-value for every byte
 /// of the split secret (so an N-byte secret produces shares whose `y` is
 /// also N bytes - each byte is a separate, independent GF(256) polynomial
 /// evaluation).
+///
+/// `x` is never 0: the secret itself is the polynomial's value at 0, so a
+/// "share" at 0 would simply *be* the secret, and [`combine_shares`] refuses
+/// one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShamirShare {
     pub x: u8,
     pub y: Vec<u8>,
+}
+
+impl Drop for ShamirShare {
+    fn drop(&mut self) {
+        self.y.zeroize();
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -25,24 +55,33 @@ pub enum ShamirError {
     MismatchedShareLengths,
     #[error("duplicate x-coordinate in share set: {0}")]
     DuplicateShare(u8),
+    #[error("a share has x-coordinate 0, which no valid share can have")]
+    ZeroShareIndex,
 }
 
+/// Multiplication in GF(2^8) with the AES polynomial x^8 + x^4 + x^3 + x + 1.
+///
+/// Branch-free: each conditional step is a mask. `(b & 1).wrapping_neg()` is
+/// `0xFF` when the low bit of `b` is set and `0x00` otherwise, and
+/// `(a >> 7).wrapping_neg()` is the same for the high bit of `a`. The loop
+/// always runs 8 times. (The previous version used `if` on those bits,
+/// which leaks, through timing, information about the secret bytes and
+/// coefficients being multiplied.)
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut product: u8 = 0;
     for _ in 0..8 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        let hi_bit_set = a & 0x80 != 0;
-        a <<= 1;
-        if hi_bit_set {
-            a ^= 0x1B;
-        }
+        product ^= a & (b & 1).wrapping_neg();
+        let carry = (a >> 7).wrapping_neg();
+        a = (a << 1) ^ (carry & 0x1B);
         b >>= 1;
     }
     product
 }
 
+/// The multiplicative inverse, as a^254 (Fermat: a^255 = 1 for a != 0), by a
+/// fixed chain of multiplications. Only ever called on public values
+/// (differences of x-coordinates), and never on 0: duplicate and zero
+/// x-coordinates are refused before it is reached.
 fn gf_inv(a: u8) -> u8 {
     debug_assert!(a != 0, "zero has no multiplicative inverse in GF(256)");
     let a2 = gf_mul(a, a);
@@ -75,8 +114,9 @@ fn split_byte(
         rng.fill_bytes(&mut rand_byte);
         coeffs.push(rand_byte[0]);
     }
+    rand_byte.zeroize();
 
-    (1..=total_shares)
+    let points = (1..=total_shares)
         .map(|x| {
             let mut y = 0u8;
             let mut x_pow = 1u8;
@@ -86,24 +126,31 @@ fn split_byte(
             }
             (x, y)
         })
-        .collect()
+        .collect();
+    // coeffs[0] is the secret byte; the rest determine every other share.
+    coeffs.zeroize();
+    points
 }
 
-fn combine_byte(points: &[(u8, u8)]) -> u8 {
-    let mut secret = 0u8;
-    for (i, &(xi, yi)) in points.iter().enumerate() {
-        let mut numerator = 1u8;
-        let mut denominator = 1u8;
-        for (j, &(xj, _)) in points.iter().enumerate() {
-            if i != j {
-                numerator = gf_mul(numerator, xj);
-                denominator = gf_mul(denominator, xi ^ xj);
+/// The Lagrange basis coefficients at x = 0 for the given x-coordinates:
+/// `l_i = prod_{j != i} x_j / (x_i - x_j)` (subtraction is XOR in GF(2^8)).
+/// They depend only on the x-coordinates, which are public, so they are
+/// computed once for the whole share set instead of once per secret byte.
+fn lagrange_at_zero(xs: &[u8]) -> Vec<u8> {
+    xs.iter()
+        .enumerate()
+        .map(|(i, &xi)| {
+            let mut numerator = 1u8;
+            let mut denominator = 1u8;
+            for (j, &xj) in xs.iter().enumerate() {
+                if i != j {
+                    numerator = gf_mul(numerator, xj);
+                    denominator = gf_mul(denominator, xi ^ xj);
+                }
             }
-        }
-        let lagrange_coeff = gf_mul(numerator, gf_inv(denominator));
-        secret ^= gf_mul(yi, lagrange_coeff);
-    }
-    secret
+            gf_mul(numerator, gf_inv(denominator))
+        })
+        .collect()
 }
 
 pub fn split_secret(
@@ -149,20 +196,26 @@ pub fn combine_shares(shares: &[ShamirShare]) -> Result<Vec<u8>, ShamirError> {
     if shares.iter().any(|s| s.y.len() != secret_len) {
         return Err(ShamirError::MismatchedShareLengths);
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = [false; 256];
     for s in shares {
-        if !seen.insert(s.x) {
+        if s.x == 0 {
+            return Err(ShamirError::ZeroShareIndex);
+        }
+        if std::mem::replace(&mut seen[s.x as usize], true) {
             return Err(ShamirError::DuplicateShare(s.x));
         }
     }
 
+    let xs: Vec<u8> = shares.iter().map(|s| s.x).collect();
+    let coefficients = lagrange_at_zero(&xs);
+
     let mut secret = vec![0u8; secret_len];
-    // `byte_idx` also indexes every share's `y` below, so clippy's "use an
-    // iterator over `secret`" suggestion does not apply here.
-    #[allow(clippy::needless_range_loop)]
-    for byte_idx in 0..secret_len {
-        let points: Vec<(u8, u8)> = shares.iter().map(|s| (s.x, s.y[byte_idx])).collect();
-        secret[byte_idx] = combine_byte(&points);
+    for (byte_idx, out) in secret.iter_mut().enumerate() {
+        let mut acc = 0u8;
+        for (share, &l) in shares.iter().zip(&coefficients) {
+            acc ^= gf_mul(share.y[byte_idx], l);
+        }
+        *out = acc;
     }
     Ok(secret)
 }
@@ -243,6 +296,97 @@ mod tests {
             combine_shares(&dup),
             Err(ShamirError::DuplicateShare(_))
         ));
+    }
+
+    /// The textbook branching multiplication the branch-free one replaced,
+    /// kept only as a reference to check against.
+    fn reference_gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut product: u8 = 0;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                product ^= a;
+            }
+            let hi_bit_set = a & 0x80 != 0;
+            a <<= 1;
+            if hi_bit_set {
+                a ^= 0x1B;
+            }
+            b >>= 1;
+        }
+        product
+    }
+
+    #[test]
+    fn branch_free_gf_mul_matches_the_reference_on_every_pair() {
+        for a in 0u8..=255 {
+            for b in 0u8..=255 {
+                assert_eq!(gf_mul(a, b), reference_gf_mul(a, b), "a={a} b={b}");
+            }
+        }
+    }
+
+    /// Known AES field products (FIPS-197 section 4.2).
+    #[test]
+    fn gf_mul_known_answers() {
+        assert_eq!(gf_mul(0x57, 0x83), 0xC1);
+        assert_eq!(gf_mul(0x57, 0x13), 0xFE);
+        assert_eq!(gf_mul(0x57, 0x02), 0xAE);
+        assert_eq!(gf_mul(0x00, 0xFF), 0x00);
+        assert_eq!(gf_mul(0x01, 0xAB), 0xAB);
+    }
+
+    #[test]
+    fn a_share_at_x_zero_is_refused() {
+        let shares = split_secret(b"abcd", 2, 3, &mut OsRng).unwrap();
+        let forged = ShamirShare {
+            x: 0,
+            y: b"evil".to_vec(),
+        };
+        assert!(matches!(
+            combine_shares(&[forged, shares[0].clone()]),
+            Err(ShamirError::ZeroShareIndex)
+        ));
+    }
+
+    /// Without the x = 0 check, a single forged share at 0 would *set* the
+    /// reconstructed secret to its own y (every other share's Lagrange
+    /// coefficient at 0 is 0 once x = 0 is in the set). This pins that down
+    /// so the check is not removed as redundant.
+    #[test]
+    fn why_x_zero_matters() {
+        let xs = [0u8, 1, 2];
+        let l = lagrange_at_zero(&xs);
+        assert_eq!(l, vec![1, 0, 0]);
+    }
+
+    #[test]
+    fn split_never_produces_x_zero_and_x_is_one_to_n() {
+        let shares = split_secret(b"k", 2, 255, &mut OsRng).unwrap();
+        let xs: Vec<u8> = shares.iter().map(|s| s.x).collect();
+        assert_eq!(xs, (1..=255).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn every_threshold_subset_of_a_3_of_6_split_reconstructs() {
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let shares = split_secret(secret, 3, 6, &mut OsRng).unwrap();
+        for i in 0..6 {
+            for j in i + 1..6 {
+                for k in j + 1..6 {
+                    let subset = [shares[i].clone(), shares[j].clone(), shares[k].clone()];
+                    assert_eq!(combine_shares(&subset).unwrap(), secret, "{i},{j},{k}");
+                }
+            }
+        }
+    }
+
+    /// The order shares are submitted in does not matter.
+    #[test]
+    fn share_order_does_not_matter() {
+        let secret = b"order";
+        let shares = split_secret(secret, 3, 5, &mut OsRng).unwrap();
+        let reversed: Vec<ShamirShare> = shares.iter().rev().cloned().collect();
+        assert_eq!(combine_shares(&reversed).unwrap(), secret);
     }
 
     #[test]
