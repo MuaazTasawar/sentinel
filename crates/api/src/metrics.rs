@@ -28,6 +28,10 @@ pub struct Metrics {
     pub unseals: AtomicU64,
     /// Quorums that completed but did not rebuild the vault's key.
     pub unseal_failures: AtomicU64,
+    /// Secrets returned that were stored in the legacy envelope format (not
+    /// bound to their name). Once this stays at zero across a full read of
+    /// the vault, `allow_legacy_envelopes` can be turned off.
+    pub legacy_envelope_reads: AtomicU64,
 }
 
 impl Metrics {

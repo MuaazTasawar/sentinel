@@ -240,6 +240,11 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
             "Completed quorums that did not rebuild the vault's key.",
             &m.unseal_failures,
         ),
+        (
+            "sentinel_secret_legacy_envelope_reads_total",
+            "Secrets returned that were stored in the legacy envelope format, not bound to their name.",
+            &m.legacy_envelope_reads,
+        ),
     ] {
         metric(&mut out, name, "counter", help, Metrics::get(counter));
     }
@@ -413,6 +418,7 @@ mod tests {
             "sentinel_auto_seals_total",
             "sentinel_unseals_total",
             "sentinel_unseal_failures_total",
+            "sentinel_secret_legacy_envelope_reads_total",
         ] {
             assert!(
                 text.contains(&format!("# TYPE {counter} counter")),

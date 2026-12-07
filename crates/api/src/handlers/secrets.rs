@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 
 use crate::middleware::mtls::ClientIdentity;
 
-use sentinel_crypto::envelope;
-
 use crate::errors::AppError;
+use crate::secret_codec;
 use crate::state::AppState;
 use crate::statemachine::{Command, storage_key};
 
@@ -146,10 +145,10 @@ pub async fn put_secret(
 
     let kek_guard = state.kek.lock().await;
     let kek = kek_guard.as_ref().ok_or(AppError::Sealed)?;
-    let ciphertext = envelope::encrypt(kek, &body)?;
+    // Sealed for this name: the stored bytes decrypt only when read back as `key`.
+    let value = secret_codec::seal(kek, &key, &body)?;
     drop(kek_guard);
 
-    let value = bincode::serialize(&ciphertext).map_err(|e| AppError::Internal(e.into()))?;
     commit(
         &state,
         Command::Put {
@@ -189,7 +188,7 @@ pub async fn get_secret(
     Path(key): Path<String>,
 ) -> Result<Bytes, AppError> {
     require_audit_healthy(&state).await?;
-    let plaintext = {
+    let (plaintext, format) = {
         let kek_guard = state.kek.lock().await;
         let kek = kek_guard.as_ref().ok_or(AppError::Sealed)?;
 
@@ -198,9 +197,7 @@ pub async fn get_secret(
             .get(&storage_key(&key))
             .await
             .map_err(|_| AppError::NotFound)?;
-        let ciphertext: envelope::EnvelopeCiphertext =
-            bincode::deserialize(&blob).map_err(|e| AppError::Internal(e.into()))?;
-        envelope::decrypt(kek, &ciphertext)?
+        secret_codec::open(kek, &key, &blob, state.allow_legacy_envelopes)?
     };
 
     let anomaly = state
@@ -227,11 +224,18 @@ pub async fn get_secret(
         return Err(AppError::Sealed);
     }
 
+    let note = match format {
+        secret_codec::Format::Bound => "",
+        secret_codec::Format::Legacy => {
+            crate::metrics::Metrics::bump(&state.metrics.legacy_envelope_reads);
+            " [legacy envelope, not bound to its name]"
+        }
+    };
     state
         .audit
         .lock()
         .await
-        .append(format!("secret read: {key} (by {})", identity.0));
+        .append(format!("secret read: {key} (by {}){note}", identity.0));
     crate::metrics::Metrics::bump(&state.metrics.secret_reads);
 
     Ok(Bytes::from(plaintext))
@@ -401,6 +405,147 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"hunter2");
+    }
+
+    async fn get_status_and_body(router: &Router, uri: &str) -> (StatusCode, Vec<u8>) {
+        let req = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    }
+
+    async fn put_value(router: &Router, name: &str, value: &'static str) {
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/secrets/{name}"))
+            .body(axum::body::Body::from(value))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_are_stored_in_the_bound_format() {
+        let (state, _dir) = test_state().await;
+        let router = app(state.clone());
+        put_value(&router, "k", "v").await;
+        let blob = state.storage.get("secrets/k").await.unwrap();
+        assert_eq!(secret_codec::format_of(&blob), secret_codec::Format::Bound);
+        assert_eq!(
+            secret_codec::open(
+                &sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]),
+                "k",
+                &blob,
+                false
+            )
+            .unwrap()
+            .0,
+            b"v",
+            "it opens under its own name with legacy reads off"
+        );
+    }
+
+    /// The attack the bound format exists to stop: someone who can write to
+    /// storage, but has no key, copies the ciphertext of one secret into the
+    /// slot of another. The read must fail; it must not return the copied
+    /// secret under the other name.
+    #[tokio::test]
+    async fn a_ciphertext_copied_to_another_name_is_not_returned() {
+        let (state, _dir) = test_state().await;
+        let router = app(state.clone());
+        put_value(&router, "prod-db-password", "the-real-one").await;
+        put_value(&router, "test-db-password", "harmless").await;
+
+        let stolen = state.storage.get("secrets/prod-db-password").await.unwrap();
+        state
+            .storage
+            .put("secrets/test-db-password", stolen)
+            .await
+            .unwrap();
+
+        let (status, body) = get_status_and_body(&router, "/secrets/test-db-password").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !body.windows(12).any(|w| w == b"the-real-one"),
+            "the copied secret must never be returned"
+        );
+        assert_eq!(
+            crate::metrics::Metrics::get(&state.metrics.secret_reads),
+            0,
+            "a refused read is not a read"
+        );
+    }
+
+    /// Vaults written by earlier versions hold unbound values; they stay
+    /// readable by default, are counted, and are marked in the audit log.
+    #[tokio::test]
+    async fn a_legacy_value_is_readable_by_default_and_counted() {
+        let (state, _dir) = test_state().await;
+        let kek = sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]);
+        let legacy = bincode::serialize(
+            &sentinel_crypto::envelope::encrypt(&kek, b"from-an-old-version").unwrap(),
+        )
+        .unwrap();
+        state.storage.put("secrets/old", legacy).await.unwrap();
+        let router = app(state.clone());
+
+        let (status, body) = get_status_and_body(&router, "/secrets/old").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"from-an-old-version");
+        assert_eq!(
+            crate::metrics::Metrics::get(&state.metrics.legacy_envelope_reads),
+            1
+        );
+        let audit = state.audit.lock().await;
+        assert!(
+            audit.entries().iter().any(
+                |e| e.event.contains("secret read: old") && e.event.contains("legacy envelope")
+            ),
+            "the audit log marks a legacy read"
+        );
+        drop(audit);
+
+        // Rewriting it stores it bound, and it is no longer a legacy read.
+        put_value(&router, "old", "rewritten").await;
+        let (status, body) = get_status_and_body(&router, "/secrets/old").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"rewritten");
+        assert_eq!(
+            crate::metrics::Metrics::get(&state.metrics.legacy_envelope_reads),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_value_is_refused_once_legacy_reads_are_off() {
+        let (mut state, _dir) = test_state().await;
+        state.allow_legacy_envelopes = false;
+        let kek = sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]);
+        let legacy =
+            bincode::serialize(&sentinel_crypto::envelope::encrypt(&kek, b"old").unwrap()).unwrap();
+        state.storage.put("secrets/old", legacy).await.unwrap();
+        let router = app(state.clone());
+
+        let (status, body) = get_status_and_body(&router, "/secrets/old").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !body.starts_with(b"old"),
+            "the refused value is not returned"
+        );
+        // Bound values are unaffected.
+        put_value(&router, "new", "fine").await;
+        assert_eq!(
+            get_status_and_body(&router, "/secrets/new").await.0,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -948,7 +1093,7 @@ mod tests {
         state.seal_forwarder = Arc::new(Recorder(calls.clone(), reason.clone()));
 
         // A follower cannot take writes through Raft, so place the ciphertext directly.
-        let blob = bincode::serialize(&envelope::encrypt(&kek, b"v").unwrap()).unwrap();
+        let blob = secret_codec::seal(&kek, "k", b"v").unwrap();
         state.storage.put("secrets/k", blob).await.unwrap();
         let kek_handle = state.kek.clone();
         let router = app(state);

@@ -12,7 +12,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 ![Axum](https://img.shields.io/badge/HTTP-Axum%200.8-5b21b6)
 ![TLS](https://img.shields.io/badge/TLS-rustls%20mTLS-2ea043)
 ![Crypto](https://img.shields.io/badge/AEAD-AES--256--GCM-0f766e)
-![Tests](https://img.shields.io/badge/tests-423%20passing-2ea043)
+![Tests](https://img.shields.io/badge/tests-459%20passing-2ea043)
 ![Crates](https://img.shields.io/badge/workspace-9%20crates-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -66,12 +66,13 @@ It is also a **learning artifact**: the code is heavily commented with the *why*
 
 ## 2. Project Status — What Works Today
 
-Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (426 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
+Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (459 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
 
 | Layer | Status | Evidence |
 |---|:-:|---|
 | Envelope encryption, Shamir (GF(256)), HKDF/Argon2id, `mlock` + zeroize | ✅ | 25 unit + 7 property tests |
 | Key canary: a reconstructed key is *verified* before it is accepted | ✅ | 5 canary tests + unseal handler tests |
+| **Stored values bound to their secret name** (AES-GCM associated data on the DEK wrap and the data; a ciphertext copied to another name does not decrypt) | ✅ | 4 envelope tests, 1 property test, 10 codec tests, 4 handler tests including the copy attack; legacy values still readable, counted and audited (§5.1) |
 | Raft elections, **log replication, majority commit, apply loop** | ✅ | 74 consensus tests incl. real multi-node clusters over a cuttable network |
 | **Durable Raft state** (term, vote, log; CRC-checked WAL, fsync before replying) | ✅ | Restart-the-whole-cluster test; disk-failure test; torn-tail recovery tests |
 | **Writes gated on majority commit**; storage changed only by the apply loop | ✅ | A leader without a majority returns 504 and writes nothing (tested) |
@@ -439,8 +440,20 @@ EnvelopeCiphertext  (bincode-serialized, stored at  secrets/<key>)
 
 - Random 96-bit nonces from `OsRng`, a new one for *every* encryption.
 - Wrong-length KEK (≠ 32 bytes) is rejected up front.
+- **Bound to the secret's name (phase 31).** A stored secret is sealed with `encrypt_with_aad`, whose associated data is a fixed domain string followed by the secret's name; both the DEK wrap and the data encryption carry it. A ciphertext only decrypts when read under the name it was written under, so someone who can write to storage (or restore a backup) but has no key cannot copy `prod/db-password`'s value into `test/db-password`'s slot and have it handed to whoever may read the latter.
 - The unwrapped DEK lives in a `SecretBytes` and is zeroized when it goes out of scope.
-- Tests: round-trip, wrong KEK fails closed, tampered ciphertext fails closed, wrong key length rejected.
+- Tests: round-trip, wrong KEK fails closed, tampered ciphertext fails closed, wrong key length rejected, a different (or missing) AAD fails closed, a DEK wrap lifted from another value fails closed.
+
+**Stored format** (`crates/api/src/secret_codec.rs`):
+
+```
+bound  (written from phase 31 on):  "SNTLENV" 0x02 | bincode(EnvelopeCiphertext sealed with AAD = domain ‖ name)
+legacy (written before):                            bincode(EnvelopeCiphertext sealed with no AAD)
+```
+
+A legacy value starts with the `u64` length 48 of the wrapped DEK, so its first byte is `0x30` and never the `S` of the prefix: the two formats are told apart without trial decryption. Legacy values are **still readable** by default (`allow_legacy_envelopes = true`), so an upgraded vault keeps working, but they are *not* bound to their names. Each legacy read bumps `sentinel_secret_legacy_envelope_reads_total` and is marked `[legacy envelope, not bound to its name]` in the audit log. Rewriting a secret stores it bound. Once the counter stays at zero across a full read of the vault, set `allow_legacy_envelopes = false`. (A bulk rewrite of every value is planned with key rotation.)
+
+**Upgrade every node before writing.** A node from before phase 31 cannot read a bound value written by an upgraded leader (it answers 500 for that secret).
 
 ### 5.2 Shamir's Secret Sharing
 
@@ -722,7 +735,7 @@ Without compaction the Raft log grows with every write and a node that was offli
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` | 26 + 8 + 7 + 8 |
 | `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki`, `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `verify`, `unseal` | 32 + 2 |
 
-**Total: 423 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 459 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `sled 0.34`, `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
 
@@ -833,6 +846,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |
 | `canary_file` | none | The `canary.bin` from `init`, installed into storage at startup |
 | `allow_canary_bootstrap` | `false` | **Dev only**: let the first unseal of an empty vault define the canary |
+| `allow_legacy_envelopes` | `true` | Read secrets stored before values were bound to their names (§5.1). Turn off once `sentinel_secret_legacy_envelope_reads_total` stays at zero; a legacy value is then refused with 500 until rewritten |
 | `snapshot_threshold` | `1000` | Take a snapshot, and let Raft forget the log entries it replaces, after this many applied entries since the last one. `0` turns taking snapshots off (the Raft log then grows without bound and the node warns at start-up); installing a snapshot a leader sends is always on |
 | `anomaly_min_burst` | `10` | Auto-seal floor: a one-second bucket with fewer than this many secret reads is never flagged. An app that reads N secrets at start-up needs a value above N. Minimum 1 |
 | `insecure_allow_any_client` | `false` | **Dev only**: any valid certificate may do anything. Logs a warning at startup |
@@ -973,7 +987,7 @@ scrape_configs:
       - targets: ["node1:8443"]
 ```
 
-Notes: every request needs a client certificate, so a plain HTTP probe (such as a Kubernetes `httpGet`) cannot call these routes; use a probe that can present a certificate. `/readyz` says whether *this node* should receive traffic (unsealed, audit log writable, Raft responding); it does not prove that the cluster has a leader. Useful alerts: `sentinel_sealed == 1`, `sentinel_audit_healthy == 0`, `sentinel_raft_responsive == 0`, an increase in `sentinel_auto_seals_total` or `sentinel_unseal_failures_total`, and a rapid increase in `sentinel_authz_denials_total`.
+Notes: every request needs a client certificate, so a plain HTTP probe (such as a Kubernetes `httpGet`) cannot call these routes; use a probe that can present a certificate. `/readyz` says whether *this node* should receive traffic (unsealed, audit log writable, Raft responding); it does not prove that the cluster has a leader. Useful alerts: `sentinel_sealed == 1`, `sentinel_audit_healthy == 0`, `sentinel_raft_responsive == 0`, an increase in `sentinel_auto_seals_total` or `sentinel_unseal_failures_total`, any increase in `sentinel_secret_legacy_envelope_reads_total` after legacy values were thought gone, and a rapid increase in `sentinel_authz_denials_total`.
 
 Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log index the Raft log is trimmed to, 0 = never) and the counters `sentinel_raft_snapshots_taken_total`, `sentinel_raft_snapshots_installed_total` and `sentinel_raft_snapshots_sent_total`.
 
@@ -985,7 +999,8 @@ Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log 
 
 | Area | What is proven |
 |---|---|
-| Crypto | Round trips; wrong key and tampered ciphertext fail closed; Shamir for every subset; property tests (no panics on arbitrary input) |
+| Crypto | Round trips; wrong key, tampered ciphertext and a different associated-data context fail closed; Shamir for every subset; property tests (no panics on arbitrary input; AAD binds the context) |
+| Stored values | A value opens only under its own name and key; a copy into another name's slot is refused by the handler; legacy values open only when allowed, are counted and audited; every single-bit flip fails closed; garbage never panics |
 | Key canary | Only the right key verifies; wrong lengths and tampering do not panic |
 | Raft state machine | Vote rules, log rules, commit only by current-term replicas (Figure 8), one-step back-off per rejection, reordered/duplicated/stale replies |
 | Raft actor | Real multi-node clusters over a network that can be cut: ordering, catch-up, a deposed leader's write never applied, fail-stop on disk failure, restart of the **whole cluster** loses nothing, a restarted node cannot vote twice |
@@ -1136,6 +1151,7 @@ Running the PowerShell 7 step for the first time on that sandbox (one core, debu
 | Property | Mechanism |
 |---|---|
 | Secrets at rest are ciphertext | AES-256-GCM envelope encryption under the KEK; the Raft log and every follower's disk see only ciphertext |
+| A stored value cannot be moved to another name | Associated data binds each value to its secret name (legacy values excepted, see §5.1) |
 | The KEK never touches disk | Held in `mlock`-ed, zeroizing memory; rebuilt from shares at unseal; `init` never writes it |
 | No single person can unseal | Shamir K-of-N; each holder submits only their own share |
 | A wrong or partial quorum is rejected | The rebuilt key must open the provisioned canary; no trust-on-first-use by default |
@@ -1151,6 +1167,7 @@ Running the PowerShell 7 step for the first time on that sandbox (one core, debu
 | Threat | Mitigation |
 |---|---|
 | Stolen disk or backup | Only ciphertext; the KEK is not on disk. Share files are passphrase-protected |
+| Write access to storage without the key (swapping values between names) | Bound values fail to decrypt under another name; turn `allow_legacy_envelopes` off once no legacy values remain |
 | Rogue application with a valid certificate | Role policy limits it to its role; auto-seal on abnormal read rates |
 | A stolen node certificate | Cannot read secrets or unseal; can still act as a Raft peer (see limits). Revoke the serial |
 | One malicious or coerced key holder | Needs K holders |
@@ -1211,6 +1228,7 @@ The original list of problems in this project (functional gaps, security finding
 13. **Two dependency advisories are accepted, not fixed** (`.cargo/audit.toml`): `rsa` (Marvin timing attack, RUSTSEC-2023-0071, no patched release exists) and `crypto-bigint` 0.5 (RUSTSEC-2026-0387, needs `crypto-bigint` 0.7, which needs a new `yubikey` release). Both are reached **only** through the `yubikey` crate, i.e. the unverified hardware-key feature of `sentinel-cli`. The server does not depend on them, and CI fails if it ever starts to. They go away with the hardware-key redesign (item 1).
 14. **Unmaintained dependencies** (warnings, not vulnerabilities): `bincode` 1.x (used for the envelope and seal-command encodings, so replacing it is a stored-data format migration), and `fxhash` and `instant`, which come in through `sled` 0.34, itself unmaintained. (`rustls-pemfile`, also unmaintained, was replaced by the PEM parser in `rustls-pki-types`, which was already a dependency.) `chrono` (RUSTSEC-2026-0543, unmaintained; it was used only for audit-log timestamps) was replaced in phase 30 by a small `Timestamp` type in `sentinel-audit` built on `time`. It prints and reads exactly the text the log has always had, so existing logs verify unchanged (checked against a log written by the chrono code, and against chrono itself on about 6.7 million instants). One more warning appeared on 2026-12-01: `rustix` (reported unsound for `xattr` calls with a zero-length buffer; it is reached only through `tempfile`, a dev-dependency, so it is in the test builds and not in `sentinel-node` or `sentinel-cli`).
 15. **The daily audit can go red with no change in this repository.** On 2026-12-01 it did, on two advisories published since the last green run: `url` 2.5.8 (RUSTSEC-2026-0592, stack overflow in `Url::origin()` on nested `blob:` URLs; `url` is in both binaries through `reqwest` and `tower-http`; whether anything here calls that function with untrusted input was not established, the URLs come from configuration) and `quinn-udp` 0.5.15 (RUSTSEC-2026-0538; it is in `Cargo.lock` only because `reqwest` has an optional HTTP/3 dependency on `quinn`, and neither `sentinel-node` nor `sentinel-cli` builds it). Both were fixed by a lockfile-only update (phase 23): `url` 2.5.9, `form_urlencoded` 1.2.3 (which `url` 2.5.9 needs) and `quinn-udp` 0.5.16, nothing else; no source file changed. Checked in a Linux sandbox: `cargo audit` exits 1 on the old lockfile and 0 on the new one (the five warnings above remain), and build, all 426 tests and clippy pass. Not checked by that run: Windows and macOS builds (CI does that).
+16. **Values written before phase 31 are not bound to their names.** They stay readable (and swappable by someone with storage write access) until rewritten or until `allow_legacy_envelopes` is turned off (§5.1). There is no bulk rewrite yet; it is planned with key rotation. A cluster must be fully upgraded before an upgraded leader takes writes, because an older node cannot read the bound format.
 
 ---
 
@@ -1263,7 +1281,7 @@ sentinel/
     ├── anomaly/      src/{detector,seal}.rs
     ├── sim/          src/{world,mock_clock,mock_network}.rs   tests/{raft_safety,log_matching}_test.rs
     ├── cli/          src/{main,init,pki,unseal,verify}.rs
-    └── api/          src/{main,config,state,statemachine,bootstrap,transport,errors}.rs
+    └── api/          src/{main,config,state,statemachine,bootstrap,transport,errors,secret_codec}.rs
                       src/handlers/{secrets,unseal,raft,cluster,dashboard,ops}.rs   src/metrics.rs
                       src/middleware/{mtls,authz}.rs   src/routes/mod.rs   dashboard/index.html
 ```

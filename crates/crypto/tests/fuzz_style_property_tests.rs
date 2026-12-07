@@ -68,6 +68,22 @@ proptest! {
         prop_assert_eq!(decrypted, plaintext);
     }
 
+    /// With associated data: the value round-trips under the same AAD and
+    /// is refused under any different one.
+    #[test]
+    fn aad_binds_the_value_to_its_context(
+        plaintext in proptest::collection::vec(any::<u8>(), 0..512),
+        aad in proptest::collection::vec(any::<u8>(), 0..64),
+        other in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let kek = SecretBytes::new(vec![9u8; KEY_LEN]);
+        let env = envelope::encrypt_with_aad(&kek, &plaintext, &aad).unwrap();
+        prop_assert_eq!(envelope::decrypt_with_aad(&kek, &env, &aad).unwrap(), plaintext);
+        if other != aad {
+            prop_assert!(envelope::decrypt_with_aad(&kek, &env, &other).is_err());
+        }
+    }
+
     /// Combining arbitrary garbage "shares" (random x/y pairs, not
     /// produced by `split_secret`) must never panic, regardless of how
     /// many are supplied or what their lengths are.
