@@ -1,0 +1,28 @@
+# CLI reference
+
+[← Back to the README](../README.md) · [Documentation index](README.md)
+
+## 8. CLI Reference
+
+`sentinel-cli <COMMAND>` (build it with `cargo build -p sentinel-cli`; **`cargo test` does not rebuild the binary**).
+
+Commands that talk to a node take `--node <URL> --cert <PEM> --key <PEM> --ca <PEM>`: the client certificate to present and the CA that signed the node's certificate.
+
+| Command | Purpose |
+|---|---|
+| `pki ca --out DIR [--cn NAME] [--days N]` | Create a certificate authority (`ca.crt`, `ca.key`). Refuses to overwrite. |
+| `pki issue --ca DIR --out DIR --cn NAME [--kind node\|client] [--san HOST]... [--uri URI]... [--days N]` | Issue `<cn>.crt` / `<cn>.key`. `node` certs (server + client auth) need at least one `--san`; `client` certs are client-auth only. `--uri` adds a URI SAN (for example a SPIFFE ID) that a `uri:` policy entry can name. |
+| `pki fingerprint FILE` | Print `sha256:<hex>` for a certificate: the policy entry that names exactly that certificate. |
+| `init --holder NAME... --threshold K --out DIR [--format passphrase\|plain] [--passphrase-env-prefix P]` | Provision a vault: generate the root key (never written to disk), split it K-of-N, write `canary.bin`, one share file per holder, and `PROVISIONING.txt`. Self-tests by rebuilding the key from the files it wrote. Refuses to write into a non-empty directory. |
+| `unseal-file --file share-<name>.enc [--passphrase-env VAR]` + node flags | A holder decrypts their share locally and submits just that share. |
+| `submit-share --holder NAME` + node flags | Submit one already-decrypted share (hex on stdin). **Scripting and tests only**: it puts a plaintext share in your shell. |
+| `seal` / `reset-unseal` + node flags | Seal a node now / discard a half-finished unseal session. |
+| `rewrap [--dry-run]` + node flags | Upgrade every secret not yet in the current format (v3, under the keyring's active term) ([§5.1](concepts.md#51-envelope-encryption)). Run against the leader; prints the counts, the names of values that could not be decrypted, and whether `allow_legacy_envelopes` can now be turned off. Waits up to 10 minutes. |
+| `rotate` + node flags | Add a new active data-key term ([§5.1](concepts.md#51-envelope-encryption)). Run against the leader, then `rewrap` to move older values to it. |
+| `rekey start --canary FILE` / `rekey share --file FILE [--new] [--passphrase-env VAR]` / `rekey status` / `rekey cancel` + node flags | Replace the root key with the one behind a new set of shares from `init` ([§5.1](concepts.md#51-envelope-encryption)). A share is decrypted locally, as with `unseal-file`; `--new` marks one of the new set. |
+| `verify [PATH] [--expect-tip HASH] [--expect-entries N] [--allow-torn-tail]` | Verify an audit log (the node's JSON-lines file or a JSON-array export). Exit code is non-zero on any failure. |
+| `unseal [--manifest FILE]` + node flags | Interactive YubiKey unseal. **Unverified on hardware**; see [§13](security.md#13-known-limitations--findings). |
+
+### `verify`: what it can and cannot prove
+
+The hash chain makes any edit, insertion, deletion or reordering **inside** the log detectable. It cannot, by itself, show that the **newest** entries were cut off the end. Record the tip hash somewhere the log's custodian cannot edit (the dashboard shows it, `sentinel-cli verify` prints it) and check it later with `--expect-tip`.
