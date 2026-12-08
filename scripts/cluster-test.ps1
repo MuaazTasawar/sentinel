@@ -15,6 +15,9 @@
     chaos    timed run of writes with random kills and pauses, then a cold restart of all three nodes and a
              check that every acknowledged write is on every node
     all      all of the above in this order (default)
+    bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
+             -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
+             (-BinDir targetelease) for numbers worth quoting.
 
   Needs: target\debug\sentinel-node.exe and sentinel-cli.exe (cargo build -p sentinel-node -p sentinel-cli) and
   an openssl.exe (the one that ships with Git for Windows is found automatically). The client certificates made
@@ -24,8 +27,12 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'restart', 'pause', 'chaos', 'all')]
+    [ValidateSet('smoke', 'restart', 'pause', 'chaos', 'all', 'bench')]
     [string]$Scenario = 'all',
+    [ValidateSet(1, 3)]
+    [int]$NodeCount = 3,
+    [int]$BenchSeconds = 10,
+    [int]$BenchWorkers = 8,
     [string]$BinDir = '',
     [string]$OpenSsl = '',
     [string]$WorkDir = '',
@@ -275,7 +282,7 @@ function Initialize-Environment {
     }
     if ($script:OpenSslPath -eq '') { throw 'openssl not found: pass -OpenSsl <path to openssl.exe>' }
 
-    foreach ($i in 1..3) {
+    foreach ($i in 1..$script:N) {
         $port = $BasePort + $i - 1
         $l = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $port)
         try { $l.Start(); $l.Stop() } catch { throw "port $port is already in use: pass -BasePort <free port>" }
@@ -311,11 +318,11 @@ function Initialize-Environment {
     $r = Invoke-Native $script:Cli @('init', '--holder', 'alice', '--holder', 'bob', '--holder', 'carol', '--threshold', '2', '--out', 'vault', '--format', 'plain') -Cwd $script:Run
     if ($r.Code -ne 0) { throw ('init failed: ' + $r.Out + $r.Err) }
 
-    foreach ($i in 1..3) {
+    foreach ($i in 1..$script:N) {
         $dir = P $script:Run "node$i"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $peers = @()
-        foreach ($j in 1..3) { if ($j -ne $i) { $peers += ("'{0}=https://127.0.0.1:{1}'" -f $j, ($BasePort + $j - 1)) } }
+        foreach ($j in 1..$script:N) { if ($j -ne $i) { $peers += ("'{0}=https://127.0.0.1:{1}'" -f $j, ($BasePort + $j - 1)) } }
         $toml = @(
             "node_id = $i",
             "api_bind_addr = '127.0.0.1:$($BasePort + $i - 1)'",
@@ -330,7 +337,7 @@ function Initialize-Environment {
             "reader_cns = ['app-reader']",
             ('peers = [' + ($peers -join ', ') + ']'),
             "peer_cns = ['node1', 'node2', 'node3']",
-            'snapshot_threshold = 10',
+            ('snapshot_threshold = {0}' -f $script:SnapshotThreshold),
             'anomaly_min_burst = 100000'
         ) -join "`n"
         Write-Utf8NoBom (P $dir '.env.toml') ($toml + "`n")
@@ -632,20 +639,20 @@ function Test-AuditChain([int]$i) {
 
 # Starts every node that is not running, waits for them to answer, unseals the sealed ones, waits for a leader.
 function Ensure-ClusterReady([bool]$ReportSealedStart = $false) {
-    foreach ($i in 1..3) {
+    foreach ($i in 1..$script:N) {
         if ($script:Nodes[$i].Paused) { Resume-Node $i }
         if (-not (Test-Alive $i)) { Start-Node $i }
     }
-    foreach ($i in 1..3) {
+    foreach ($i in 1..$script:N) {
         $up = Wait-Until { $null -ne (Get-NodeStatus $i) } 30
         if (-not $up) { throw "node $i does not answer on port $($script:Nodes[$i].Port) - see $($script:Nodes[$i].Dir)" }
     }
     if ($ReportSealedStart) {
         $allSealed = $true
-        foreach ($i in 1..3) { if (((Get-Sealed $i) -ne 1) -or ((Get-Ready $i) -ne 503)) { $allSealed = $false } }
-        Check 'a freshly started node is sealed (sentinel_sealed 1, readyz 503) on all three nodes' $allSealed
+        foreach ($i in 1..$script:N) { if (((Get-Sealed $i) -ne 1) -or ((Get-Ready $i) -ne 503)) { $allSealed = $false } }
+        Check 'a freshly started node is sealed (sentinel_sealed 1, readyz 503) on every node' $allSealed
     }
-    foreach ($i in 1..3) {
+    foreach ($i in 1..$script:N) {
         if ((Get-Ready $i) -ne 200) {
             if (-not (Unseal-Node $i)) { throw "could not unseal node $i" }
         }
@@ -902,8 +909,43 @@ function Scenario-Chaos {
     Check 'all three nodes hold exactly the same set of keys' (($sets[0] -ceq $sets[1]) -and ($sets[1] -ceq $sets[2]) -and ($sets[0] -ne ''))
 }
 
+function Scenario-Bench {
+    Section ('bench: {0} node(s), {1} workers, {2} s per phase' -f $script:N, $BenchWorkers, $BenchSeconds)
+    Ensure-ClusterReady
+    $leader = Wait-ForLeader
+    Log ('leader: node {0}' -f $leader)
+    try {
+        $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1)
+        Log ('machine: {0}, {1} cores / {2} threads' -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors)
+    } catch { Log 'machine: not readable' }
+    $timeout = 3 * $BenchSeconds + 120
+    $r = Invoke-Native $script:Cli @('bench', '--node', ('https://127.0.0.1:{0}' -f $script:Nodes[$leader].Port),
+        '--cert', (P $script:PkiDir 'app-writer.crt'), '--key', (P $script:PkiDir 'app-writer.key'),
+        '--ca', (P $script:PkiDir 'ca.crt'), '--workers', [string]$BenchWorkers, '--seconds', [string]$BenchSeconds,
+        '--json') $null '' $timeout
+    Check 'sentinel-cli bench ran to the end' ($r.Code -eq 0) (([string]$r.Err).Trim())
+    if ($r.Code -ne 0) { return }
+    $json = ([string]$r.Out).Trim()
+    Write-Utf8NoBom (P $script:Run 'bench.json') ($json + "`n")
+    $res = $json | ConvertFrom-Json
+    $errors = 0
+    Log ('{0,-16} {1,9} {2,10} {3,10} {4,10} {5,10}' -f 'phase', 'ok', 'ops/s', 'p50 ms', 'p99 ms', 'max ms')
+    foreach ($p in $res.phases) {
+        Log ('{0,-16} {1,9} {2,10} {3,10:N2} {4,10:N2} {5,10:N2}' -f $p.phase, $p.ok, $p.ops_per_sec, ($p.p50_us / 1000), ($p.p99_us / 1000), ($p.max_us / 1000))
+        foreach ($e in $p.errors.PSObject.Properties) { $errors += [int]$e.Value; Log ('  {0}: {1} x {2}' -f $p.phase, $e.Value, $e.Name) 'Yellow' }
+    }
+    Check 'no benchmark request failed' ($errors -eq 0) ('{0} failed requests' -f $errors)
+    Check 'the node did not seal itself during the benchmark' ((Get-Sealed $leader) -eq 0)
+    Log ('numbers saved to ' + (P $script:Run 'bench.json'))
+}
+
 # ---------------------------------------------------------------- main
 $script:SeedValue = $Seed
+if (($NodeCount -ne 3) -and ($Scenario -ne 'bench')) { throw '-NodeCount 1 is only for -Scenario bench; the other scenarios need three nodes' }
+$script:N = $NodeCount
+# The other scenarios want snapshots to happen constantly; a benchmark wants the default behaviour of a real node.
+$script:SnapshotThreshold = 10
+if ($Scenario -eq 'bench') { $script:SnapshotThreshold = 10000 }
 if ($script:SeedValue -eq 0) { $script:SeedValue = [Environment]::TickCount }
 if ($BinDir -ne '') { $script:Bin = $BinDir }
 else { $script:Bin = P (P (Split-Path -Parent $PSScriptRoot) 'target') 'debug' }
@@ -942,6 +984,7 @@ try {
                 'restart' { Scenario-Restart }
                 'pause'   { Scenario-Pause }
                 'chaos'   { Scenario-Chaos }
+                'bench'   { Scenario-Bench }
             }
         } catch {
             Check "scenario $s ran to the end" $false $_.Exception.Message
@@ -949,14 +992,14 @@ try {
     }
 
     Section 'final checks'
-    foreach ($i in 1..3) {
+    foreach ($i in 1..$script:N) {
         if (Test-Alive $i) {
             $a = Test-AuditChain $i
             Check "node $i audit hash chain verifies" $a.Ok $a.Note
         }
     }
     $panics = 0
-    foreach ($i in 1..3) { if ((Get-NodeLogText $i) -match 'panicked at') { $panics++ } }
+    foreach ($i in 1..$script:N) { if ((Get-NodeLogText $i) -match 'panicked at') { $panics++ } }
     Check 'no node logged a panic' ($panics -eq 0)
 } catch {
     Log ('ABORTED: ' + $_.Exception.Message) 'Red'

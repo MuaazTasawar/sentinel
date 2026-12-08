@@ -123,6 +123,37 @@ impl NodeClient {
         }
     }
 
+    /// `PUT /secrets/{key}` with a raw value; returns the HTTP status. Used by
+    /// `bench`. The body is read to the end so the connection is reused.
+    pub fn put_secret(&self, key: &str, value: Vec<u8>) -> anyhow::Result<u16> {
+        let resp = self
+            .http
+            .put(format!("{}/secrets/{key}", self.base))
+            .body(value)
+            .send()
+            .context("could not reach the node")?;
+        let status = resp.status().as_u16();
+        let _ = resp.bytes();
+        Ok(status)
+    }
+
+    /// `GET /secrets/{key}`, linearizable when `consistent`; returns the HTTP
+    /// status. Used by `bench`.
+    pub fn get_secret(&self, key: &str, consistent: bool) -> anyhow::Result<u16> {
+        let mut url = format!("{}/secrets/{key}", self.base);
+        if consistent {
+            url.push_str("?consistent=true");
+        }
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .context("could not reach the node")?;
+        let status = resp.status().as_u16();
+        let _ = resp.bytes();
+        Ok(status)
+    }
+
     /// Sends one request and returns the status and the JSON body (`Null`
     /// when there is none).
     fn send(

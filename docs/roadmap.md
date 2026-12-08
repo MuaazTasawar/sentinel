@@ -32,5 +32,7 @@
 - [x] First release, v0.1.0: built by the release workflow on its first run, checksums verified, Windows binaries pass the real-process cluster scenarios, Linux binaries checked on Ubuntu 24.04 (phase 39). The macOS archive has not been run.
 - [x] Documentation split into `docs/`, with the test count kept in one place and checked by CI (phase 38).
 - [ ] Signed releases (for example Sigstore or minisign) and a container image.
+- [x] Benchmarks: `sentinel-cli bench` and `cluster-test.ps1 -Scenario bench`; results for 1 and 3 nodes in [§17](performance.md#17-performance) (phase 40).
+- [ ] Group commit: make many proposals, applies and audit entries durable with one fsync. On one machine, 3-node writes do not scale with clients ([§17.3](performance.md#173-what-the-numbers-say)).
 
 **Done in phases 12-19:** everything in [§13.1](security.md#131-resolved).

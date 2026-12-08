@@ -1,0 +1,71 @@
+# Performance
+
+[← Back to the README](../README.md) · [Documentation index](README.md)
+
+## 17. Performance
+
+### 17.1 What was measured, and how
+
+`sentinel-cli bench` (phase 40) is a closed-loop load generator. Each worker is a separate client with its own mTLS connection: it sends one request, waits for the answer, records the time, and sends the next, for a fixed time per phase. Every latency is the full round trip a real client sees: TLS, authorization, the audit append, and for writes the Raft commit on a majority. Before the first phase every key is written once, so reads never miss.
+
+| Phase | Request |
+|---|---|
+| `write` | `PUT /secrets/bench-NNNNNN` with a 256-byte value, over a set of 200 keys |
+| `read` | `GET /secrets/bench-NNNNNN`, served from the leader's local state |
+| `read-consistent` | `GET ...?consistent=true`: the leader first confirms it is still leader with a heartbeat round to a majority ([§5.6](concepts.md#56-raft-consensus)) |
+
+The runs below come from `scripts/cluster-test.ps1 -Scenario bench`, which provisions a fresh vault, starts 1 or 3 real `sentinel-node` processes, unseals them, and runs the benchmark against the leader with a writer certificate:
+
+```powershell
+cargo build --release -p sentinel-node -p sentinel-cli
+.\scripts\cluster-test.ps1 -Scenario bench -NodeCount 3 -BenchWorkers 8 -BenchSeconds 10 -BinDir .\target\release
+```
+
+The numbers are also saved as `bench.json` in the run folder. Against a cluster of your own, run the command directly (point it at the leader; a follower answers writes and consistent reads with 421):
+
+```bash
+sentinel-cli bench --node https://leader:8443 --cert app-writer.crt --key app-writer.key --ca ca.crt \
+  --workers 8 --seconds 10 [--value-bytes 256] [--keys 200] [--phases write,read,read-consistent] [--json]
+```
+
+The node under test needs a large `anomaly_min_burst` (the script sets 100000): hundreds of reads a second are exactly what the auto-seal is built to stop ([§5.10](concepts.md#510-rolling-z-score-anomaly-detection)), and a sealed node answers 503. The command reports any 503 with that hint.
+
+### 17.2 Results (phase 40)
+
+**Machine:** one laptop, Intel Core i7-7500U (2 cores, 4 threads, 2017), Windows 10, node data on a SATA SSD (Samsung 870 EVO). The client and every node run on this one machine and share its CPU and its disk, over loopback. Release builds of v0.1.0 plus phase 40. All runs: 0 failed requests, no seal, every audit chain verified afterwards.
+
+**8 concurrent clients, 10 s per phase**
+
+| Cluster | Phase | ops/s | p50 | p90 | p99 | max |
+|---|---|--:|--:|--:|--:|--:|
+| 1 node | write | 217 | 32.3 ms | 53.9 ms | 73.0 ms | 96.3 ms |
+| 1 node | read | 502 | 15.3 ms | 21.7 ms | 31.0 ms | 52.4 ms |
+| 1 node | read-consistent | 453 | 17.5 ms | 23.3 ms | 31.6 ms | 43.3 ms |
+| 3 nodes | write | 57 | 138.6 ms | 163.5 ms | 185.8 ms | 206.1 ms |
+| 3 nodes | read | 415 | 16.9 ms | 27.2 ms | 64.2 ms | 179.5 ms |
+| 3 nodes | read-consistent | 394 | 19.7 ms | 29.0 ms | 39.0 ms | 51.4 ms |
+
+**1 client, 8 s per phase** (latency without queueing)
+
+| Cluster | Phase | ops/s | p50 | p99 | max |
+|---|---|--:|--:|--:|--:|
+| 1 node | write | 112 | 8.7 ms | 16.0 ms | 63.0 ms |
+| 1 node | read | 427 | 2.2 ms | 5.2 ms | 8.3 ms |
+| 1 node | read-consistent | 430 | 2.2 ms | 4.9 ms | 10.8 ms |
+| 3 nodes | write | 48 | 21.0 ms | 32.1 ms | 43.1 ms |
+| 3 nodes | read | 402 | 2.4 ms | 4.8 ms | 8.1 ms |
+| 3 nodes | read-consistent | 355 | 2.7 ms | 5.3 ms | 9.7 ms |
+
+### 17.3 What the numbers say
+
+- **A read costs about 2.3 ms end to end** with one client, including mTLS, the authorization check and a durable audit append. With 8 clients on a 2-core machine that also runs the client, reads saturate the CPU at 400-500 per second and the median rises to 15-20 ms: that is queueing, not the vault getting slower per request.
+- **A linearizable read costs about 0.25 ms more on loopback** (2.65 ms against 2.41 ms with one client on 3 nodes): one heartbeat round to a majority. On a real network it costs one network round trip more; it is opt-in for that reason.
+- **A write on one node takes about 8.7 ms** with one client: the Raft WAL, the storage commit and the audit log are each made durable (fsync) before the client is answered.
+- **Writes on three nodes do not scale with clients.** One client gets 48 writes/s; eight get 57. Each write is made durable separately on every node (the leader's WAL, each follower's WAL, then storage and audit on all three as the entry is applied), and here all three nodes share one disk, so the fsyncs queue behind each other. The code replicates each proposal at once with no limit on requests in flight (checked in `replicate_to`), so the cause is very likely the one-fsync-per-entry design, not a wait in Raft. This is a likely cause, not a measured one: a profile has not been taken.
+
+### 17.4 What these numbers are not
+
+- **Not a multi-host result.** Every node shared one CPU and one disk with the others and with the client; on separate machines each node has its own disk, which removes the contention above and adds a network round trip per write. Phase 41 measures that.
+- **Not a tuned result.** No batching ("group commit": many proposals or many audit entries made durable by one fsync) exists yet; it is on the [roadmap](roadmap.md) and would be the first thing to change for write throughput.
+- **Not a comparison.** No other vault was measured on this machine, so nothing here says Sentinel is faster or slower than anything else.
+- **Short runs.** 8-10 s per phase, one run each. Expect a few percent of noise between runs; the shape (reads far cheaper than writes, 3-node writes bound by fsyncs) is what to take away, not the exact figures.

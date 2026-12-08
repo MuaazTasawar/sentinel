@@ -34,10 +34,10 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-anomaly` | 18 |
 | `sentinel-node` | 187 |
 | `sentinel-sim` | 26 + 8 + 7 + 8 |
-| `sentinel-cli` | 40 + 2 |
+| `sentinel-cli` | 49 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 538 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 547 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 

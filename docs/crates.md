@@ -14,7 +14,7 @@
 | `sentinel-anomaly` | `crates/anomaly` | Access-rate detection | `AnomalyDetector::{record_access, snapshot}`, `AnomalyReport`, `SealCommand` |
 | `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` |
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` |
-| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki` (issue, fingerprint), `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `verify`, `unseal` |
+| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki` (issue, fingerprint), `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `bench`, `verify`, `unseal` |
 
 Test counts per crate are kept in one place: [Testing, tests by crate](testing.md#tests-by-crate).
 
@@ -41,7 +41,8 @@ sentinel/
 ├── docs/                         # the full documentation, one file per topic (docs/README.md is the index)
 ├── scripts/
 │   ├── check-test-count.sh       # CI: the documented test total must match cargo test (§11.1)
-│   └── cluster-test.ps1          # real-process cluster scenarios; Windows PowerShell 5.1 and PowerShell 7 (§11.6)
+│   └── cluster-test.ps1          # real-process cluster scenarios; Windows PowerShell 5.1 and PowerShell 7 (§11.6);
+│                                 # -Scenario bench: throughput and latency on 1 or 3 nodes (§17)
 └── crates/
     ├── crypto/       src/{envelope,shamir,kdf,canary,secret}.rs   tests/ (property)   fuzz/ (own workspace)
     ├── storage/      src/{lib,redb_backend,migrate,sled_backend}.rs
@@ -50,7 +51,7 @@ sentinel/
     ├── hardware/     src/{quorum,yubikey_piv}.rs                   (hardware path unverified)
     ├── anomaly/      src/{detector,seal}.rs
     ├── sim/          src/{world,mock_clock,mock_network}.rs   tests/{raft_safety,log_matching}_test.rs
-    ├── cli/          src/{main,init,pki,unseal,verify}.rs
+    ├── cli/          src/{main,init,pki,unseal,verify,bench}.rs
     └── api/          src/{main,config,state,statemachine,bootstrap,transport,errors,secret_codec,keyring}.rs
                       src/handlers/{secrets,unseal,rewrap,keys,raft,cluster,dashboard,ops}.rs   src/metrics.rs
                       src/middleware/{mtls,authz}.rs   src/routes/mod.rs   dashboard/index.html

@@ -1,5 +1,6 @@
 #[macro_use]
 mod out;
+mod bench;
 mod init;
 mod pki;
 mod unseal;
@@ -68,6 +69,34 @@ enum Commands {
     /// quorum of the current shares and a quorum of the new ones.
     #[command(subcommand)]
     Rekey(RekeyCommand),
+    /// Measure throughput and latency against a running node: N concurrent
+    /// clients write and read for a fixed time. Point it at the leader with a
+    /// writer certificate. Writes real secrets named <prefix>NNNNNN.
+    Bench {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// Concurrent clients, each with its own mTLS connection.
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        /// Length of each phase, in seconds.
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        /// Size of each written value, in bytes.
+        #[arg(long, default_value_t = 256)]
+        value_bytes: usize,
+        /// Number of distinct keys written and read.
+        #[arg(long, default_value_t = 200)]
+        keys: usize,
+        /// Prefix of the benchmark's key names.
+        #[arg(long, default_value = "bench-")]
+        prefix: String,
+        /// Phases to run, in order: write, read, read-consistent.
+        #[arg(long, default_value = "write,read,read-consistent")]
+        phases: String,
+        /// Print one JSON object instead of the table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Discard a half-finished unseal session on the node.
     ResetUnseal {
         #[command(flatten)]
@@ -318,6 +347,39 @@ fn main() -> anyhow::Result<()> {
             let report = NodeClient::connect(&node)?.rewrap(dry_run)?;
             for line in rewrap_summary(&report) {
                 outln!("{line}");
+            }
+            Ok(())
+        }
+        Commands::Bench {
+            node,
+            workers,
+            seconds,
+            value_bytes,
+            keys,
+            prefix,
+            phases,
+            json,
+        } => {
+            let opts = bench::Options {
+                workers,
+                duration: std::time::Duration::from_secs(seconds),
+                value_bytes,
+                keys,
+                prefix,
+                phases: bench::Phase::parse_list(&phases)?,
+            };
+            let results = bench::run(&node, &opts)?;
+            if json {
+                let v = serde_json::json!({
+                    "workers": opts.workers,
+                    "seconds": seconds,
+                    "value_bytes": opts.value_bytes,
+                    "keys": opts.keys,
+                    "phases": results.iter().map(bench::PhaseResult::to_json).collect::<Vec<_>>(),
+                });
+                outln!("{v}");
+            } else {
+                outln!("{}", bench::table(&results).trim_end());
             }
             Ok(())
         }
