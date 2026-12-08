@@ -33,6 +33,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 | [Crates and layout](docs/crates.md) | What each crate does, key dependencies, the source tree |
 | [Testing](docs/testing.md) | Test inventory and counts, the simulator, real-process runs, bugs found |
 | [Security](docs/security.md) | Guarantees, threat model, non-goals, known limitations and findings |
+| [Performance](docs/performance.md) | Benchmarking with `sentinel-cli bench`, measured throughput and latency on 1 and 3 nodes |
 | [Roadmap](docs/roadmap.md) | What is done and what is next |
 
 Section numbers (§5.1, §13.2, ...) are kept across the files, so a reference such as §11.6 still points at one place.

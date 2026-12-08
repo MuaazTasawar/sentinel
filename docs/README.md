@@ -14,5 +14,6 @@
 | [testing.md](testing.md) | §11 Testing, fuzzing and verification, including the test counts per crate |
 | [security.md](security.md) | §12 Security model, §13 Known limitations and findings |
 | [roadmap.md](roadmap.md) | §14 Roadmap |
+| [performance.md](performance.md) | §17 Performance: how to benchmark, measured throughput and latency, and what limits them |
 
 The section numbers are the ones the README used before it was split, so a reference such as §13.2 in code comments, commit messages or old issues still names one section.
