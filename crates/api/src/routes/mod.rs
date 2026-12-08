@@ -3,7 +3,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 
-use crate::handlers::{cluster, dashboard, ops, raft, rewrap, secrets, unseal};
+use crate::handlers::{cluster, dashboard, keys, ops, raft, rewrap, secrets, unseal};
 use crate::middleware::authz::{
     require_admin, require_cluster_rpc, require_observe, require_read, require_view, require_write,
 };
@@ -42,6 +42,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sys/seal", post(unseal::seal))
         // Re-seal legacy values bound to their names; returns counts only.
         .route("/sys/rewrap", post(rewrap::rewrap))
+        // Key changes: a new data-key term, or a new root key with new shares.
+        .route("/sys/rotate", post(keys::rotate))
+        .route(
+            "/sys/rekey",
+            post(keys::start_rekey)
+                .get(keys::rekey_status)
+                .delete(keys::cancel_rekey),
+        )
+        .route("/sys/rekey/share", post(keys::submit_rekey_share))
         .route_layer(from_fn_with_state(state.clone(), require_admin));
 
     // Health, readiness and metrics: monitors and admins. Deliberately a
@@ -244,6 +253,11 @@ mod tests {
             (Method::POST, "/sys/unseal"),
             (Method::DELETE, "/sys/unseal"),
             (Method::POST, "/sys/rewrap"),
+            (Method::POST, "/sys/rotate"),
+            (Method::POST, "/sys/rekey"),
+            (Method::GET, "/sys/rekey"),
+            (Method::DELETE, "/sys/rekey"),
+            (Method::POST, "/sys/rekey/share"),
             (Method::POST, "/raft/vote"),
             (Method::POST, "/raft/append-entries"),
             (Method::POST, "/raft/install-snapshot"),
@@ -474,6 +488,47 @@ mod tests {
                 ""
             )
             .await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn only_admins_may_rotate_or_rekey() {
+        let (mut state, _dir) = unsealed_state().await;
+        state.policy = Arc::new(real_policy());
+        for who in ["app-w", "app-r", "node2", "watcher", "stranger"] {
+            for (method, uri, body) in [
+                (Method::POST, "/sys/rotate", ""),
+                (Method::POST, "/sys/rekey", r#"{"canary":"00"}"#),
+                (Method::GET, "/sys/rekey", ""),
+                (Method::DELETE, "/sys/rekey", ""),
+                (
+                    Method::POST,
+                    "/sys/rekey/share",
+                    r#"{"holder_id":"x","key":"new","share":"00"}"#,
+                ),
+            ] {
+                assert_eq!(
+                    call(&state, Some(who), method.clone(), uri, body).await,
+                    StatusCode::FORBIDDEN,
+                    "{who} {method} {uri}"
+                );
+            }
+        }
+        assert!(
+            state
+                .storage
+                .get(crate::keyring::KEYRING_KEY)
+                .await
+                .is_err(),
+            "a refused rotation changes nothing"
+        );
+        assert_eq!(
+            call(&state, Some("root"), Method::GET, "/sys/rekey", "").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&state, Some("root"), Method::POST, "/sys/rotate", "").await,
             StatusCode::OK
         );
     }

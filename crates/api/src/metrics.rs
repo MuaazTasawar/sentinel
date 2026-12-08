@@ -34,6 +34,10 @@ pub struct Metrics {
     pub legacy_envelope_reads: AtomicU64,
     /// Legacy values rewritten in the bound format by `POST /sys/rewrap`.
     pub secret_rewraps: AtomicU64,
+    /// New data-key terms added to the keyring by `POST /sys/rotate`.
+    pub keyring_rotations: AtomicU64,
+    /// Root-key replacements completed on this node (`/sys/rekey`).
+    pub rekeys: AtomicU64,
 }
 
 impl Metrics {

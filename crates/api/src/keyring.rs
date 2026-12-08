@@ -98,8 +98,24 @@ impl Keyring {
         self.terms.get(&term)
     }
 
+    /// Adds a fresh key under a new term (one past the highest) and makes it
+    /// the active one. Older terms stay, so values sealed under them remain
+    /// readable until a rewrap moves them to the new term. Returns the new term.
+    pub fn rotate(&mut self) -> Result<u32, AppError> {
+        let next = self
+            .terms
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| AppError::Conflict("the keyring has no term numbers left".into()))?;
+        self.terms.insert(next, envelope::generate_key());
+        self.active = next;
+        Ok(next)
+    }
+
     /// Every term the keyring holds, oldest first.
-    #[cfg(test)]
     pub fn terms(&self) -> impl Iterator<Item = u32> + '_ {
         self.terms.keys().copied()
     }
@@ -170,12 +186,18 @@ pub async fn stored(storage: &dyn Storage) -> Result<Option<Vec<u8>>, StorageErr
 /// Opens this node's keyring with its root key. `None` if no keyring has
 /// been created yet; `Sealed` if the node has no root key.
 pub async fn load(state: &AppState) -> Result<Option<Keyring>, AppError> {
+    Ok(load_with_blob(state).await?.map(|(keyring, _)| keyring))
+}
+
+/// [`load`], with the exact stored bytes the keyring was opened from: what a
+/// compare-and-swap that changes this keyring must expect.
+pub async fn load_with_blob(state: &AppState) -> Result<Option<(Keyring, Vec<u8>)>, AppError> {
     let Some(blob) = stored(&*state.storage).await? else {
         return Ok(None);
     };
     let guard = state.kek.lock().await;
     let root = guard.as_ref().ok_or(AppError::Sealed)?;
-    Keyring::open(root, &blob).map(Some)
+    Keyring::open(root, &blob).map(|keyring| Some((keyring, blob)))
 }
 
 /// The keyring, creating it first if the vault has none. Creating it is a
@@ -223,6 +245,22 @@ mod tests {
         assert_eq!(opened.active().0, 1);
         assert_eq!(opened.active().1.expose(), ring.active().1.expose());
         assert_eq!(opened.terms().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn rotating_adds_a_new_active_term_and_keeps_the_old_ones() {
+        let mut ring = Keyring::generate();
+        let first = ring.active().1.expose().to_vec();
+        assert_eq!(ring.rotate().unwrap(), 2);
+        assert_eq!(ring.rotate().unwrap(), 3);
+        assert_eq!(ring.active().0, 3);
+        assert_eq!(ring.terms().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(ring.term(1).unwrap().expose(), first.as_slice());
+        assert_ne!(ring.term(2).unwrap().expose(), first.as_slice());
+
+        let reopened = Keyring::open(&root(1), &ring.seal(&root(1)).unwrap()).unwrap();
+        assert_eq!(reopened.active().0, 3);
+        assert_eq!(reopened.term(1).unwrap().expose(), first.as_slice());
     }
 
     #[test]

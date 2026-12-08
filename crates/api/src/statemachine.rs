@@ -34,6 +34,7 @@ use sentinel_consensus::{ApplyItem, LogEntry};
 use sentinel_crypto::SecretBytes;
 use sentinel_storage::{Storage, StorageError};
 
+use crate::handlers::unseal::CANARY_KEY;
 use crate::snapshot::{LAST_SEAL_KEY, SnapshotPolicy, build_image, decode_image, restore_image};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -91,6 +92,23 @@ pub enum Command {
     SetKeyring {
         expected: Option<Vec<u8>>,
         blob: Vec<u8>,
+    },
+    /// Replaces the root key (see `handlers::keys`). Stores `keyring` (the
+    /// same data keys, sealed under the new root key) and `canary` (the new
+    /// root key's canary) **only if** the stored keyring and canary are
+    /// exactly `expected_keyring` and `expected_canary`; otherwise it does
+    /// nothing. When it applies, every node seals: the root key it holds no
+    /// longer opens the keyring, and it is unsealed again with the new
+    /// shares. It is recorded like a seal, so a node that catches up from a
+    /// snapshot covering it seals too.
+    ///
+    /// Added in phase 34b. A node from before it skips it and would keep the
+    /// old keyring and canary: upgrade every node before a rekey.
+    Rekey {
+        expected_keyring: Vec<u8>,
+        keyring: Vec<u8>,
+        expected_canary: Vec<u8>,
+        canary: Vec<u8>,
     },
 }
 
@@ -370,6 +388,44 @@ async fn apply_entry(
                 Err(e) => return Err(e),
             }
         }
+        Some(Command::Rekey {
+            expected_keyring,
+            keyring,
+            expected_canary,
+            canary,
+        }) => {
+            let current_keyring = crate::keyring::stored(storage).await?;
+            let current_canary = match storage.get(CANARY_KEY).await {
+                Ok(c) => Some(c),
+                Err(StorageError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            };
+            // Each slot must hold either what the proposer read or what this
+            // command writes: the second case is a replay of an apply that
+            // stopped between the two writes (the applied index had not
+            // moved yet), which must finish rather than be refused.
+            let keyring_ok = current_keyring.as_ref() == Some(&expected_keyring)
+                || current_keyring.as_ref() == Some(&keyring);
+            let canary_ok = current_canary.as_ref() == Some(&expected_canary)
+                || current_canary.as_ref() == Some(&canary);
+            if !(keyring_ok && canary_ok) {
+                audit.lock().await.append(format!(
+                    "rekey at log index {} not applied: the keyring or the key canary changed before it committed",
+                    entry.index
+                ));
+                return Ok(());
+            }
+            storage.put(crate::keyring::KEYRING_KEY, keyring).await?;
+            storage.put(CANARY_KEY, canary).await?;
+            *kek.lock().await = None;
+            storage
+                .put(LAST_SEAL_KEY, entry.index.to_be_bytes().to_vec())
+                .await?;
+            audit.lock().await.append(format!(
+                "vault REKEYED (log index {}): the root key was replaced and this node sealed; unseal it with the new shares",
+                entry.index
+            ));
+        }
         Some(Command::Seal { reason }) => {
             *kek.lock().await = None;
             audit.lock().await.append(format!(
@@ -415,6 +471,12 @@ mod tests {
             Command::SetKeyring {
                 expected: Some(vec![9]),
                 blob: vec![8],
+            },
+            Command::Rekey {
+                expected_keyring: vec![1],
+                keyring: vec![2],
+                expected_canary: vec![3],
+                canary: vec![4],
             },
         ];
         for c in cmds {
@@ -542,6 +604,101 @@ mod tests {
             [3, 0, 0, 0],
             "Replace is variant 3, after Put, Delete and Seal"
         );
+        assert_eq!(
+            Command::Rekey {
+                expected_keyring: vec![],
+                keyring: vec![],
+                expected_canary: vec![],
+                canary: vec![],
+            }
+            .encode()[1..5],
+            [5, 0, 0, 0],
+            "Rekey is variant 5, after SetKeyring"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rekey_swaps_keyring_and_canary_only_when_both_match_and_seals_the_node() {
+        let h = harness_with_applied(None).await;
+        h.storage
+            .put(crate::keyring::KEYRING_KEY, vec![1])
+            .await
+            .unwrap();
+        h.storage.put(CANARY_KEY, vec![10]).await.unwrap();
+        let rekey = |ek: u8, k: u8, ec: u8, c: u8| Command::Rekey {
+            expected_keyring: vec![ek],
+            keyring: vec![k],
+            expected_canary: vec![ec],
+            canary: vec![c],
+        };
+
+        // Either expectation stale: nothing changes, the node stays unsealed.
+        h.tx.send(entry(1, &rekey(9, 2, 10, 20))).unwrap();
+        h.tx.send(entry(2, &rekey(1, 2, 99, 20))).unwrap();
+        wait_applied(&h, 2).await;
+        assert_eq!(
+            h.storage.get(crate::keyring::KEYRING_KEY).await.unwrap(),
+            vec![1]
+        );
+        assert_eq!(h.storage.get(CANARY_KEY).await.unwrap(), vec![10]);
+        assert!(h.kek.lock().await.is_some());
+
+        h.tx.send(entry(3, &rekey(1, 2, 10, 20))).unwrap();
+        wait_applied(&h, 3).await;
+        assert_eq!(
+            h.storage.get(crate::keyring::KEYRING_KEY).await.unwrap(),
+            vec![2]
+        );
+        assert_eq!(h.storage.get(CANARY_KEY).await.unwrap(), vec![20]);
+        assert!(h.kek.lock().await.is_none(), "a rekey seals every node");
+        assert_eq!(
+            h.storage.get(LAST_SEAL_KEY).await.unwrap(),
+            3u64.to_be_bytes().to_vec(),
+            "recorded like a seal, so snapshots carry it"
+        );
+
+        let audit = h.audit.lock().await;
+        let events: Vec<&str> = audit.entries().iter().map(|e| e.event.as_str()).collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("rekey at log index"))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.starts_with("vault REKEYED (log index 3)")),
+            "{events:?}"
+        );
+    }
+
+    /// A node that stopped after writing the new keyring but before the new
+    /// canary applies the same entry again on restart; it must finish the
+    /// job, not refuse it because the keyring no longer matches.
+    #[tokio::test]
+    async fn a_rekey_interrupted_between_its_two_writes_finishes_when_replayed() {
+        let h = harness_with_applied(None).await;
+        h.storage
+            .put(crate::keyring::KEYRING_KEY, vec![2])
+            .await
+            .unwrap();
+        h.storage.put(CANARY_KEY, vec![10]).await.unwrap();
+        h.tx.send(entry(
+            1,
+            &Command::Rekey {
+                expected_keyring: vec![1],
+                keyring: vec![2],
+                expected_canary: vec![10],
+                canary: vec![20],
+            },
+        ))
+        .unwrap();
+        wait_applied(&h, 1).await;
+        assert_eq!(h.storage.get(CANARY_KEY).await.unwrap(), vec![20]);
+        assert!(h.kek.lock().await.is_none());
     }
 
     #[tokio::test]

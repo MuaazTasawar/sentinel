@@ -57,6 +57,17 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Add a fresh data key to the keyring and make it the active term. New
+    /// values use it at once; run `rewrap` afterwards to move older values.
+    /// No downtime. Run it against the leader.
+    Rotate {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
+    /// Replace the root key with a new one (new shares from `init`). Needs a
+    /// quorum of the current shares and a quorum of the new ones.
+    #[command(subcommand)]
+    Rekey(RekeyCommand),
     /// Discard a half-finished unseal session on the node.
     ResetUnseal {
         #[command(flatten)]
@@ -115,6 +126,43 @@ enum Commands {
     /// Create or use a certificate authority for the cluster's mTLS.
     #[command(subcommand)]
     Pki(PkiCommand),
+}
+
+#[derive(Subcommand)]
+enum RekeyCommand {
+    /// Start a rekey on the leader, for the canary.bin that `init` wrote
+    /// next to the new shares.
+    Start {
+        #[command(flatten)]
+        node: NodeArgs,
+        #[arg(long)]
+        canary: PathBuf,
+    },
+    /// Submit one holder's share: a current one (the default) or, with
+    /// `--new`, one of the new set. Decrypted locally, like `unseal-file`.
+    Share {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// The share-<name>.enc file.
+        #[arg(long)]
+        file: PathBuf,
+        /// This is a share of the new key, not the current one.
+        #[arg(long)]
+        new: bool,
+        /// Read the passphrase from this environment variable instead of prompting.
+        #[arg(long)]
+        passphrase_env: Option<String>,
+    },
+    /// Show what the rekey in progress still needs.
+    Status {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
+    /// Discard the rekey in progress.
+    Cancel {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -262,6 +310,58 @@ fn main() -> anyhow::Result<()> {
             for line in rewrap_summary(&report) {
                 outln!("{line}");
             }
+            Ok(())
+        }
+        Commands::Rotate { node } => {
+            let body = NodeClient::connect(&node)?.rotate()?;
+            outln!(
+                "keyring rotated: term {} is active ({} terms held). Run `sentinel-cli rewrap` to move older values to it.",
+                body["active_term"],
+                body["terms"]
+            );
+            Ok(())
+        }
+        Commands::Rekey(RekeyCommand::Start { node, canary }) => {
+            let bytes = std::fs::read(&canary)
+                .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", canary.display()))?;
+            let body = NodeClient::connect(&node)?.rekey_start(&bytes)?;
+            outln!("{}", unseal::rekey_line(&body));
+            Ok(())
+        }
+        Commands::Rekey(RekeyCommand::Share {
+            node,
+            file,
+            new,
+            passphrase_env,
+        }) => {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", file.display()))?;
+            let passphrase = match passphrase_env {
+                Some(var) => std::env::var(&var)
+                    .map_err(|_| anyhow::anyhow!("environment variable {var} is not set"))?,
+                None => rpassword::prompt_password("Passphrase: ")?,
+            };
+            let (holder, share_bytes) = init::open_share(&text, &passphrase)?;
+            let which = if new { "new" } else { "current" };
+            let body = NodeClient::connect(&node)?.rekey_share(
+                &holder,
+                which,
+                &init::to_hex(&share_bytes),
+            )?;
+            outln!(
+                "{holder}: {which} share accepted. {}",
+                unseal::rekey_line(&body)
+            );
+            Ok(())
+        }
+        Commands::Rekey(RekeyCommand::Status { node }) => {
+            let body = NodeClient::connect(&node)?.rekey_status()?;
+            outln!("{}", unseal::rekey_line(&body));
+            Ok(())
+        }
+        Commands::Rekey(RekeyCommand::Cancel { node }) => {
+            NodeClient::connect(&node)?.rekey_cancel()?;
+            outln!("rekey cancelled");
             Ok(())
         }
         Commands::ResetUnseal { node } => {

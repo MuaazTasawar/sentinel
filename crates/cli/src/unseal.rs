@@ -123,6 +123,64 @@ impl NodeClient {
         }
     }
 
+    /// Sends one request and returns the status and the JSON body (`Null`
+    /// when there is none).
+    fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> anyhow::Result<(u16, Value)> {
+        let mut req = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let resp = req.send().context("could not reach the node")?;
+        let status = resp.status().as_u16();
+        Ok((status, resp.json().unwrap_or(Value::Null)))
+    }
+
+    /// `POST /sys/rotate`: a new active data-key term.
+    pub fn rotate(&self) -> anyhow::Result<Value> {
+        let (status, body) = self.send(reqwest::Method::POST, "/sys/rotate", None)?;
+        expect_ok(status, &body, "the rotation")
+    }
+
+    /// `POST /sys/rekey` with the new canary.bin.
+    pub fn rekey_start(&self, canary: &[u8]) -> anyhow::Result<Value> {
+        let (status, body) = self.send(
+            reqwest::Method::POST,
+            "/sys/rekey",
+            Some(json!({ "canary": to_hex(canary) })),
+        )?;
+        expect_ok(status, &body, "the rekey")
+    }
+
+    /// `POST /sys/rekey/share`: one holder's `current` or `new` share.
+    pub fn rekey_share(
+        &self,
+        holder_id: &str,
+        which: &str,
+        share_hex: &str,
+    ) -> anyhow::Result<Value> {
+        let (status, body) = self.send(
+            reqwest::Method::POST,
+            "/sys/rekey/share",
+            Some(json!({ "holder_id": holder_id, "key": which, "share": share_hex })),
+        )?;
+        expect_ok(status, &body, "the share")
+    }
+
+    pub fn rekey_status(&self) -> anyhow::Result<Value> {
+        let (status, body) = self.send(reqwest::Method::GET, "/sys/rekey", None)?;
+        expect_ok(status, &body, "the status request")
+    }
+
+    pub fn rekey_cancel(&self) -> anyhow::Result<()> {
+        let (status, body) = self.send(reqwest::Method::DELETE, "/sys/rekey", None)?;
+        expect_ok(status, &body, "the cancellation").map(|_| ())
+    }
+
     pub fn reset_session(&self) -> anyhow::Result<()> {
         let resp = self
             .http
@@ -137,6 +195,41 @@ impl NodeClient {
                 resp.status()
             )
         }
+    }
+}
+
+/// The body of a 2xx answer, or an error carrying the node's message.
+pub fn expect_ok(status: u16, body: &Value, what: &str) -> anyhow::Result<Value> {
+    if (200..300).contains(&status) {
+        return Ok(body.clone());
+    }
+    let why = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("no details");
+    if status == 421 {
+        bail!("this node is not the leader; run this against the leader ({why})")
+    }
+    bail!("node refused {what}: HTTP {status}: {why}")
+}
+
+/// One line for the operator about where a rekey stands.
+pub fn rekey_line(body: &Value) -> String {
+    let n = |f: &str| body.get(f).and_then(Value::as_u64).unwrap_or(0);
+    match body.get("status").and_then(Value::as_str) {
+        Some("rekeyed") => "rekeyed: this node runs on the new key. Every other node is now sealed: unseal each with the new shares (sentinel-cli unseal-file), and point canary_file at the new canary.bin".into(),
+        Some("started") => format!(
+            "rekey started: submit {t} current and {t} new shares (sentinel-cli rekey share)",
+            t = n("threshold")
+        ),
+        Some("collecting") => format!(
+            "rekey in progress: current {}/{t}, new {}/{t}",
+            n("current"),
+            n("new"),
+            t = n("threshold")
+        ),
+        Some("none") => "no rekey in progress".into(),
+        _ => format!("unexpected answer from the node: {body}"),
     }
 }
 
@@ -239,6 +332,47 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("400") && err.contains("nope"), "got: {err}");
+    }
+
+    #[test]
+    fn rekey_answers_become_one_line_each() {
+        assert_eq!(
+            rekey_line(&json!({ "status": "collecting", "current": 2, "new": 1, "threshold": 2 })),
+            "rekey in progress: current 2/2, new 1/2"
+        );
+        assert!(
+            rekey_line(&json!({ "status": "started", "threshold": 3 }))
+                .contains("submit 3 current and 3 new")
+        );
+        assert!(
+            rekey_line(&json!({ "status": "rekeyed" })).contains("unseal each with the new shares")
+        );
+        assert_eq!(
+            rekey_line(&json!({ "status": "none" })),
+            "no rekey in progress"
+        );
+        assert!(rekey_line(&Value::Null).starts_with("unexpected answer"));
+    }
+
+    #[test]
+    fn refusals_carry_the_nodes_message_and_421_names_the_leader() {
+        assert_eq!(
+            expect_ok(201, &json!({"a": 1}), "x").unwrap(),
+            json!({"a": 1})
+        );
+        let err = expect_ok(409, &json!({ "error": "conflict: busy" }), "the rekey")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("409") && err.contains("busy") && err.contains("the rekey"),
+            "{err}"
+        );
+        assert!(
+            expect_ok(421, &Value::Null, "x")
+                .unwrap_err()
+                .to_string()
+                .contains("not the leader")
+        );
     }
 
     #[test]
