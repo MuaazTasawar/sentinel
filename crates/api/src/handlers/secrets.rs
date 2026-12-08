@@ -27,7 +27,7 @@ fn validate_key(key: &str) -> Result<(), AppError> {
 /// secret is read, written, deleted or listed without a durable record. (At
 /// most the single operation in flight when the disk first failed can complete
 /// unrecorded; everything after it is refused. Sealing is never blocked.)
-async fn require_audit_healthy(state: &AppState) -> Result<(), AppError> {
+pub(crate) async fn require_audit_healthy(state: &AppState) -> Result<(), AppError> {
     if state.audit.lock().await.is_healthy() {
         Ok(())
     } else {
@@ -51,7 +51,7 @@ const SLOW_COMMIT: Duration = Duration::from_secs(1);
 /// `stage = "raft"` (the cluster did not commit the entry in time) or the
 /// apply wait (the entry committed but this node's state machine did not
 /// report it applied in time, or has stopped).
-async fn commit(state: &AppState, command: Command) -> Result<(), AppError> {
+pub(crate) async fn commit(state: &AppState, command: Command) -> Result<(), AppError> {
     let started = Instant::now();
     let index = match state
         .raft

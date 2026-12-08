@@ -12,7 +12,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 ![Axum](https://img.shields.io/badge/HTTP-Axum%200.8-5b21b6)
 ![TLS](https://img.shields.io/badge/TLS-rustls%20mTLS-2ea043)
 ![Crypto](https://img.shields.io/badge/AEAD-AES--256--GCM-0f766e)
-![Tests](https://img.shields.io/badge/tests-466%20passing-2ea043)
+![Tests](https://img.shields.io/badge/tests-478%20passing-2ea043)
 ![Crates](https://img.shields.io/badge/workspace-9%20crates-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -66,13 +66,13 @@ It is also a **learning artifact**: the code is heavily commented with the *why*
 
 ## 2. Project Status — What Works Today
 
-Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (466 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
+Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (478 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
 
 | Layer | Status | Evidence |
 |---|:-:|---|
 | Envelope encryption, Shamir (GF(256)), HKDF/Argon2id, `mlock` + zeroize | ✅ | 25 unit + 7 property tests |
 | Key canary: a reconstructed key is *verified* before it is accepted | ✅ | 5 canary tests + unseal handler tests |
-| **Stored values bound to their secret name** (AES-GCM associated data on the DEK wrap and the data; a ciphertext copied to another name does not decrypt) | ✅ | 4 envelope tests, 1 property test, 10 codec tests, 4 handler tests including the copy attack; legacy values still readable, counted and audited (§5.1) |
+| **Stored values bound to their secret name** (AES-GCM associated data on the DEK wrap and the data; a ciphertext copied to another name does not decrypt) | ✅ | 4 envelope tests, 1 property test, 10 codec tests, 4 handler tests including the copy attack; legacy values still readable, counted and audited, and upgraded in bulk by `POST /sys/rewrap` / `sentinel-cli rewrap` (phase 33) through a replicated compare-and-swap; 5 handler, 2 state-machine, 1 route and 4 CLI tests (§5.1) |
 | Raft elections, **log replication, majority commit, apply loop** | ✅ | 74 consensus tests incl. real multi-node clusters over a cuttable network |
 | **Durable Raft state** (term, vote, log; CRC-checked WAL, fsync before replying) | ✅ | Restart-the-whole-cluster test; disk-failure test; torn-tail recovery tests |
 | **Writes gated on majority commit**; storage changed only by the apply loop | ✅ | A leader without a majority returns 504 and writes nothing (tested) |
@@ -451,7 +451,7 @@ bound  (written from phase 31 on):  "SNTLENV" 0x02 | bincode(EnvelopeCiphertext 
 legacy (written before):                            bincode(EnvelopeCiphertext sealed with no AAD)
 ```
 
-A legacy value starts with the `u64` length 48 of the wrapped DEK, so its first byte is `0x30` and never the `S` of the prefix: the two formats are told apart without trial decryption. Legacy values are **still readable** by default (`allow_legacy_envelopes = true`), so an upgraded vault keeps working, but they are *not* bound to their names. Each legacy read bumps `sentinel_secret_legacy_envelope_reads_total` and is marked `[legacy envelope, not bound to its name]` in the audit log. Rewriting a secret stores it bound. Once the counter stays at zero across a full read of the vault, set `allow_legacy_envelopes = false`. (A bulk rewrite of every value is planned with key rotation.)
+A legacy value starts with the `u64` length 48 of the wrapped DEK, so its first byte is `0x30` and never the `S` of the prefix: the two formats are told apart without trial decryption. Legacy values are **still readable** by default (`allow_legacy_envelopes = true`), so an upgraded vault keeps working, but they are *not* bound to their names. Each legacy read bumps `sentinel_secret_legacy_envelope_reads_total` and is marked `[legacy envelope, not bound to its name]` in the audit log. Rewriting a secret stores it bound. To upgrade every legacy value at once, run `sentinel-cli rewrap` against the leader (phase 33; `--dry-run` only counts). For each legacy value it decrypts with the key in memory, seals again bound to the name, and proposes a **compare-and-swap** (`Command::Replace`) that every node applies only if the value is still the one that was read, so a secret a client writes or deletes during the rewrap is left as the client left it. It reports counts (never plaintext), names any value the current key cannot open, is audited, and does not feed the auto-seal detector. Once it reports no legacy values, set `allow_legacy_envelopes = false`.
 
 **Upgrade every node before writing.** A node from before phase 31 cannot read a bound value written by an upgraded leader (it answers 500 for that secret).
 
@@ -737,7 +737,7 @@ Without compaction the Raft log grows with every write and a node that was offli
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` | 26 + 8 + 7 + 8 |
 | `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki`, `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `verify`, `unseal` | 32 + 2 |
 
-**Total: 466 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 478 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `sled 0.34`, `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
 
@@ -756,7 +756,7 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | `GET /cluster/status` | admin, reader, writer | `{role, term, commit_index, applied_index}` |
 | `GET /healthz` | monitor, admin | Liveness: `200 {"status":"ok"}`, or `503` if the Raft actor stops answering (the failure class of an earlier deadlock) |
 | `GET /readyz` | monitor, admin | Readiness: `200 {"ready":true,"role":...}`, or `503 {"ready":false,"reasons":[...]}` while the vault is sealed, the audit log cannot be written, or Raft is unresponsive. It does **not** prove a leader exists; a write sent to a follower still gets `421` |
-| `GET /metrics` | monitor, admin | Prometheus text (format 0.0.4): sealed, audit health and size, Raft term/indexes/leadership, and counters for reads, writes, deletes, denials, auto-seals and unseals. Values are numbers only: no identity or secret name appears in it |
+| `GET /metrics` | monitor, admin | Prometheus text (format 0.0.4): sealed, audit health and size, Raft term/indexes/leadership, and counters for reads, writes, deletes, denials, auto-seals, unseals, legacy-envelope reads and rewraps. Values are numbers only: no identity or secret name appears in it |
 | `GET /secrets` | reader, writer | List secret names (`503` if sealed) |
 | `GET /secrets/{key}` | reader, writer | Decrypt and return. Successful reads feed the anomaly detector |
 | `PUT /secrets/{key}` | writer | Encrypt, replicate, return only after a **majority commit** and local apply. Leader only |
@@ -764,6 +764,7 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | `POST /sys/unseal` | admin | Body `{"holder_id": "...", "share": "<hex>"}`; `{"status":"pending",...}` until the threshold, then `{"status":"unsealed"}` |
 | `DELETE /sys/unseal` | admin | Discard a half-finished unseal session |
 | `POST /sys/seal` | admin | Seal this node now |
+| `POST /sys/rewrap[?dry_run=true]` | admin | Re-seal every legacy secret value bound to its name, one replicated compare-and-swap per value (§5.1). Returns `{dry_run, scanned, already_bound, legacy, upgraded, changed_meanwhile, failed: [names]}`; never plaintext. `503` if sealed; `421` on a follower once there is something to change. A dry run changes nothing and works on any node |
 | `POST /raft/vote` | peer | Raft `RequestVote` |
 | `POST /raft/append-entries` | peer | Raft `AppendEntries` |
 | `POST /raft/install-snapshot` | peer | A leader sends a follower that fell behind its trimmed log a whole snapshot. Body is bincode, not JSON (JSON would spell every byte of the image as a number, about four times the size); the one route with a body limit above axum's 2 MiB default, capped at the snapshot size limit plus 1 MiB |
@@ -817,6 +818,7 @@ Commands that talk to a node take `--node <URL> --cert <PEM> --key <PEM> --ca <P
 | `unseal-file --file share-<name>.enc [--passphrase-env VAR]` + node flags | A holder decrypts their share locally and submits just that share. |
 | `submit-share --holder NAME` + node flags | Submit one already-decrypted share (hex on stdin). **Scripting and tests only**: it puts a plaintext share in your shell. |
 | `seal` / `reset-unseal` + node flags | Seal a node now / discard a half-finished unseal session. |
+| `rewrap [--dry-run]` + node flags | Upgrade every secret still in the legacy envelope format to the bound one (§5.1). Run against the leader; prints the counts, the names of values that could not be decrypted, and whether `allow_legacy_envelopes` can now be turned off. Waits up to 10 minutes. |
 | `verify [PATH] [--expect-tip HASH] [--expect-entries N] [--allow-torn-tail]` | Verify an audit log (the node's JSON-lines file or a JSON-array export). Exit code is non-zero on any failure. |
 | `unseal [--manifest FILE]` + node flags | Interactive YubiKey unseal. **Unverified on hardware**; see [§13](#13-known-limitations--findings). |
 
@@ -1230,7 +1232,7 @@ The original list of problems in this project (functional gaps, security finding
 13. **Two dependency advisories are accepted, not fixed** (`.cargo/audit.toml`): `rsa` (Marvin timing attack, RUSTSEC-2023-0071, no patched release exists) and `crypto-bigint` 0.5 (RUSTSEC-2026-0387, needs `crypto-bigint` 0.7, which needs a new `yubikey` release). Both are reached **only** through the `yubikey` crate, i.e. the unverified hardware-key feature of `sentinel-cli`. The server does not depend on them, and CI fails if it ever starts to. They go away with the hardware-key redesign (item 1).
 14. **Unmaintained dependencies** (warnings, not vulnerabilities): `bincode` 1.x (used for the envelope and seal-command encodings, so replacing it is a stored-data format migration), and `fxhash` and `instant`, which come in through `sled` 0.34, itself unmaintained. (`rustls-pemfile`, also unmaintained, was replaced by the PEM parser in `rustls-pki-types`, which was already a dependency.) `chrono` (RUSTSEC-2026-0543, unmaintained; it was used only for audit-log timestamps) was replaced in phase 30 by a small `Timestamp` type in `sentinel-audit` built on `time`. It prints and reads exactly the text the log has always had, so existing logs verify unchanged (checked against a log written by the chrono code, and against chrono itself on about 6.7 million instants). One more warning appeared on 2026-12-01: `rustix` (reported unsound for `xattr` calls with a zero-length buffer; it is reached only through `tempfile`, a dev-dependency, so it is in the test builds and not in `sentinel-node` or `sentinel-cli`).
 15. **The daily audit can go red with no change in this repository.** On 2026-12-01 it did, on two advisories published since the last green run: `url` 2.5.8 (RUSTSEC-2026-0592, stack overflow in `Url::origin()` on nested `blob:` URLs; `url` is in both binaries through `reqwest` and `tower-http`; whether anything here calls that function with untrusted input was not established, the URLs come from configuration) and `quinn-udp` 0.5.15 (RUSTSEC-2026-0538; it is in `Cargo.lock` only because `reqwest` has an optional HTTP/3 dependency on `quinn`, and neither `sentinel-node` nor `sentinel-cli` builds it). Both were fixed by a lockfile-only update (phase 23): `url` 2.5.9, `form_urlencoded` 1.2.3 (which `url` 2.5.9 needs) and `quinn-udp` 0.5.16, nothing else; no source file changed. Checked in a Linux sandbox: `cargo audit` exits 1 on the old lockfile and 0 on the new one (the five warnings above remain), and build, all 426 tests and clippy pass. Not checked by that run: Windows and macOS builds (CI does that).
-16. **Values written before phase 31 are not bound to their names.** They stay readable (and swappable by someone with storage write access) until rewritten or until `allow_legacy_envelopes` is turned off (§5.1). There is no bulk rewrite yet; it is planned with key rotation. A cluster must be fully upgraded before an upgraded leader takes writes, because an older node cannot read the bound format.
+16. **Values written before phase 31 are not bound to their names.** They stay readable (and swappable by someone with storage write access) until rewritten or until `allow_legacy_envelopes` is turned off (§5.1). `sentinel-cli rewrap` upgrades them in bulk (phase 33). A cluster must be fully upgraded before an upgraded leader takes writes, because an older node cannot read the bound format, and before a rewrap, because an older node cannot decode the `Replace` command and keeps the old bytes (it records that in its audit log).
 
 ---
 
@@ -1246,6 +1248,10 @@ The original list of problems in this project (functional gaps, security finding
 - [x] Snapshots in the node: `InstallSnapshot` route and `HttpTransport` method, state machine producing and restoring images (carrying cluster-wide seals), `snapshot_threshold`, metrics (phase 20b, step 3).
 - [x] A real multi-node run with the real binaries that kills nodes around a snapshot (phase 20b, step 4; §11.5).
 - [ ] The same run across hosts, with a realistic threshold and larger state. (Windows on one machine is done: §11.6.)
+- [x] Bind every stored value to its secret name with AES-GCM associated data (phase 31).
+- [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).
+- [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).
+- [ ] Rekey: a new root key and new shares, every value re-sealed under it.
 - [ ] Linearizable reads (read-index or lease reads) as an option.
 - [ ] Replicate or merge audit logs; periodic external tip anchoring.
 - [ ] Dynamic membership (joint consensus).
@@ -1284,7 +1290,7 @@ sentinel/
     ├── sim/          src/{world,mock_clock,mock_network}.rs   tests/{raft_safety,log_matching}_test.rs
     ├── cli/          src/{main,init,pki,unseal,verify}.rs
     └── api/          src/{main,config,state,statemachine,bootstrap,transport,errors,secret_codec}.rs
-                      src/handlers/{secrets,unseal,raft,cluster,dashboard,ops}.rs   src/metrics.rs
+                      src/handlers/{secrets,unseal,rewrap,raft,cluster,dashboard,ops}.rs   src/metrics.rs
                       src/middleware/{mtls,authz}.rs   src/routes/mod.rs   dashboard/index.html
 ```
 
