@@ -173,7 +173,7 @@ jobs:
           exit $LASTEXITCODE
 
       # Only the text logs (harness and node output, audit logs); not the throw-away
-      # test keys or the sled data.
+      # test keys or the storage data.
       - name: Keep the logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7

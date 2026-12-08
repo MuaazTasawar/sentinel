@@ -12,7 +12,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 ![Axum](https://img.shields.io/badge/HTTP-Axum%200.8-5b21b6)
 ![TLS](https://img.shields.io/badge/TLS-rustls%20mTLS-2ea043)
 ![Crypto](https://img.shields.io/badge/AEAD-AES--256--GCM-0f766e)
-![Tests](https://img.shields.io/badge/tests-528%20passing-2ea043)
+![Tests](https://img.shields.io/badge/tests-538%20passing-2ea043)
 ![Crates](https://img.shields.io/badge/workspace-9%20crates-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -66,7 +66,7 @@ It is also a **learning artifact**: the code is heavily commented with the *why*
 
 ## 2. Project Status — What Works Today
 
-Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (528 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
+Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (538 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
 
 | Layer | Status | Evidence |
 |---|:-:|---|
@@ -141,7 +141,7 @@ flowchart TB
         AU["sentinel-audit<br/>SHA-256 hash chain"]
         AN["sentinel-anomaly<br/>z-score + SealCommand"]
         CO["sentinel-consensus<br/>log, rpc, RaftState, actor"]
-        SL[("sentinel-storage<br/>sled on disk")]
+        SL[("sentinel-storage<br/>redb on disk")]
     end
 
     HW["sentinel-hardware<br/>QuorumUnseal + YubiKey PIV"]
@@ -186,7 +186,7 @@ flowchart TB
                     │       │        │         │          │
               ┌─────▼───┐ ┌─▼─────┐ ┌▼──────┐ ┌▼───────┐ ┌▼────────┐
               │ crypto  │ │storage│ │ audit │ │consen- │ │ anomaly │
-              │ AES-GCM │ │ sled  │ │ hash  │ │sus Raft│ │ z-score │
+              │ AES-GCM │ │ redb  │ │ hash  │ │sus Raft│ │ z-score │
               │ Shamir  │ │       │ │ chain │ │        │ │ + seal  │
               │ mlock   │ │       │ │       │ │        │ │         │
               └─────────┘ └───────┘ └───────┘ └───▲────┘ └─────────┘
@@ -233,7 +233,7 @@ flowchart LR
 |---|---|---|
 | Client + cluster API | `api_bind_addr` (e.g. `127.0.0.1:8443`) | **Only** listener; TLS 1.2/1.3 via rustls with the `ring` provider. Every route is additionally guarded by an authorization role ([§12](#12-security-model)). |
 | Peer RPC | Same port, paths `/raft/*` | Peers call each other with a `reqwest` client presenting the node's own cert (5 s timeout). Only identities in `peer_cns` are admitted. |
-| Storage | `storage_path` | `sled` embedded KV store. Only the Raft apply loop writes secrets into it. |
+| Storage | `storage_path` | A directory holding one `redb` database file, `data.redb` (since phase 37; before, a `sled` store, migrated automatically on the first start). Only the Raft apply loop writes secrets into it. |
 | Raft state | `raft_dir` (default `<storage_path>.raft`) | CRC-checked write-ahead log + atomically replaced vote file; fsync'd before the node replies. |
 | Audit log | `audit_path` (default `<storage_path>.audit.jsonl`) | JSON lines, one hash-chained entry per line, fsync'd per entry, verified at startup. |
 | Logging | stdout, JSON lines | `tracing` + `EnvFilter`. The default level is `info` (start-up lines, warnings, errors); `RUST_LOG` overrides it (`RUST_LOG=warn` is quieter, `RUST_LOG=debug` is louder). A `RUST_LOG` that does not parse falls back to `info` with a message on stderr. |
@@ -769,7 +769,7 @@ Without compaction the Raft log grows with every write and a node that was offli
 | Crate (package) | Path | Responsibility | Key public API | Tests |
 |---|---|---|---|:-:|
 | `sentinel-crypto` | `crates/crypto` | Cryptographic primitives | `envelope::{encrypt, decrypt, EnvelopeCiphertext}`, `shamir::{split_secret, combine_shares, ShamirShare}`, `canary::{create, verify}`, `kdf::{derive_kek_argon2, derive_key_hkdf, random_salt}`, `SecretBytes` | 25 + 7 property |
-| `sentinel-storage` | `crates/storage` | Pluggable ciphertext store | `trait Storage { get, put, delete, list }`, `SledStorage` | 4 |
+| `sentinel-storage` | `crates/storage` | Pluggable ciphertext store | `trait Storage { get, put, delete, list }`, `RedbStorage`, `open` (with the one-time sled migration), `SledStorage` (read by the migration only) | 14 |
 | `sentinel-audit` | `crates/audit` | Tamper-evident, **durable** log | `AuditChain::{append, verify, tip_hash, is_healthy}`, `open_persistent`, `parse_log`, `AuditSink`, `FileSink` | 19 |
 | `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` | 147 |
 | `sentinel-hardware` | `crates/hardware` | Quorum + YubiKey (**hardware path unverified**; the `yubikey` feature, on by default, is off for the server) | `QuorumUnseal`, `UnsealFragment`, `YubiKeyUnsealer` | 5 |
@@ -778,9 +778,9 @@ Without compaction the Raft log grows with every write and a node that was offli
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` | 26 + 8 + 7 + 8 |
 | `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki` (issue, fingerprint), `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `verify`, `unseal` | 36 + 2 |
 
-**Total: 528 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 538 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
-Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `sled 0.34`, `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
+Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `redb 2.6`, `sled 0.34` (migration only), `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
 
 ---
 
@@ -886,7 +886,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 |---|---|---|
 | `node_id` | required | This node's Raft id (u64) |
 | `api_bind_addr` | required | Address of the mTLS listener |
-| `storage_path` | required | Directory for the `sled` store |
+| `storage_path` | required | Directory for the store: `data.redb` inside it. A directory still holding a `sled` store from before phase 37 is migrated on the first start (§13.2-19) |
 | `tls_cert_path`, `tls_key_path`, `ca_cert_path` | required | This node's certificate and key, and the CA it trusts |
 | `peers` | `[]` | `"<node_id>=<base_url>"` entries for the other nodes; empty = single node |
 | `unseal_threshold` | `2` | Key holders needed to unseal; must match what `init` used; minimum 2 |
@@ -930,7 +930,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check      # CI gate; fix with `cargo fmt --all`
 ```
 
-The first build compiles `rustls`, `ring` and `sled` and takes a few minutes. The consensus and property tests take around 10-40 s.
+The first build compiles `rustls`, `ring`, `redb` and `sled` and takes a few minutes. The consensus and property tests take around 10-40 s.
 
 ### 10.3 Provision a vault (once)
 
@@ -1287,11 +1287,12 @@ The original list of problems in this project (functional gaps, security finding
 11. **Unsealing is manual per node.** The key lives only in memory, so every restart needs a new quorum on every node.
 12. **Share distribution is out of band.** `init` produces files; getting each to its holder safely is your responsibility.
 13. **Two dependency advisories are accepted, not fixed** (`.cargo/audit.toml`): `rsa` (Marvin timing attack, RUSTSEC-2023-0071, no patched release exists) and `crypto-bigint` 0.5 (RUSTSEC-2026-0387, needs `crypto-bigint` 0.7, which needs a new `yubikey` release). Both are reached **only** through the `yubikey` crate, i.e. the unverified hardware-key feature of `sentinel-cli`. The server does not depend on them, and CI fails if it ever starts to. They go away with the hardware-key redesign (item 1).
-14. **Unmaintained dependencies** (warnings, not vulnerabilities): `bincode` 1.x (used for the envelope and seal-command encodings, so replacing it is a stored-data format migration), and `fxhash` and `instant`, which come in through `sled` 0.34, itself unmaintained. (`rustls-pemfile`, also unmaintained, was replaced by the PEM parser in `rustls-pki-types`, which was already a dependency.) `chrono` (RUSTSEC-2026-0543, unmaintained; it was used only for audit-log timestamps) was replaced in phase 30 by a small `Timestamp` type in `sentinel-audit` built on `time`. It prints and reads exactly the text the log has always had, so existing logs verify unchanged (checked against a log written by the chrono code, and against chrono itself on about 6.7 million instants). One more warning appeared on 2026-12-01: `rustix` (reported unsound for `xattr` calls with a zero-length buffer; it is reached only through `tempfile`, a dev-dependency, so it is in the test builds and not in `sentinel-node` or `sentinel-cli`).
+14. **Unmaintained dependencies** (warnings, not vulnerabilities): `bincode` 1.x (used for the envelope and seal-command encodings, so replacing it is a stored-data format migration), and `fxhash` and `instant`, which come in through `sled` 0.34, itself unmaintained. Since phase 37 the node stores its data in `redb`; `sled` is still compiled in, only to read an old store once during the migration, so these two warnings remain until that migration path is dropped in a later release. (`rustls-pemfile`, also unmaintained, was replaced by the PEM parser in `rustls-pki-types`, which was already a dependency.) `chrono` (RUSTSEC-2026-0543, unmaintained; it was used only for audit-log timestamps) was replaced in phase 30 by a small `Timestamp` type in `sentinel-audit` built on `time`. It prints and reads exactly the text the log has always had, so existing logs verify unchanged (checked against a log written by the chrono code, and against chrono itself on about 6.7 million instants). One more warning appeared on 2026-12-01: `rustix` (reported unsound for `xattr` calls with a zero-length buffer; it is reached only through `tempfile`, a dev-dependency, so it is in the test builds and not in `sentinel-node` or `sentinel-cli`).
 15. **The daily audit can go red with no change in this repository.** On 2026-12-01 it did, on two advisories published since the last green run: `url` 2.5.8 (RUSTSEC-2026-0592, stack overflow in `Url::origin()` on nested `blob:` URLs; `url` is in both binaries through `reqwest` and `tower-http`; whether anything here calls that function with untrusted input was not established, the URLs come from configuration) and `quinn-udp` 0.5.15 (RUSTSEC-2026-0538; it is in `Cargo.lock` only because `reqwest` has an optional HTTP/3 dependency on `quinn`, and neither `sentinel-node` nor `sentinel-cli` builds it). Both were fixed by a lockfile-only update (phase 23): `url` 2.5.9, `form_urlencoded` 1.2.3 (which `url` 2.5.9 needs) and `quinn-udp` 0.5.16, nothing else; no source file changed. Checked in a Linux sandbox: `cargo audit` exits 1 on the old lockfile and 0 on the new one (the five warnings above remain), and build, all 426 tests and clippy pass. Not checked by that run: Windows and macOS builds (CI does that).
 16. **Values written before phase 31 are not bound to their names.** They stay readable (and swappable by someone with storage write access) until rewritten or until `allow_legacy_envelopes` is turned off (§5.1). `sentinel-cli rewrap` upgrades them in bulk (phase 33). A cluster must be fully upgraded before an upgraded leader takes writes, because an older node cannot read the bound format, and before a rewrap, because an older node cannot decode the `Replace` command and keeps the old bytes (it records that in its audit log).
 17. **Phase 34a changes three formats at once** (v3 values, the `SetKeyring` command, version-2 snapshot images). Every node must run phase 34a or later before any of them is written; there is no mixed-version mode. A version-1 image from an older leader is still installed.
 18. **Rekey: every node must run phase 34b or later first.** An older node cannot decode `Command::Rekey`, skips it (visibly, in its audit log) and keeps the old keyring and canary. After a rekey, the nodes other than the leader are sealed and must be unsealed with the new shares, and each node's `canary_file` must point at the new `canary.bin` before its next restart. Keyring terms accumulate (32 bytes each); removing old ones is not built.
+19. **The storage backend changed in phase 37, from `sled` to `redb`.** The first start of an upgraded node copies every key from the sled files in `storage_path` into `data.redb.migrating`, reads the copy back and compares it with sled entry by entry, and only then renames it to `data.redb` (a crash before the rename means the next start migrates again from the untouched sled data; a mismatch stops the node). The sled files are left in place as a backup and ignored from then on: remove them once the node is healthy. There is no way back to sled; to roll back to an older release, restore the sled files from before the upgrade, keeping the Raft directory and audit log that belong with them. `redb` is pinned to 2.6, the last series that builds with Rust 1.88; moving to `redb` 3 or later needs a newer toolchain and `redb`'s own file-format upgrade.
 
 ---
 
@@ -1300,7 +1301,9 @@ The original list of problems in this project (functional gaps, security finding
 **Next, in rough priority order:**
 
 - [ ] Resolve the hardware-key design on a real device (see §13.2-1), then re-enable hardware shares in `init`. This also removes the two accepted advisories (§13.2-13).
-- [ ] Plan the `bincode` 1.x format migration and a replacement for the `sled` backend (§13.2-14).
+- [x] Replace the `sled` backend with `redb`, migrating existing data on the first start (phase 37).
+- [ ] Drop the sled migration path (and with it `sled`, `fxhash`, `instant`) once every deployment has started on phase 37 or later.
+- [ ] Plan the `bincode` 1.x format migration (§13.2-14).
 - [x] Snapshot and compaction **logic** in the Raft library, verified in the simulator (phase 20a).
 - [x] Durable snapshot file and crash-safe WAL trimming in the Raft store (phase 20b, step 1).
 - [x] The Raft actor driving snapshots: compaction on request, `InstallSnapshot` to far-behind followers, durable-before-reply installs (phase 20b, step 2).
@@ -1344,7 +1347,7 @@ sentinel/
 │   └── cluster-test.ps1          # real-process cluster scenarios; Windows PowerShell 5.1 and PowerShell 7 (§11.6)
 └── crates/
     ├── crypto/       src/{envelope,shamir,kdf,canary,secret}.rs   tests/ (property)   fuzz/ (own workspace)
-    ├── storage/      src/{lib,sled_backend}.rs
+    ├── storage/      src/{lib,redb_backend,migrate,sled_backend}.rs
     ├── audit/        src/{chain,persist}.rs
     ├── consensus/    src/{state,log,actor,persist,rpc}.rs
     ├── hardware/     src/{quorum,yubikey_piv}.rs                   (hardware path unverified)

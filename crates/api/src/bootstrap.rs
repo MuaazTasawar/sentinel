@@ -54,16 +54,16 @@ pub async fn install_canary(storage: &dyn Storage, path: &Path) -> anyhow::Resul
 mod tests {
     use super::*;
     use sentinel_crypto::{SecretBytes, canary};
-    use sentinel_storage::SledStorage;
+    use sentinel_storage::RedbStorage;
 
     fn canary_bytes(key_byte: u8) -> Vec<u8> {
         bincode::serialize(&canary::create(&SecretBytes::new(vec![key_byte; 32])).unwrap()).unwrap()
     }
 
-    fn storage() -> (SledStorage, tempfile::TempDir) {
+    fn storage() -> (RedbStorage, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         (
-            SledStorage::open(dir.path().join("db").to_str().unwrap()).unwrap(),
+            RedbStorage::open(dir.path().join("db").to_str().unwrap()).unwrap(),
             dir,
         )
     }
