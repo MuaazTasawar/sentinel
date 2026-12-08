@@ -492,6 +492,63 @@ mod tests {
         );
     }
 
+    /// The connection loop attaches the whole certificate identity; a URI or
+    /// fingerprint entry in the policy is matched against it, and a second
+    /// certificate that merely shares the Common Name gets nothing.
+    #[tokio::test]
+    async fn the_router_authorizes_by_uri_san_and_fingerprint_not_just_cn() {
+        use crate::middleware::mtls::CertIdentity;
+        let (mut state, _dir) = unsealed_state().await;
+        let pinned = "ab".repeat(32);
+        state.policy = Arc::new(
+            Policy::new(
+                &PolicyConfig {
+                    admin_cns: list(&["uri:spiffe://sentinel/ops"]),
+                    reader_cns: list(&[&format!("sha256:{pinned}")]),
+                    allow_cn_identities: false,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap(),
+        );
+        let as_cert = |cn: &str, uris: &[&str], sha256: &str| {
+            let id = CertIdentity {
+                cn: Some(cn.to_string()),
+                uris: uris.iter().map(|u| u.to_string()).collect(),
+                sha256: sha256.to_string(),
+            };
+            build_router(state.clone())
+                .layer(axum::Extension(ClientIdentity(id.display_name())))
+                .layer(axum::Extension(id))
+        };
+        let status_of = |router: Router, uri: &'static str| async move {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            router.oneshot(req).await.unwrap().status()
+        };
+
+        let ops = as_cert("anything", &["spiffe://sentinel/ops"], &"01".repeat(32));
+        assert_eq!(status_of(ops.clone(), "/sys/rekey").await, StatusCode::OK);
+        assert_eq!(status_of(ops, "/secrets").await, StatusCode::FORBIDDEN);
+
+        let reader = as_cert("app", &[], &pinned);
+        assert_eq!(status_of(reader, "/secrets").await, StatusCode::OK);
+        let twin = as_cert("app", &[], &"cd".repeat(32));
+        assert_eq!(
+            status_of(twin, "/secrets").await,
+            StatusCode::FORBIDDEN,
+            "same CN, different certificate"
+        );
+        let impostor = as_cert("spiffe://sentinel/ops", &[], &"ef".repeat(32));
+        assert_eq!(
+            status_of(impostor, "/sys/rekey").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn only_admins_may_rotate_or_rekey() {
         let (mut state, _dir) = unsealed_state().await;

@@ -4,8 +4,10 @@
 //!
 //! Keys are ECDSA P-256. A `node` certificate carries both serverAuth and
 //! clientAuth (a node is a server to clients and a client to its peers); a
-//! `client` certificate carries clientAuth only. The certificate's Common Name
-//! is the identity the node's authorization policy matches on.
+//! `client` certificate carries clientAuth only. The node's authorization
+//! policy names certificates by Common Name, by URI subject alternative name
+//! (`--uri`, for example a SPIFFE ID), or by SHA-256 fingerprint (`pki
+//! fingerprint`); see `middleware::authz` in the node.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -82,12 +84,27 @@ pub fn create_ca(out: &Path, cn: &str, days: u32) -> anyhow::Result<(PathBuf, Pa
 /// Issues `<cn>.crt` and `<cn>.key` in `out`, signed by the CA in `ca_dir`.
 /// `sans` may mix DNS names and IP addresses (needed for node certificates,
 /// which clients connect to by name or address).
+#[cfg(test)]
 pub fn issue(
     ca_dir: &Path,
     out: &Path,
     cn: &str,
     kind: CertKind,
     sans: &[String],
+    days: u32,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    issue_with_uris(ca_dir, out, cn, kind, sans, &[], days)
+}
+
+/// [`issue`], also writing `uris` as URI subject alternative names: an
+/// identity the node's policy can name with a `uri:` entry.
+pub fn issue_with_uris(
+    ca_dir: &Path,
+    out: &Path,
+    cn: &str,
+    kind: CertKind,
+    sans: &[String],
+    uris: &[String],
     days: u32,
 ) -> anyhow::Result<(PathBuf, PathBuf)> {
     validate_cn(cn)?;
@@ -128,6 +145,16 @@ pub fn issue(
             )),
         }
     }
+    for uri in uris {
+        if !uri.contains(':') || uri.len() > 512 || uri.contains(char::is_whitespace) {
+            bail!("invalid URI {uri:?}: expected something like spiffe://sentinel/app");
+        }
+        params.subject_alt_names.push(SanType::URI(
+            uri.clone()
+                .try_into()
+                .with_context(|| format!("invalid URI {uri:?}"))?,
+        ));
+    }
     validity(&mut params, days);
 
     let key = KeyPair::generate()?;
@@ -142,6 +169,21 @@ pub fn issue(
     write_new(&crt, &cert.pem(), false)?;
     write_new(&k, &key.serialize_pem(), true)?;
     Ok((crt, k))
+}
+
+/// The `sha256:<hex>` policy entry for the certificate in a PEM file: SHA-256
+/// of its DER encoding, as the node computes it.
+pub fn fingerprint(path: &Path) -> anyhow::Result<String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    use sha2::{Digest, Sha256};
+    let der = CertificateDer::from_pem_file(path)
+        .map_err(|e| anyhow::anyhow!("{} is not a PEM certificate: {e}", path.display()))?;
+    let hex: String = Sha256::digest(der.as_ref())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("sha256:{hex}"))
 }
 
 #[cfg(test)]
@@ -245,6 +287,74 @@ mod tests {
                 .any(|n| matches!(n, GeneralName::IPAddress(ip) if *ip == [127u8, 0, 0, 1])),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn uri_sans_are_written_and_bad_ones_refused() {
+        let (d, ca) = setup();
+        let (crt, _) = issue_with_uris(
+            &ca,
+            &d.path().join("pki"),
+            "app",
+            CertKind::Client,
+            &[],
+            &["spiffe://sentinel/app".into()],
+            30,
+        )
+        .unwrap();
+        let der = parse(&std::fs::read_to_string(&crt).unwrap());
+        let (_, cert) = X509Certificate::from_der(&der).unwrap();
+        let names = cert
+            .subject_alternative_name()
+            .unwrap()
+            .unwrap()
+            .value
+            .general_names
+            .clone();
+        assert!(
+            names
+                .iter()
+                .any(|n| matches!(n, GeneralName::URI(u) if *u == "spiffe://sentinel/app")),
+            "{names:?}"
+        );
+        for bad in ["no-scheme", "spiffe://has space"] {
+            assert!(
+                issue_with_uris(
+                    &ca,
+                    &d.path().join("pki2"),
+                    "x",
+                    CertKind::Client,
+                    &[],
+                    &[bad.into()],
+                    30
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_is_sha256_of_the_der_and_differs_per_certificate() {
+        use sha2::{Digest, Sha256};
+        let (d, ca) = setup();
+        let (a, _) = issue(&ca, &d.path().join("a"), "app", CertKind::Client, &[], 30).unwrap();
+        let (b, _) = issue(&ca, &d.path().join("b"), "app", CertKind::Client, &[], 30).unwrap();
+        let fa = fingerprint(&a).unwrap();
+        let der = parse(&std::fs::read_to_string(&a).unwrap());
+        let expected: String = Sha256::digest(&der)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(fa, format!("sha256:{expected}"));
+        assert_ne!(
+            fa,
+            fingerprint(&b).unwrap(),
+            "same CN, different certificate"
+        );
+        assert!(fingerprint(&d.path().join("missing.crt")).is_err());
+        std::fs::write(d.path().join("junk.crt"), "not pem").unwrap();
+        assert!(fingerprint(&d.path().join("junk.crt")).is_err());
     }
 
     #[test]

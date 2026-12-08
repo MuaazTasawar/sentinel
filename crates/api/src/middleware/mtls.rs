@@ -20,8 +20,10 @@ pub enum MtlsError {
     CertParse,
 }
 
-/// The identity of the mTLS peer that made this request, extracted from
-/// their client certificate's Common Name after the handshake - never
+/// The name of the mTLS peer that made this request, as shown in logs and
+/// the audit chain: their client certificate's Common Name (or, without one,
+/// its first URI SAN; see [`CertIdentity::display_name`]), read after the
+/// handshake - never
 /// from anything the request body claims about itself. Inserted as an
 /// Axum request extension by the connection-handling loop in `main.rs`,
 /// once per connection (not once per request - a single mTLS connection
@@ -29,6 +31,86 @@ pub enum MtlsError {
 /// handshake itself works).
 #[derive(Debug, Clone)]
 pub struct ClientIdentity(pub String);
+
+/// Everything about a client certificate that the authorization policy can
+/// match on (see `middleware::authz`). Inserted next to [`ClientIdentity`],
+/// which stays the human-readable name used in logs and the audit chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertIdentity {
+    /// The subject's Common Name, if it has one. Any certificate the CA signs
+    /// can carry any CN, so two certificates may share one.
+    pub cn: Option<String>,
+    /// The URI subject alternative names (for example a SPIFFE ID).
+    pub uris: Vec<String>,
+    /// SHA-256 of the whole DER certificate, lowercase hex: names exactly
+    /// one certificate.
+    pub sha256: String,
+}
+
+impl CertIdentity {
+    /// An identity known only by its Common Name: what a test fixture or a
+    /// request that carries only a [`ClientIdentity`] has.
+    pub fn cn_only(cn: &str) -> Self {
+        Self {
+            cn: Some(cn.to_string()),
+            uris: Vec::new(),
+            sha256: String::new(),
+        }
+    }
+
+    /// The name shown in logs: the CN, else the first URI, else a fingerprint
+    /// prefix.
+    pub fn display_name(&self) -> String {
+        self.cn
+            .clone()
+            .or_else(|| self.uris.first().cloned())
+            .unwrap_or_else(|| format!("sha256:{}", &self.sha256[..self.sha256.len().min(16)]))
+    }
+}
+
+/// Lowercase hex SHA-256 of a DER certificate.
+pub fn cert_sha256_hex(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Reads the CN, the URI SANs and the fingerprint of a client certificate.
+/// `None` if the certificate cannot be parsed, or names nothing (no CN and no
+/// URI SAN): callers refuse such a connection.
+pub fn cert_identity(cert_der: &CertificateDer<'_>) -> Option<CertIdentity> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der.as_ref()).ok()?;
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|attr| attr.as_str().ok())
+        .map(str::to_string);
+    let uris = match cert.subject_alternative_name() {
+        Ok(Some(ext)) => ext
+            .value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                x509_parser::extensions::GeneralName::URI(uri) => Some(uri.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Ok(None) => Vec::new(),
+        // A malformed or duplicated SAN extension: refuse rather than guess.
+        Err(_) => return None,
+    };
+    if cn.is_none() && uris.is_empty() {
+        return None;
+    }
+    Some(CertIdentity {
+        cn,
+        uris,
+        sha256: cert_sha256_hex(cert_der.as_ref()),
+    })
+}
 
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
@@ -131,23 +213,6 @@ pub fn build_server_config(
     Ok(Arc::new(config))
 }
 
-/// Extracts the client certificate's Common Name (e.g. "alice-operator",
-/// or a cluster peer's node id) from the DER-encoded peer certificate
-/// rustls hands back after a successful handshake. Returns `None` if the
-/// cert is malformed or has no CN - callers should treat that as "no
-/// usable identity," not silently proceed as an anonymous request, since
-/// by the time this is called the handshake already required *some*
-/// CA-signed certificate to exist.
-pub fn extract_cn(cert_der: &CertificateDer<'_>) -> Option<String> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der.as_ref()).ok()?;
-
-    cert.subject()
-        .iter_common_name()
-        .next()
-        .and_then(|attr| attr.as_str().ok())
-        .map(|s| s.to_string())
-}
-
 /// The certificate's serial number as canonical lowercase hex (no leading
 /// zeros), the form the revocation deny-list is compared in.
 pub fn cert_serial_hex(cert_der: &CertificateDer<'_>) -> Option<String> {
@@ -178,10 +243,26 @@ mod tests {
     }
 
     fn make_leaf(ca_cert: &rcgen::Certificate, ca_key: &KeyPair, cn: &str) -> TestCert {
+        make_leaf_with(ca_cert, ca_key, Some(cn), &[])
+    }
+
+    fn make_leaf_with(
+        ca_cert: &rcgen::Certificate,
+        ca_key: &KeyPair,
+        cn: Option<&str>,
+        uris: &[&str],
+    ) -> TestCert {
         let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, cn);
+        if let Some(cn) = cn {
+            dn.push(DnType::CommonName, cn);
+        }
         params.distinguished_name = dn;
+        for uri in uris {
+            params
+                .subject_alt_names
+                .push(rcgen::SanType::URI((*uri).try_into().unwrap()));
+        }
         let key = KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, ca_cert, ca_key).unwrap();
         TestCert {
@@ -273,8 +354,49 @@ mod tests {
     fn extract_cn_reads_the_common_name() {
         let (ca_cert, ca_key) = make_ca();
         let leaf = make_leaf(&ca_cert, &ca_key, "alice-operator");
-        let cn = extract_cn(&leaf.cert_der).expect("should extract a CN");
-        assert_eq!(cn, "alice-operator");
+        let id = cert_identity(&leaf.cert_der).expect("should extract an identity");
+        assert_eq!(id.cn.as_deref(), Some("alice-operator"));
+    }
+
+    #[test]
+    fn the_identity_carries_cn_uri_sans_and_a_fingerprint_of_the_exact_certificate() {
+        let (ca_cert, ca_key) = make_ca();
+        let leaf = make_leaf_with(
+            &ca_cert,
+            &ca_key,
+            Some("app"),
+            &["spiffe://sentinel/app", "urn:example:two"],
+        );
+        let id = cert_identity(&leaf.cert_der).expect("an identity");
+        assert_eq!(id.cn.as_deref(), Some("app"));
+        assert_eq!(id.uris, vec!["spiffe://sentinel/app", "urn:example:two"]);
+        assert_eq!(id.sha256.len(), 64);
+        assert_eq!(id.sha256, cert_sha256_hex(leaf.cert_der.as_ref()));
+        assert_eq!(id.display_name(), "app");
+
+        // Same CN, different certificate: the fingerprint tells them apart.
+        let twin = make_leaf(&ca_cert, &ca_key, "app");
+        let twin_id = cert_identity(&twin.cert_der).unwrap();
+        assert_eq!(twin_id.cn, id.cn);
+        assert_ne!(twin_id.sha256, id.sha256);
+        assert!(twin_id.uris.is_empty(), "DNS SANs are not URIs");
+    }
+
+    #[test]
+    fn a_certificate_with_only_a_uri_san_is_named_by_it_and_one_with_neither_is_refused() {
+        let (ca_cert, ca_key) = make_ca();
+        let uri_only = make_leaf_with(&ca_cert, &ca_key, None, &["spiffe://sentinel/x"]);
+        let id = cert_identity(&uri_only.cert_der).unwrap();
+        assert_eq!(id.cn, None);
+        assert_eq!(id.display_name(), "spiffe://sentinel/x");
+
+        let nameless = make_leaf_with(&ca_cert, &ca_key, None, &[]);
+        assert_eq!(cert_identity(&nameless.cert_der), None);
+        assert_eq!(
+            cert_identity(&CertificateDer::from(vec![0u8; 10])),
+            None,
+            "garbage is no identity"
+        );
     }
 
     #[test]

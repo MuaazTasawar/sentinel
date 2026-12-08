@@ -12,7 +12,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 ![Axum](https://img.shields.io/badge/HTTP-Axum%200.8-5b21b6)
 ![TLS](https://img.shields.io/badge/TLS-rustls%20mTLS-2ea043)
 ![Crypto](https://img.shields.io/badge/AEAD-AES--256--GCM-0f766e)
-![Tests](https://img.shields.io/badge/tests-509%20passing-2ea043)
+![Tests](https://img.shields.io/badge/tests-520%20passing-2ea043)
 ![Crates](https://img.shields.io/badge/workspace-9%20crates-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -66,7 +66,7 @@ It is also a **learning artifact**: the code is heavily commented with the *why*
 
 ## 2. Project Status — What Works Today
 
-Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (509 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
+Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (520 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
 
 | Layer | Status | Evidence |
 |---|:-:|---|
@@ -118,7 +118,7 @@ flowchart TB
     subgraph NODE["sentinel-node  (Tokio + Axum behind tokio-rustls)"]
         direction TB
         TLS["mTLS acceptor<br/>WebPkiClientVerifier<br/>client cert REQUIRED"]
-        ID["ClientIdentity<br/>= cert Common Name"]
+        ID["CertIdentity<br/>= CN, URI SANs, SHA-256"]
         subgraph ROUTES["Router"]
             direction LR
             SEC["/secrets  /secrets/{key}"]
@@ -177,7 +177,7 @@ flowchart TB
                                          │  mutual TLS — client cert REQUIRED
                  ┌───────────────────────▼──────────────────────┐
                  │               sentinel-node                   │
-                 │  tokio-rustls acceptor ─► CN → ClientIdentity │
+                 │  tokio-rustls acceptor ─► cert → CertIdentity │
                  │                                               │
                  │  /secrets, /secrets/{key}   (CRUD, encrypted) │
                  │  /cluster/status            (Raft status)     │
@@ -576,7 +576,16 @@ Ordinary TLS authenticates the server; **mTLS makes the server demand a CA-signe
 
 - `crates/api/src/middleware/mtls.rs` builds a `rustls::ServerConfig` with `WebPkiClientVerifier` — client certs are **mandatory**; there is no config path that admits an anonymous connection.
 - `main.rs` runs a raw `tokio-rustls` accept loop (not `axum-server`, which doesn't expose peer certificates the way this project needs) and bridges each connection into the Axum router via `hyper-util`.
-- The client cert's **Common Name** becomes `ClientIdentity`, attached once per connection and used for audit attribution. A cert with no readable CN is refused.
+- The client certificate's identity is read once per connection and attached to every request on it: its **Common Name**, its **URI subject alternative names**, and its **SHA-256 fingerprint** (`CertIdentity`), plus a display name (`ClientIdentity`, the CN, else the first URI) used for audit attribution. A certificate with neither a CN nor a URI SAN, or with a malformed SAN extension, is refused.
+- **Naming identities (phase 35).** Each entry in a role list (`admin_cns`, `writer_cns`, …; the names are kept for compatibility) is one of:
+
+  | Entry | Matches a certificate whose… |
+  |---|---|
+  | `name` or `cn:name` | Common Name is `name` |
+  | `uri:spiffe://sentinel/app` | URI SANs include that URI (`sentinel-cli pki issue --uri …`) |
+  | `sha256:<64 hex digits>` | DER encoding has that SHA-256 (`sentinel-cli pki fingerprint FILE`) |
+
+  The CA can put any Common Name in any certificate, so two certificates with the same CN are the same identity to a CN entry. A URI SAN has the same property but is the usual place for a workload identity (SPIFFE IDs); a fingerprint names exactly one certificate, and has to be updated when that certificate is renewed. `allow_cn_identities = false` refuses plain and `cn:` entries at startup. A policy that mixes CN entries with URI or fingerprint entries logs a warning naming a CN entry.
 - `ring` is installed as the process-wide crypto provider (`Once`-guarded) because `reqwest` pulls in `aws-lc-rs` and rustls 0.23 refuses to guess between two compiled-in providers.
 - Cluster RPCs use the *same* listener — no weaker internal channel.
 
@@ -756,11 +765,11 @@ Without compaction the Raft log grows with every write and a node that was offli
 | `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` | 143 |
 | `sentinel-hardware` | `crates/hardware` | Quorum + YubiKey (**hardware path unverified**; the `yubikey` feature, on by default, is off for the server) | `QuorumUnseal`, `UnsealFragment`, `YubiKeyUnsealer` | 5 |
 | `sentinel-anomaly` | `crates/anomaly` | Access-rate detection | `AnomalyDetector::{record_access, snapshot}`, `AnomalyReport`, `SealCommand` | 18 |
-| `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` | 135 |
+| `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` | 144 |
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` | 26 + 8 + 7 + 8 |
-| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki`, `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `verify`, `unseal` | 34 + 2 |
+| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki` (issue, fingerprint), `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `verify`, `unseal` | 36 + 2 |
 
-**Total: 509 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 520 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `sled 0.34`, `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
 
@@ -840,7 +849,8 @@ Commands that talk to a node take `--node <URL> --cert <PEM> --key <PEM> --ca <P
 | Command | Purpose |
 |---|---|
 | `pki ca --out DIR [--cn NAME] [--days N]` | Create a certificate authority (`ca.crt`, `ca.key`). Refuses to overwrite. |
-| `pki issue --ca DIR --out DIR --cn NAME [--kind node\|client] [--san HOST]... [--days N]` | Issue `<cn>.crt` / `<cn>.key`. `node` certs (server + client auth) need at least one `--san`; `client` certs are client-auth only. The CN is the identity the node's policy matches on. |
+| `pki issue --ca DIR --out DIR --cn NAME [--kind node\|client] [--san HOST]... [--uri URI]... [--days N]` | Issue `<cn>.crt` / `<cn>.key`. `node` certs (server + client auth) need at least one `--san`; `client` certs are client-auth only. `--uri` adds a URI SAN (for example a SPIFFE ID) that a `uri:` policy entry can name. |
+| `pki fingerprint FILE` | Print `sha256:<hex>` for a certificate: the policy entry that names exactly that certificate. |
 | `init --holder NAME... --threshold K --out DIR [--format passphrase\|plain] [--passphrase-env-prefix P]` | Provision a vault: generate the root key (never written to disk), split it K-of-N, write `canary.bin`, one share file per holder, and `PROVISIONING.txt`. Self-tests by rebuilding the key from the files it wrote. Refuses to write into a non-empty directory. |
 | `unseal-file --file share-<name>.enc [--passphrase-env VAR]` + node flags | A holder decrypts their share locally and submits just that share. |
 | `submit-share --holder NAME` + node flags | Submit one already-decrypted share (hex on stdin). **Scripting and tests only**: it puts a plaintext share in your shell. |
@@ -871,11 +881,12 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `unseal_threshold` | `2` | Key holders needed to unseal; must match what `init` used; minimum 2 |
 | `raft_dir` | `<storage_path>.raft` | Raft's durable state. Keep it paired with `storage_path` |
 | `commit_timeout_ms` | `5000` | How long a write waits for a majority commit |
-| `peer_cns` | `[]` | Common Names of the other cluster nodes (required whenever `peers` is set) |
+| `peer_cns` | `[]` | Identities of the other cluster nodes (required whenever `peers` is set). Every `*_cns` entry is a Common Name, `uri:<URI SAN>` or `sha256:<fingerprint>` (§5.8) |
 | `admin_cns` | `[]` | Identities allowed to seal/unseal (at least one required) |
 | `writer_cns`, `reader_cns` | `[]` | Identities allowed to write/delete+read, or read only (at least one of the two required) |
 | `monitor_cns` | `[]` | Monitoring identities: `/healthz`, `/readyz` and `/metrics` only. They cannot read secrets or the dashboard (which shows audit events). A node certificate cannot also be a monitor |
 | `revoked_serials` | `[]` | Certificate serial numbers (hex) refused after the handshake |
+| `allow_cn_identities` | `true` | Whether role entries may match by Common Name (`name`, `cn:name`). Off: every entry must be `uri:` or `sha256:` (§5.8) |
 | `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |
 | `canary_file` | none | The `canary.bin` from `init`, installed into storage at startup |
 | `allow_canary_bootstrap` | `false` | **Dev only**: let the first unseal of an empty vault define the canary |
@@ -884,7 +895,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `anomaly_min_burst` | `10` | Auto-seal floor: a one-second bucket with fewer than this many secret reads is never flagged. An app that reads N secrets at start-up needs a value above N. Minimum 1 |
 | `insecure_allow_any_client` | `false` | **Dev only**: any valid certificate may do anything. Logs a warning at startup |
 
-**Startup refuses**: a policy that would lock everyone out (no admins, no secret clients, peers without `peer_cns`, a node certificate that is also listed as a client); an audit log that fails verification; a storage directory whose canary differs from `canary_file`; `unseal_threshold < 2`; `anomaly_min_burst = 0`.
+**Startup refuses**: a policy that would lock everyone out (no admins, no secret clients, peers without `peer_cns`, a node certificate that is also listed as a client; a malformed identity entry; a Common Name entry while `allow_cn_identities` is off); an audit log that fails verification; a storage directory whose canary differs from `canary_file`; `unseal_threshold < 2`; `anomaly_min_burst = 0`.
 
 A fully commented example is in [`.env.toml.example`](.env.toml.example).
 
@@ -1190,7 +1201,7 @@ Running the PowerShell 7 step for the first time on that sandbox (one core, debu
 | No single person can unseal | Shamir K-of-N; each holder submits only their own share |
 | A wrong or partial quorum is rejected | The rebuilt key must open the provisioned canary; no trust-on-first-use by default |
 | The root key can be replaced without exposing or rewriting the data | A rekey needs a quorum of the current shares and a quorum of the new ones, each checked against its canary; only the keyring is re-sealed |
-| Every client is authenticated and authorized | Mandatory mTLS, then a default-deny role policy; revoked serials refused |
+| Every client is authenticated and authorized | Mandatory mTLS, then a default-deny role policy matching the Common Name, a URI SAN or the exact certificate's fingerprint; revoked serials refused |
 | A node certificate cannot read secrets; an admin cannot either; a monitor cannot do anything except observe | Roles are separate by design. `/metrics` carries only numbers: no identity or secret name |
 | An acknowledged write is on a majority and survives restarts | Commit-gated writes; fsync'd Raft state; whole-cluster restart tested |
 | The audit trail is tamper-evident and durable | Hash chain, fsync per entry, verified at startup; a tampered log stops the node |
@@ -1204,6 +1215,7 @@ Running the PowerShell 7 step for the first time on that sandbox (one core, debu
 | Stolen disk or backup | Only ciphertext; the KEK is not on disk. Share files are passphrase-protected |
 | Write access to storage without the key (swapping values between names) | Bound values fail to decrypt under another name; turn `allow_legacy_envelopes` off once no legacy values remain |
 | Rogue application with a valid certificate | Role policy limits it to its role; auto-seal on abnormal read rates |
+| A second certificate issued with an existing Common Name | Name roles by `uri:` or `sha256:` and set `allow_cn_identities = false`; a fingerprint entry matches one certificate only |
 | A stolen node certificate | Cannot read secrets or unseal; can still act as a Raft peer (see limits). Revoke the serial |
 | One malicious or coerced key holder | Needs K holders |
 | An admin certificate used to take over the root key | A rekey also needs K current holders to submit their shares |
@@ -1256,7 +1268,7 @@ The original list of problems in this project (functional gaps, security finding
 4. **Per-node audit logs.** Each node records what it saw; they are not merged or replicated. Tail truncation is detectable only against an externally recorded tip.
 5. **Reads are not linearizable.** They are served from the node's own storage, so a lagging follower can return an older value.
 6. **Revocation is a deny-list**, edited in config and applied on restart; not CRL or OCSP.
-7. **Identity is the certificate's Common Name.** Two certificates with the same CN are indistinguishable to the policy.
+7. **CN identities are still the default.** Plain entries match the certificate's Common Name, so two certificates with the same CN are one identity to them. Since phase 35 a role can be held by a URI SAN or a fingerprint instead, and `allow_cn_identities = false` enforces that; a URI SAN, like a CN, is whatever the CA wrote, so the CA's issuance is still the root of trust. Fingerprint entries must be updated when a certificate is renewed.
 8. **Auto-seal needs a warm-up and a minimum burst.** The detector needs history before it can flag anything, and a bucket needs at least `anomaly_min_burst` reads. A fast attacker on a freshly started node is not caught, and a slow read rate below the floor is never flagged. A reader with a valid certificate can also deliberately trigger a seal by reading fast: that is the defence working, but it is also a lever.
 9. **Forwarded seals are best-effort.** If no leader is reachable at that moment, only the detecting node is sealed.
 10. **A node holds the whole key in memory while unsealed, and briefly while a quorum assembles.** Anyone who can read that process's memory defeats the scheme.
@@ -1288,6 +1300,7 @@ The original list of problems in this project (functional gaps, security finding
 - [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).
 - [x] Data-key keyring and the v3 value format; snapshots (image version 2) carry the keyring and the canary (phase 34a).
 - [x] Rekey (a new root key and new shares; the keyring re-sealed) and rotate (a new keyring term) (phase 34b).
+- [x] Stronger client identity: roles named by URI SAN or certificate fingerprint, CN optional (phase 35).
 - [ ] Linearizable reads (read-index or lease reads) as an option.
 - [ ] Replicate or merge audit logs; periodic external tip anchoring.
 - [ ] Dynamic membership (joint consensus).
