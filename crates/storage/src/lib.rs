@@ -20,5 +20,12 @@ pub trait Storage: Send + Sync {
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError>;
 }
 
+mod migrate;
+mod redb_backend;
 mod sled_backend;
+
+pub use migrate::{Opened, open};
+pub use redb_backend::RedbStorage;
+/// The storage backend before phase 37. Kept only so that [`open`] can
+/// migrate an existing node's data; nothing writes to it any more.
 pub use sled_backend::SledStorage;

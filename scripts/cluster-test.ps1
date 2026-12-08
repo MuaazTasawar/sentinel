@@ -3,7 +3,7 @@
   Real-process scenarios for a three-node Sentinel cluster (works on Windows PowerShell 5.1 and PowerShell 7).
 
 .DESCRIPTION
-  Starts three real sentinel-node processes on this machine (loopback, real mTLS, real sled/Raft/audit files),
+  Starts three real sentinel-node processes on this machine (loopback, real mTLS, real redb/Raft/audit files),
   drives them with real client certificates and checks what happens when nodes are killed, paused, sealed and
   restarted. Nothing is mocked. All data lives in a fresh run-<time> folder that is never deleted by this script.
 

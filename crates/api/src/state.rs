@@ -66,7 +66,7 @@ pub struct AppState {
 #[cfg(test)]
 pub mod test_support {
     use super::*;
-    use sentinel_storage::SledStorage;
+    use sentinel_storage::RedbStorage;
 
     pub struct NoopTransport;
 
@@ -150,7 +150,7 @@ pub mod test_support {
         init_test_logging();
         let dir = tempfile::tempdir().unwrap();
         let storage: Arc<dyn Storage> =
-            Arc::new(SledStorage::open(dir.path().to_str().unwrap()).unwrap());
+            Arc::new(RedbStorage::open(dir.path().to_str().unwrap()).unwrap());
         let peers_is_empty = peers.is_empty();
         let (raft, committed) = sentinel_consensus::spawn_raft_actor_with_apply(
             1,

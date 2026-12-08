@@ -304,14 +304,14 @@ impl SnapshotPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sentinel_storage::SledStorage;
+    use sentinel_storage::RedbStorage;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn open() -> (Arc<dyn Storage>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let storage: Arc<dyn Storage> =
-            Arc::new(SledStorage::open(dir.path().to_str().unwrap()).unwrap());
+            Arc::new(RedbStorage::open(dir.path().to_str().unwrap()).unwrap());
         (storage, dir)
     }
 

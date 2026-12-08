@@ -445,7 +445,7 @@ async fn apply_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sentinel_storage::SledStorage;
+    use sentinel_storage::RedbStorage;
     use std::time::Duration;
 
     #[test]
@@ -518,7 +518,7 @@ mod tests {
     async fn harness_with_applied(applied_index: Option<u64>) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let storage: Arc<dyn Storage> =
-            Arc::new(SledStorage::open(dir.path().to_str().unwrap()).unwrap());
+            Arc::new(RedbStorage::open(dir.path().to_str().unwrap()).unwrap());
         if let Some(i) = applied_index {
             storage
                 .put(APPLIED_INDEX_KEY, i.to_be_bytes().to_vec())
@@ -959,7 +959,7 @@ mod tests {
         for &id in &ids {
             let dir = tempfile::tempdir().unwrap();
             let storage: Arc<dyn Storage> =
-                Arc::new(SledStorage::open(dir.path().to_str().unwrap()).unwrap());
+                Arc::new(RedbStorage::open(dir.path().to_str().unwrap()).unwrap());
             let kek = Arc::new(Mutex::new(Some(SecretBytes::new(vec![7u8; 32]))));
             let audit = Arc::new(Mutex::new(AuditChain::new()));
             let peers: Vec<u64> = ids.iter().copied().filter(|&p| p != id).collect();
@@ -1298,7 +1298,7 @@ mod tests {
     async fn solo(threshold: u64, tail: u64, max_image_bytes: usize) -> Solo {
         let dir = tempfile::tempdir().unwrap();
         let storage: Arc<dyn Storage> =
-            Arc::new(SledStorage::open(dir.path().to_str().unwrap()).unwrap());
+            Arc::new(RedbStorage::open(dir.path().to_str().unwrap()).unwrap());
         let raft_store = MemoryStore::new();
         let (raft, rx) = spawn_raft_actor_persistent(
             1,

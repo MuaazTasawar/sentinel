@@ -2,7 +2,8 @@ use async_trait::async_trait;
 
 use crate::{Storage, StorageError};
 
-/// `sled`-backed implementation of `Storage`. `sled::Db` is internally
+/// `sled`-backed implementation of `Storage`, the backend before phase 37.
+/// Only [`crate::open`] still uses it, to read an old store when migrating. `sled::Db` is internally
 /// `Arc`-wrapped and cheap to clone, and its operations are blocking, so
 /// every call here runs inside `spawn_blocking` to avoid stalling the
 /// Tokio runtime's async worker threads on disk I/O.
@@ -15,6 +16,21 @@ impl SledStorage {
     pub fn open(path: &str) -> Result<Self, StorageError> {
         let db = sled::open(path).map_err(|e| StorageError::Backend(e.to_string()))?;
         Ok(Self { db })
+    }
+
+    /// Every entry, in key order. Keys must be UTF-8 (every key Sentinel
+    /// writes is); anything else is an error rather than a silent rename.
+    pub(crate) fn all(&self) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        self.db
+            .iter()
+            .map(|item| {
+                let (k, v) = item.map_err(|e| StorageError::Backend(e.to_string()))?;
+                let k = String::from_utf8(k.to_vec()).map_err(|_| {
+                    StorageError::Backend("the sled store holds a key that is not UTF-8".into())
+                })?;
+                Ok((k, v.to_vec()))
+            })
+            .collect()
     }
 }
 

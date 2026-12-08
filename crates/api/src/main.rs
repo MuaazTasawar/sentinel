@@ -56,8 +56,19 @@ async fn main() -> anyhow::Result<()> {
     let cfg = NodeConfig::load()?;
     tracing::info!(node_id = cfg.node_id, "sentinel node starting");
 
-    let storage: Arc<dyn sentinel_storage::Storage> =
-        Arc::new(sentinel_storage::SledStorage::open(&cfg.storage_path)?);
+    let (store, opened) = sentinel_storage::open(&cfg.storage_path)?;
+    match opened {
+        sentinel_storage::Opened::Existing => {}
+        sentinel_storage::Opened::Created => {
+            tracing::info!(path = %cfg.storage_path, "created a new storage database")
+        }
+        sentinel_storage::Opened::MigratedFromSled { entries } => tracing::warn!(
+            path = %cfg.storage_path,
+            entries,
+            "migrated this node's storage from sled to redb (data.redb); the old sled files were left in place as a backup and are no longer used: remove them once the node is known to be healthy"
+        ),
+    }
+    let storage: Arc<dyn sentinel_storage::Storage> = Arc::new(store);
     if let Some(canary_file) = &cfg.canary_file {
         match bootstrap::install_canary(&*storage, std::path::Path::new(canary_file)).await? {
             bootstrap::CanaryOutcome::Installed => {
