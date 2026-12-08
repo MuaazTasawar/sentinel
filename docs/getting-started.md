@@ -10,6 +10,28 @@ Rust 1.88 or newer (edition 2024; `rust-toolchain.toml` selects `stable`). A CI 
 
 **Linux only, for building and running `sentinel-cli`:** its (unverified) YubiKey support links the PC/SC smart-card library, so install `pkg-config` and `libpcsclite-dev` to build (`sudo apt install pkg-config libpcsclite-dev` on Debian/Ubuntu; `pcsc-lite-devel` on Fedora; `pcsclite` on Arch) and `libpcsclite1` to run it. **`sentinel-node` does not need it**: build it alone with `cargo build -p sentinel-node` on a machine with no smart-card stack. Windows needs nothing extra (it uses the built-in smart-card API). macOS is untested.
 
+#### Or use a prebuilt release
+
+Each [release](https://github.com/MuaazTasawar/sentinel/releases) carries `sentinel-node` and `sentinel-cli` for Linux (x86_64, glibc), Windows (x86_64) and macOS (Apple silicon), with the README, the docs, the license and `.env.toml.example`, plus a `SHA256SUMS.txt`. No Rust toolchain is needed.
+
+```bash
+# Linux / macOS (any directory)
+gh release download v0.1.0 -R MuaazTasawar/sentinel     # or download from the release page
+sha256sum -c SHA256SUMS.txt --ignore-missing             # macOS: shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf sentinel-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+```powershell
+# Windows
+gh release download v0.1.0 -R MuaazTasawar/sentinel -p "*windows*" -p SHA256SUMS.txt
+Get-FileHash .\sentinel-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
+Expand-Archive .\sentinel-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+```
+
+Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux the release `sentinel-cli` needs `libpcsclite1` at run time (`sudo apt install libpcsclite1`); `sentinel-node` needs nothing beyond glibc.
+
+What has been checked for v0.1.0 (phase 39): the checksums of all three archives; the Windows binaries pass every real-process cluster scenario in `scripts/cluster-test.ps1` (44 of 44 checks, including 60 s of kills and pauses, a cold restart and 1,480 acknowledged writes found on all three nodes) (run with `-BinDir` pointing at the extracted release); on Ubuntu 24.04 (WSL) `sentinel-node` loads with no missing libraries and `sentinel-cli` refuses to start without `libpcsclite1`, as documented. The macOS archive has not been run.
+
 ### 10.2 Build and test
 
 ```bash

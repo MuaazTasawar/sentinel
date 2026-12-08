@@ -29,6 +29,7 @@
 - [ ] CRL/OCSP or short-lived certificates instead of a restart-time deny-list.
 - [ ] Auto-unseal options (KMS) for restarts, with their own threat model.
 - [x] Packaged releases: a tag builds Linux, Windows and macOS binaries with checksums (phase 38).
+- [x] First release, v0.1.0: built by the release workflow on its first run, checksums verified, Windows binaries pass the real-process cluster scenarios, Linux binaries checked on Ubuntu 24.04 (phase 39). The macOS archive has not been run.
 - [x] Documentation split into `docs/`, with the test count kept in one place and checked by CI (phase 38).
 - [ ] Signed releases (for example Sigstore or minisign) and a container image.
 
