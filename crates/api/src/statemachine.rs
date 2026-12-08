@@ -83,6 +83,15 @@ pub enum Command {
         expected: Vec<u8>,
         value: Vec<u8>,
     },
+    /// Compare-and-swap on the keyring (`sys/keyring`, see
+    /// [`crate::keyring`]): store `blob` only if the stored keyring is
+    /// exactly `expected` (`None`: only if there is none yet). `blob` is
+    /// sealed under the root key, so the log never holds a data key in the
+    /// clear. Added in phase 34a; an older node skips it.
+    SetKeyring {
+        expected: Option<Vec<u8>>,
+        blob: Vec<u8>,
+    },
 }
 
 fn codec() -> impl Options {
@@ -333,6 +342,21 @@ async fn apply_entry(
             Ok(()) | Err(StorageError::NotFound(_)) => {}
             Err(e) => return Err(e),
         },
+        Some(Command::SetKeyring { expected, blob }) => {
+            let current = crate::keyring::stored(storage).await?;
+            if current == expected {
+                storage.put(crate::keyring::KEYRING_KEY, blob).await?;
+                audit.lock().await.append(format!(
+                    "data-key keyring {} (log index {})",
+                    if expected.is_none() {
+                        "created"
+                    } else {
+                        "changed"
+                    },
+                    entry.index
+                ));
+            }
+        }
         Some(Command::Replace {
             key,
             expected,
@@ -383,6 +407,14 @@ mod tests {
                 key: "db".into(),
                 expected: vec![1, 2, 3],
                 value: vec![4, 5],
+            },
+            Command::SetKeyring {
+                expected: None,
+                blob: vec![9],
+            },
+            Command::SetKeyring {
+                expected: Some(vec![9]),
+                blob: vec![8],
             },
         ];
         for c in cmds {
@@ -549,6 +581,45 @@ mod tests {
         assert!(
             h.storage.get("secrets/k").await.is_err(),
             "a deleted secret is not brought back"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_keyring_is_set_only_by_a_matching_compare_and_swap() {
+        let h = harness_with_applied(None).await;
+        let set = |expected: Option<u8>, blob: u8| Command::SetKeyring {
+            expected: expected.map(|e| vec![e]),
+            blob: vec![blob],
+        };
+        h.tx.send(entry(1, &set(None, 1))).unwrap();
+        h.tx.send(entry(2, &set(None, 2))).unwrap(); // a losing creation race
+        wait_applied(&h, 2).await;
+        assert_eq!(
+            h.storage.get(crate::keyring::KEYRING_KEY).await.unwrap(),
+            vec![1]
+        );
+
+        h.tx.send(entry(3, &set(Some(9), 3))).unwrap(); // stale expectation
+        h.tx.send(entry(4, &set(Some(1), 4))).unwrap();
+        wait_applied(&h, 4).await;
+        assert_eq!(
+            h.storage.get(crate::keyring::KEYRING_KEY).await.unwrap(),
+            vec![4]
+        );
+
+        let audit = h.audit.lock().await;
+        let events: Vec<&str> = audit.entries().iter().map(|e| e.event.as_str()).collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("data-key keyring"))
+                .count(),
+            2,
+            "only the swaps that happened are audited: {events:?}"
+        );
+        assert!(
+            h.storage.list(SECRETS_PREFIX).await.unwrap().is_empty(),
+            "the keyring is not a secret"
         );
     }
 
@@ -913,6 +984,7 @@ mod tests {
                     .iter()
                     .map(|(k, v)| (storage_key(k), v.to_vec()))
                     .collect(),
+                ..Default::default()
             },
             MAX_SNAPSHOT_BYTES,
         )
@@ -1025,6 +1097,7 @@ mod tests {
             &Image {
                 last_seal_index: 0,
                 secrets: vec![("sys/applied-index".into(), vec![0; 8])],
+                ..Default::default()
             },
             MAX_SNAPSHOT_BYTES,
         )
@@ -1297,6 +1370,15 @@ mod tests {
             commit_among(&nodes, &others, &put_cmd(&format!("k{i}"), i)).await;
         }
         commit_among(&nodes, &others, &Command::Delete { key: "k1".into() }).await;
+        commit_among(
+            &nodes,
+            &others,
+            &Command::SetKeyring {
+                expected: None,
+                blob: b"keyring-while-away".to_vec(),
+            },
+        )
+        .await;
         let seal = Command::Seal {
             reason: "while the victim was away".into(),
         };
@@ -1335,6 +1417,15 @@ mod tests {
         assert!(
             nodes[&victim].storage.get("secrets/k1").await.is_err(),
             "the delete was in the part the snapshot replaced"
+        );
+        assert_eq!(
+            nodes[&victim]
+                .storage
+                .get(crate::keyring::KEYRING_KEY)
+                .await
+                .unwrap(),
+            b"keyring-while-away",
+            "the keyring it missed must reach it through the snapshot"
         );
         assert!(
             nodes[&victim].kek.lock().await.is_none(),

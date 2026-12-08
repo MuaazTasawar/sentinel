@@ -135,6 +135,11 @@ pub fn decrypt_with_aad(
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
+/// A fresh random 256-bit key, in locked, zeroizing memory.
+pub fn generate_key() -> SecretBytes {
+    SecretBytes::new(random_bytes(KEY_LEN))
+}
+
 fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
     OsRng.fill_bytes(&mut buf);

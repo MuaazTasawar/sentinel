@@ -1,13 +1,18 @@
-//! `POST /sys/rewrap`: re-seal every stored secret in the current, bound
-//! envelope format (see `secret_codec`).
+//! `POST /sys/rewrap`: re-seal every stored secret in the current format:
+//! v3, under the keyring's active term (see `secret_codec` and `keyring`).
 //!
-//! Values written before phase 31 are not bound to their names, so someone
-//! who can write to storage can swap them. This walks every secret, and for
-//! each legacy one decrypts it with the in-memory key, seals it again bound
-//! to its name, and proposes a compare-and-swap ([`Command::Replace`]) that
+//! It rewrites:
+//! * v1 values (before phase 31): sealed under the root key, not bound to
+//!   their names, so someone who can write to storage can swap them;
+//! * v2 values (phases 31-33): bound to their names but sealed directly
+//!   under the root key, so a rekey would leave them unreadable;
+//! * v3 values under a keyring term that is no longer the active one.
+//!
+//! For each it decrypts with the key in memory, seals again as v3 under the
+//! active term, and proposes a compare-and-swap ([`Command::Replace`]) that
 //! the whole cluster applies only if the value is still the one that was
 //! read. A secret written or deleted while the rewrap runs is left as the
-//! client left it.
+//! client left it. If the vault has no keyring yet, a real run creates it.
 //!
 //! Admins only (it is under `/sys/`). It returns counts, never plaintext,
 //! and it does not count as reads for the auto-seal detector: it is an
@@ -15,8 +20,8 @@
 //! a follower answers 421 at the first value it would change. With
 //! `?dry_run=true` it only counts, changes nothing, and works on any node.
 //!
-//! When it reports `legacy: 0` (or a dry run does), `allow_legacy_envelopes`
-//! can be turned off.
+//! When it reports `unbound: 0`, `allow_legacy_envelopes` can be turned off;
+//! when it reports `outdated: 0`, every value is in the current format.
 
 use axum::Extension;
 use axum::Json;
@@ -28,6 +33,7 @@ use sentinel_storage::StorageError;
 
 use crate::errors::AppError;
 use crate::handlers::secrets::{commit, require_audit_healthy};
+use crate::keyring::{self, Keyring};
 use crate::middleware::mtls::ClientIdentity;
 use crate::secret_codec::{self, Format};
 use crate::state::AppState;
@@ -46,16 +52,18 @@ pub struct RewrapReport {
     pub dry_run: bool,
     /// Secrets looked at.
     pub scanned: u64,
-    /// Already in the bound format; nothing to do.
-    pub already_bound: u64,
-    /// Found in the legacy format (in a dry run: what a real run would rewrite).
-    pub legacy: u64,
-    /// Legacy values rewritten in the bound format.
+    /// Already v3 under the active keyring term; nothing to do.
+    pub current: u64,
+    /// Not in the current format (in a dry run: what a real run would rewrite).
+    pub outdated: u64,
+    /// Of `outdated`, how many are v1, not bound to their names.
+    pub unbound: u64,
+    /// Outdated values rewritten in the current format.
     pub upgraded: u64,
-    /// Legacy values written or deleted by a client while the rewrap ran;
+    /// Outdated values written or deleted by a client while the rewrap ran;
     /// left as the client left them.
     pub changed_meanwhile: u64,
-    /// Names of values that could not be decrypted with the current key (or
+    /// Names of values that could not be decrypted with the current keys (or
     /// could not be parsed). Left untouched.
     pub failed: Vec<String>,
 }
@@ -63,10 +71,11 @@ pub struct RewrapReport {
 impl RewrapReport {
     fn summary(&self) -> String {
         format!(
-            "scanned {}, already bound {}, legacy {}, upgraded {}, changed meanwhile {}, failed {}",
+            "scanned {}, current {}, outdated {} (unbound {}), upgraded {}, changed meanwhile {}, failed {}",
             self.scanned,
-            self.already_bound,
-            self.legacy,
+            self.current,
+            self.outdated,
+            self.unbound,
             self.upgraded,
             self.changed_meanwhile,
             self.failed.len()
@@ -107,7 +116,7 @@ pub async fn rewrap(
     if !report.failed.is_empty() {
         tracing::warn!(
             failed = ?report.failed,
-            "some secrets could not be decrypted with the current key and were not rewrapped"
+            "some secrets could not be decrypted with the current keys and were not rewrapped"
         );
     }
 
@@ -115,6 +124,14 @@ pub async fn rewrap(
 }
 
 async fn run(state: &AppState, report: &mut RewrapReport) -> Result<(), AppError> {
+    // A dry run never creates the keyring; with none, nothing is current.
+    let keyring: Option<Keyring> = if report.dry_run {
+        keyring::load(state).await?
+    } else {
+        Some(keyring::ensure(state).await?)
+    };
+    let active = keyring.as_ref().map(|k| k.active().0);
+
     let slots = state.storage.list(SECRETS_PREFIX).await?;
     for slot in slots {
         let name = slot.trim_start_matches(SECRETS_PREFIX).to_string();
@@ -125,24 +142,28 @@ async fn run(state: &AppState, report: &mut RewrapReport) -> Result<(), AppError
             Err(e) => return Err(e.into()),
         };
         report.scanned += 1;
-        if secret_codec::format_of(&blob) == Format::Bound {
-            report.already_bound += 1;
+        let format = secret_codec::format_of(&blob);
+        if matches!(format, Format::Keyed { term } if Some(term) == active) {
+            report.current += 1;
             continue;
         }
-        report.legacy += 1;
-        if report.dry_run {
-            continue;
+        report.outdated += 1;
+        if format == Format::Legacy {
+            report.unbound += 1;
         }
+        let Some(keyring) = keyring.as_ref().filter(|_| !report.dry_run) else {
+            continue;
+        };
 
-        // Re-seal under the key in memory. The plaintext lives in locked,
-        // zeroizing memory and only for the length of this block.
+        // Re-seal. The plaintext lives in locked, zeroizing memory and only
+        // for the length of this block.
         let resealed = {
             let kek_guard = state.kek.lock().await;
             let kek = kek_guard.as_ref().ok_or(AppError::Sealed)?;
-            match secret_codec::open(kek, &name, &blob, true) {
+            match secret_codec::open(kek, Some(keyring), &name, &blob, true) {
                 Ok((plaintext, _)) => {
                     let plaintext = SecretBytes::new(plaintext);
-                    secret_codec::seal(kek, &name, plaintext.expose())?
+                    secret_codec::seal(keyring, &name, plaintext.expose())?
                 }
                 Err(_) => {
                     report.failed.push(name);
@@ -214,63 +235,68 @@ mod tests {
         (status, serde_json::from_slice(&body).ok())
     }
 
+    /// Opens a stored value the way a read does, with legacy reads off.
     async fn plaintext_of(state: &AppState, name: &str) -> Vec<u8> {
         let blob = state.storage.get(&format!("secrets/{name}")).await.unwrap();
-        secret_codec::open(&key(), name, &blob, false).unwrap().0
+        let ring = keyring::load(state).await.unwrap();
+        secret_codec::open(&key(), ring.as_ref(), name, &blob, false)
+            .unwrap()
+            .0
+    }
+
+    async fn format_of(state: &AppState, name: &str) -> Format {
+        secret_codec::format_of(&state.storage.get(&format!("secrets/{name}")).await.unwrap())
     }
 
     #[tokio::test]
-    async fn legacy_values_are_rewritten_bound_and_keep_their_plaintext() {
+    async fn v1_and_v2_values_are_rewritten_as_v3_and_keep_their_plaintext() {
         let (state, _dir) = unsealed_state().await;
         state
             .storage
             .put("secrets/a", legacy(b"alpha"))
             .await
             .unwrap();
-        state
-            .storage
-            .put("secrets/b", legacy(b"beta"))
-            .await
-            .unwrap();
-        let bound = secret_codec::seal(&key(), "c", b"gamma").unwrap();
-        state.storage.put("secrets/c", bound.clone()).await.unwrap();
+        let v2 = secret_codec::seal_v2(&key(), "b", b"beta").unwrap();
+        state.storage.put("secrets/b", v2).await.unwrap();
 
         let (status, report) = call(&state, "/sys/rewrap").await;
         assert_eq!(status, StatusCode::OK);
-        let report = report.unwrap();
         assert_eq!(
-            report,
+            report.unwrap(),
             RewrapReport {
                 dry_run: false,
-                scanned: 3,
-                already_bound: 1,
-                legacy: 2,
+                scanned: 2,
+                current: 0,
+                outdated: 2,
+                unbound: 1,
                 upgraded: 2,
                 changed_meanwhile: 0,
                 failed: vec![],
             }
         );
-
-        // Readable with legacy reads off, same plaintext; the bound one untouched.
-        assert_eq!(plaintext_of(&state, "a").await, b"alpha");
-        assert_eq!(plaintext_of(&state, "b").await, b"beta");
-        assert_eq!(state.storage.get("secrets/c").await.unwrap(), bound);
+        assert!(
+            keyring::load(&state).await.unwrap().is_some(),
+            "a real run creates the keyring"
+        );
+        for (name, plain) in [("a", b"alpha".as_slice()), ("b", b"beta")] {
+            assert_eq!(format_of(&state, name).await, Format::Keyed { term: 1 });
+            assert_eq!(plaintext_of(&state, name).await, plain);
+        }
         assert_eq!(
             crate::metrics::Metrics::get(&state.metrics.secret_rewraps),
             2
         );
 
-        // A second run finds nothing left to do.
+        // A second run finds nothing left to do and leaves v3 values alone.
+        let before = state.storage.get("secrets/a").await.unwrap();
         let (_, again) = call(&state, "/sys/rewrap").await;
         let again = again.unwrap();
-        assert_eq!(
-            (again.legacy, again.upgraded, again.already_bound),
-            (0, 0, 3)
-        );
+        assert_eq!((again.outdated, again.upgraded, again.current), (0, 0, 2));
+        assert_eq!(state.storage.get("secrets/a").await.unwrap(), before);
     }
 
     #[tokio::test]
-    async fn a_dry_run_counts_and_changes_nothing() {
+    async fn a_dry_run_counts_changes_nothing_and_creates_no_keyring() {
         let (state, _dir) = unsealed_state().await;
         let old = legacy(b"alpha");
         state.storage.put("secrets/a", old.clone()).await.unwrap();
@@ -279,11 +305,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let report = report.unwrap();
         assert!(report.dry_run);
-        assert_eq!((report.scanned, report.legacy, report.upgraded), (1, 1, 0));
+        assert_eq!(
+            (
+                report.scanned,
+                report.outdated,
+                report.unbound,
+                report.upgraded
+            ),
+            (1, 1, 1, 0)
+        );
         assert_eq!(state.storage.get("secrets/a").await.unwrap(), old);
+        assert!(keyring::load(&state).await.unwrap().is_none());
     }
 
-    /// A value the current key cannot open is reported by name and left
+    /// A value the current keys cannot open is reported by name and left
     /// alone; the rest of the vault is still upgraded.
     #[tokio::test]
     async fn values_that_do_not_decrypt_are_reported_and_left_alone() {
@@ -340,11 +375,14 @@ mod tests {
         let audit = state.audit.lock().await;
         let events: Vec<&str> = audit.entries().iter().map(|e| e.event.as_str()).collect();
         assert!(events.iter().any(|e| e.starts_with(
-            "envelope rewrap dry run by root: scanned 1, already bound 0, legacy 1, upgraded 0"
-        )));
-        assert!(events.iter().any(|e| e.starts_with(
-            "envelope rewrap by root: scanned 1, already bound 0, legacy 1, upgraded 1"
-        )));
+            "envelope rewrap dry run by root: scanned 1, current 0, outdated 1 (unbound 1), upgraded 0"
+        )), "{events:?}");
+        assert!(
+            events.iter().any(|e| e.starts_with(
+                "envelope rewrap by root: scanned 1, current 0, outdated 1 (unbound 1), upgraded 1"
+            )),
+            "{events:?}"
+        );
         assert!(
             !events.iter().any(|e| e.contains("alpha")),
             "plaintext never reaches the audit log"

@@ -693,6 +693,7 @@ mod tests {
             &Image {
                 last_seal_index: 0,
                 secrets: vec![("secrets/big".into(), vec![7u8; value_len])],
+                ..Default::default()
             },
             MAX_SNAPSHOT_BYTES,
         )
