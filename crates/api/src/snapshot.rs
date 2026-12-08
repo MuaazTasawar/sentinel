@@ -12,13 +12,27 @@
 //! * `last_seal_index`: the log index of the last committed cluster-wide
 //!   `Seal`. Sealing only changes memory, so without this a node caught up by
 //!   an image would skip a seal that replaying the log would have applied, and
-//!   stay unsealed while the rest of the cluster is sealed.
+//!   stay unsealed while the rest of the cluster is sealed;
+//! * the data-key **keyring** (`sys/keyring`, sealed under the root key;
+//!   since image version 2, phase 34a). It is created and changed through
+//!   Raft, so a node caught up by an image must get it too, or it could not
+//!   read any v3 value;
+//! * the **key canary** (`sys/kek-canary`; since version 2). Today it is
+//!   installed on every node from the same file, so restoring it changes
+//!   nothing; it is carried so that replacing the root key through Raft (a
+//!   rekey) reaches a node that catches up by snapshot.
 //!
 //! # What it does not hold
 //!
-//! The key canary (installed from its file at start-up, not through Raft), the
-//! KEK, the sealed state itself and the applied-index checkpoint (set from the
-//! snapshot's own index when it is installed).
+//! The root key (KEK), the sealed state itself and the applied-index
+//! checkpoint (set from the snapshot's own index when it is installed).
+//!
+//! # Versions
+//!
+//! Version 1 (before phase 34a) has no keyring or canary; restoring one
+//! leaves this node's keyring and canary as they are. This version always
+//! writes version 2, which a node from before phase 34a refuses (its state
+//! machine stops): upgrade every node before relying on snapshots.
 
 use std::collections::HashSet;
 
@@ -27,21 +41,47 @@ use sentinel_consensus::{InstallSnapshotRequest, MAX_SNAPSHOT_BYTES, RaftHandle}
 use sentinel_storage::{Storage, StorageError};
 use serde::{Deserialize, Serialize};
 
+use crate::handlers::unseal::CANARY_KEY;
+use crate::keyring::KEYRING_KEY;
 use crate::statemachine::SECRETS_PREFIX;
 
 /// Storage key holding the log index of the last `Seal` this node applied.
 pub const LAST_SEAL_KEY: &str = "sys/last-seal-index";
 
-const IMAGE_VERSION: u8 = 1;
+const IMAGE_VERSION: u8 = 2;
+const IMAGE_VERSION_1: u8 = 1;
 /// Room above the size cap for the encoding's own length prefixes.
 const DECODE_SLACK: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
     /// Log index of the last committed `Seal` applied (0: none ever).
     pub last_seal_index: u64,
     /// `(storage key, encrypted value)` for every secret.
     pub secrets: Vec<(String, Vec<u8>)>,
+    /// The stored keyring (sealed under the root key), if there is one.
+    pub keyring: Option<Vec<u8>>,
+    /// The stored key canary, if there is one.
+    pub canary: Option<Vec<u8>>,
+    /// Decoded from a version-1 image, which says nothing about the keyring
+    /// or the canary (as opposed to saying there are none). Never encoded.
+    #[serde(skip)]
+    pub from_v1: bool,
+}
+
+/// The version-1 layout, kept only to read images from older leaders.
+#[derive(Deserialize)]
+struct ImageV1 {
+    last_seal_index: u64,
+    secrets: Vec<(String, Vec<u8>)>,
+}
+
+async fn load_optional(storage: &dyn Storage, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    match storage.get(key).await {
+        Ok(v) => Ok(Some(v)),
+        Err(StorageError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -116,9 +156,23 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
         }
         secrets.push((key, value));
     }
+    let keyring = load_optional(storage, KEYRING_KEY).await?;
+    let canary = load_optional(storage, CANARY_KEY).await?;
+    for extra in [&keyring, &canary].into_iter().flatten() {
+        total += extra.len() + 16;
+    }
+    if total > max_bytes {
+        return Err(ImageError::TooLarge {
+            size: total,
+            max: max_bytes,
+        });
+    }
     let image = Image {
         last_seal_index: load_u64(storage, LAST_SEAL_KEY).await?,
         secrets,
+        keyring,
+        canary,
+        from_v1: false,
     };
     encode_image(&image, max_bytes)
 }
@@ -147,14 +201,29 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
     let (version, rest) = bytes
         .split_first()
         .ok_or_else(|| ImageError::Malformed("empty".into()))?;
-    if *version != IMAGE_VERSION {
-        return Err(ImageError::Malformed(format!(
-            "unsupported version {version}"
-        )));
-    }
-    let image: Image = codec(MAX_SNAPSHOT_BYTES as u64 + DECODE_SLACK)
-        .deserialize(rest)
-        .map_err(|e| ImageError::Malformed(e.to_string()))?;
+    let codec = codec(MAX_SNAPSHOT_BYTES as u64 + DECODE_SLACK);
+    let image: Image = match *version {
+        IMAGE_VERSION => codec
+            .deserialize(rest)
+            .map_err(|e| ImageError::Malformed(e.to_string()))?,
+        IMAGE_VERSION_1 => {
+            let v1: ImageV1 = codec
+                .deserialize(rest)
+                .map_err(|e| ImageError::Malformed(e.to_string()))?;
+            Image {
+                last_seal_index: v1.last_seal_index,
+                secrets: v1.secrets,
+                keyring: None,
+                canary: None,
+                from_v1: true,
+            }
+        }
+        other => {
+            return Err(ImageError::Malformed(format!(
+                "unsupported version {other}"
+            )));
+        }
+    };
     if let Some((key, _)) = image
         .secrets
         .iter()
@@ -168,7 +237,10 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
 }
 
 /// Makes the secrets in storage exactly those of `image`: keys not in it are
-/// deleted, the rest are written, and the seal marker is replaced.
+/// deleted, the rest are written, the keyring is made the image's (written,
+/// or deleted if the image has none), the canary is replaced if the image
+/// has one, and the seal marker is replaced. A version-1 image leaves the
+/// keyring and the canary alone.
 ///
 /// Not atomic, and it does not have to be: the caller records the applied
 /// index only afterwards, so a crash in the middle leaves the old checkpoint,
@@ -187,6 +259,18 @@ pub async fn restore_image(storage: &dyn Storage, image: &Image) -> Result<(), S
     }
     for (key, value) in &image.secrets {
         storage.put(key, value.clone()).await?;
+    }
+    if !image.from_v1 {
+        match &image.keyring {
+            Some(keyring) => storage.put(KEYRING_KEY, keyring.clone()).await?,
+            None => match storage.delete(KEYRING_KEY).await {
+                Ok(()) | Err(StorageError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            },
+        }
+        if let Some(canary) = &image.canary {
+            storage.put(CANARY_KEY, canary.clone()).await?;
+        }
     }
     storage
         .put(LAST_SEAL_KEY, image.last_seal_index.to_be_bytes().to_vec())
@@ -249,6 +333,7 @@ mod tests {
             .await
             .unwrap();
         s.put("sys/kek-canary", vec![0xCA]).await.unwrap();
+        s.put(KEYRING_KEY, vec![0x4B]).await.unwrap();
         (s, dir)
     }
 
@@ -269,13 +354,19 @@ mod tests {
             .await
             .unwrap();
 
+        target.put(KEYRING_KEY, vec![0x01]).await.unwrap();
+        target.put("sys/other", vec![0x0F]).await.unwrap();
+
         restore_image(&*target, &image).await.unwrap();
 
         assert_eq!(secrets_of(&*target).await, secrets_of(&*source).await);
         assert_eq!(load_u64(&*target, LAST_SEAL_KEY).await.unwrap(), 7);
-        // The canary and the checkpoint are not the image's to change.
-        assert_eq!(target.get("sys/kek-canary").await.unwrap(), vec![0xBE]);
+        // The keyring and the canary travel with the image (version 2).
+        assert_eq!(target.get(KEYRING_KEY).await.unwrap(), vec![0x4B]);
+        assert_eq!(target.get("sys/kek-canary").await.unwrap(), vec![0xCA]);
+        // The checkpoint and anything else are not the image's to change.
         assert_eq!(load_u64(&*target, "sys/applied-index").await.unwrap(), 4);
+        assert_eq!(target.get("sys/other").await.unwrap(), vec![0x0F]);
     }
 
     #[tokio::test]
@@ -331,6 +422,7 @@ mod tests {
             let evil = Image {
                 last_seal_index: 0,
                 secrets: vec![(key.to_string(), vec![1])],
+                ..Default::default()
             };
             let bytes = encode_image(&evil, MAX_SNAPSHOT_BYTES).unwrap();
             assert!(refused(&bytes), "{key}");
@@ -379,8 +471,9 @@ mod tests {
         let image =
             decode_image(&build_image(&*source, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
         // Stale target: one key to update, one to delete, others missing.
-        // This restore makes 5 writes: one delete, three puts, the seal marker.
-        for writes_allowed in 0..5 {
+        // This restore makes 7 writes: one delete, three puts, the keyring,
+        // the canary and the seal marker.
+        for writes_allowed in 0..7 {
             let (target, _d2) = open();
             target.put("secrets/b", vec![99]).await.unwrap();
             target.put("secrets/extra", vec![5]).await.unwrap();
@@ -407,10 +500,59 @@ mod tests {
         target.put("secrets/extra", vec![5]).await.unwrap();
         let enough = FailAfter {
             inner: target.clone(),
-            writes_left: AtomicUsize::new(5),
+            writes_left: AtomicUsize::new(7),
         };
         restore_image(&enough, &image).await.unwrap();
         assert_eq!(secrets_of(&*target).await, secrets_of(&*source).await);
+    }
+
+    #[tokio::test]
+    async fn an_image_with_no_keyring_removes_a_stale_one() {
+        let (source, _d1) = open();
+        source.put("secrets/a", vec![1]).await.unwrap();
+        let image =
+            decode_image(&build_image(&*source, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
+        assert_eq!((image.keyring.clone(), image.canary.clone()), (None, None));
+
+        let (target, _d2) = open();
+        target.put(KEYRING_KEY, vec![1]).await.unwrap();
+        target.put("sys/kek-canary", vec![0xBE]).await.unwrap();
+        restore_image(&*target, &image).await.unwrap();
+        assert!(target.get(KEYRING_KEY).await.is_err(), "mirrors the leader");
+        assert_eq!(
+            target.get("sys/kek-canary").await.unwrap(),
+            vec![0xBE],
+            "an image without a canary never removes one"
+        );
+    }
+
+    /// An image from a leader older than phase 34a still installs, and
+    /// leaves the keyring and canary as they are.
+    #[tokio::test]
+    async fn a_version_1_image_still_installs_and_leaves_the_keyring_alone() {
+        #[derive(Serialize)]
+        struct V1 {
+            last_seal_index: u64,
+            secrets: Vec<(String, Vec<u8>)>,
+        }
+        let mut bytes = vec![IMAGE_VERSION_1];
+        bytes.extend(
+            codec(1 << 20)
+                .serialize(&V1 {
+                    last_seal_index: 3,
+                    secrets: vec![("secrets/x".into(), vec![1, 2])],
+                })
+                .unwrap(),
+        );
+        let image = decode_image(&bytes).unwrap();
+        assert!(image.from_v1);
+
+        let (target, _d) = open();
+        target.put(KEYRING_KEY, vec![7]).await.unwrap();
+        restore_image(&*target, &image).await.unwrap();
+        assert_eq!(target.get("secrets/x").await.unwrap(), vec![1, 2]);
+        assert_eq!(target.get(KEYRING_KEY).await.unwrap(), vec![7]);
+        assert_eq!(load_u64(&*target, LAST_SEAL_KEY).await.unwrap(), 3);
     }
 
     #[test]

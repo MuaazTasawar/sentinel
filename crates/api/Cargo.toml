@@ -30,6 +30,7 @@ tower = "0.5.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 x509-parser = "0.16"
+zeroize = "1.9.0"
 
 [dev-dependencies]
 pem = "3"

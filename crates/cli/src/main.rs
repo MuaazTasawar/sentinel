@@ -164,27 +164,30 @@ fn rewrap_summary(report: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default();
 
     let mut lines = vec![format!(
-        "{}scanned {}, already bound {}, legacy {}, upgraded {}, changed meanwhile {}, failed {}",
+        "{}scanned {}, current {}, outdated {} (unbound {}), upgraded {}, changed meanwhile {}, failed {}",
         if dry_run { "dry run: " } else { "" },
         n("scanned"),
-        n("already_bound"),
-        n("legacy"),
+        n("current"),
+        n("outdated"),
+        n("unbound"),
         n("upgraded"),
         n("changed_meanwhile"),
         failed.len()
     )];
     for name in &failed {
-        lines.push(format!("could not decrypt with the current key: {name}"));
+        lines.push(format!("could not decrypt with the current keys: {name}"));
     }
     let remaining = if dry_run {
-        n("legacy")
+        n("outdated")
     } else {
-        n("legacy") - n("upgraded").min(n("legacy"))
+        n("outdated") - n("upgraded").min(n("outdated"))
     };
-    if remaining == 0 && failed.is_empty() {
-        lines.push("no legacy values remain: allow_legacy_envelopes can be turned off".into());
-    } else if dry_run {
-        lines.push(format!("{remaining} legacy value(s) would be rewritten"));
+    if dry_run && remaining > 0 {
+        lines.push(format!("{remaining} outdated value(s) would be rewritten"));
+    } else if remaining == 0 && failed.is_empty() {
+        lines.push(
+            "every value is in the current format: allow_legacy_envelopes can be turned off".into(),
+        );
     } else {
         lines.push(format!(
             "{remaining} value(s) not upgraded; run the rewrap again, or look at the failures"
@@ -381,12 +384,12 @@ mod tests {
     #[test]
     fn a_finished_rewrap_says_legacy_reads_can_be_turned_off() {
         let lines = rewrap_summary(&json!({
-            "dry_run": false, "scanned": 3, "already_bound": 1, "legacy": 2,
+            "dry_run": false, "scanned": 3, "current": 1, "outdated": 2, "unbound": 1,
             "upgraded": 2, "changed_meanwhile": 0, "failed": []
         }));
         assert_eq!(
             lines[0],
-            "scanned 3, already bound 1, legacy 2, upgraded 2, changed meanwhile 0, failed 0"
+            "scanned 3, current 1, outdated 2 (unbound 1), upgraded 2, changed meanwhile 0, failed 0"
         );
         assert!(lines[1].contains("allow_legacy_envelopes can be turned off"));
     }
@@ -394,26 +397,26 @@ mod tests {
     #[test]
     fn a_dry_run_says_what_would_change() {
         let lines = rewrap_summary(&json!({
-            "dry_run": true, "scanned": 5, "already_bound": 2, "legacy": 3,
+            "dry_run": true, "scanned": 5, "current": 2, "outdated": 3, "unbound": 0,
             "upgraded": 0, "changed_meanwhile": 0, "failed": []
         }));
         assert!(lines[0].starts_with("dry run: scanned 5"));
-        assert_eq!(lines[1], "3 legacy value(s) would be rewritten");
+        assert_eq!(lines[1], "3 outdated value(s) would be rewritten");
     }
 
     #[test]
     fn failures_are_listed_by_name_and_block_the_all_clear() {
         let lines = rewrap_summary(&json!({
-            "dry_run": false, "scanned": 2, "already_bound": 0, "legacy": 2,
+            "dry_run": false, "scanned": 2, "current": 0, "outdated": 2, "unbound": 2,
             "upgraded": 1, "changed_meanwhile": 0, "failed": ["broken"]
         }));
-        assert!(lines.contains(&"could not decrypt with the current key: broken".to_string()));
+        assert!(lines.contains(&"could not decrypt with the current keys: broken".to_string()));
         assert!(!lines.iter().any(|l| l.contains("can be turned off")));
     }
 
     #[test]
     fn a_malformed_report_does_not_panic() {
         assert!(!rewrap_summary(&json!(null)).is_empty());
-        assert!(!rewrap_summary(&json!({"legacy": "lots"})).is_empty());
+        assert!(!rewrap_summary(&json!({"outdated": "lots"})).is_empty());
     }
 }

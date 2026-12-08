@@ -2,6 +2,7 @@ mod bootstrap;
 mod config;
 mod errors;
 mod handlers;
+mod keyring;
 mod metrics;
 mod middleware;
 mod routes;

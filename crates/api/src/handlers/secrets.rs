@@ -143,11 +143,12 @@ pub async fn put_secret(
     require_audit_healthy(&state).await?;
     validate_key(&key)?;
 
-    let kek_guard = state.kek.lock().await;
-    let kek = kek_guard.as_ref().ok_or(AppError::Sealed)?;
-    // Sealed for this name: the stored bytes decrypt only when read back as `key`.
-    let value = secret_codec::seal(kek, &key, &body)?;
-    drop(kek_guard);
+    // Sealed under the keyring's active term (created on the first write the
+    // leader takes) and bound to this name: the stored bytes decrypt only
+    // when read back as `key`.
+    let keyring = crate::keyring::ensure(&state).await?;
+    let value = secret_codec::seal(&keyring, &key, &body)?;
+    drop(keyring);
 
     commit(
         &state,
@@ -188,17 +189,31 @@ pub async fn get_secret(
     Path(key): Path<String>,
 ) -> Result<Bytes, AppError> {
     require_audit_healthy(&state).await?;
+    if state.kek.lock().await.is_none() {
+        return Err(AppError::Sealed);
+    }
+    let blob = state
+        .storage
+        .get(&storage_key(&key))
+        .await
+        .map_err(|_| AppError::NotFound)?;
+    // Only a v3 value needs the keyring; older ones open with the root key.
+    let keyring = match secret_codec::format_of(&blob) {
+        secret_codec::Format::Keyed { .. } => crate::keyring::load(&state).await?,
+        _ => None,
+    };
     let (plaintext, format) = {
         let kek_guard = state.kek.lock().await;
         let kek = kek_guard.as_ref().ok_or(AppError::Sealed)?;
-
-        let blob = state
-            .storage
-            .get(&storage_key(&key))
-            .await
-            .map_err(|_| AppError::NotFound)?;
-        secret_codec::open(kek, &key, &blob, state.allow_legacy_envelopes)?
+        secret_codec::open(
+            kek,
+            keyring.as_ref(),
+            &key,
+            &blob,
+            state.allow_legacy_envelopes,
+        )?
     };
+    drop(keyring);
 
     let anomaly = state
         .anomaly_detector
@@ -225,7 +240,7 @@ pub async fn get_secret(
     }
 
     let note = match format {
-        secret_codec::Format::Bound => "",
+        secret_codec::Format::Keyed { .. } | secret_codec::Format::Bound => "",
         secret_codec::Format::Legacy => {
             crate::metrics::Metrics::bump(&state.metrics.legacy_envelope_reads);
             " [legacy envelope, not bound to its name]"
@@ -433,15 +448,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_are_stored_in_the_bound_format() {
+    async fn writes_are_stored_under_the_keyring_which_the_first_write_creates() {
         let (state, _dir) = test_state().await;
+        assert!(crate::keyring::load(&state).await.unwrap().is_none());
         let router = app(state.clone());
         put_value(&router, "k", "v").await;
+        let ring = crate::keyring::load(&state)
+            .await
+            .unwrap()
+            .expect("the first write creates the keyring");
         let blob = state.storage.get("secrets/k").await.unwrap();
-        assert_eq!(secret_codec::format_of(&blob), secret_codec::Format::Bound);
+        assert_eq!(
+            secret_codec::format_of(&blob),
+            secret_codec::Format::Keyed { term: 1 }
+        );
         assert_eq!(
             secret_codec::open(
                 &sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]),
+                Some(&ring),
                 "k",
                 &blob,
                 false
@@ -451,6 +475,86 @@ mod tests {
             b"v",
             "it opens under its own name with legacy reads off"
         );
+
+        // Later writes reuse the same keyring.
+        let before = state
+            .storage
+            .get(crate::keyring::KEYRING_KEY)
+            .await
+            .unwrap();
+        put_value(&router, "k2", "v2").await;
+        assert_eq!(
+            state
+                .storage
+                .get(crate::keyring::KEYRING_KEY)
+                .await
+                .unwrap(),
+            before
+        );
+    }
+
+    /// A v2 value (phase 31-33, bound to the root key) is still read.
+    #[tokio::test]
+    async fn a_v2_value_is_still_readable() {
+        let (state, _dir) = test_state().await;
+        let kek = sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]);
+        let v2 = secret_codec::seal_v2(&kek, "old", b"from-phase-31").unwrap();
+        state.storage.put("secrets/old", v2).await.unwrap();
+        let (status, body) = get_status_and_body(&app(state.clone()), "/secrets/old").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"from-phase-31");
+        assert_eq!(
+            crate::metrics::Metrics::get(&state.metrics.legacy_envelope_reads),
+            0,
+            "a v2 value is bound to its name, so it is not a legacy read"
+        );
+    }
+
+    /// Concurrent first writes race to create the keyring; exactly one
+    /// keyring is installed and every value opens with it.
+    #[tokio::test]
+    async fn concurrent_first_writes_install_one_keyring() {
+        let (state, _dir) = test_state().await;
+        let router = app(state.clone());
+        let writes = (0..8).map(|i| {
+            let router = router.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/secrets/k{i}"))
+                    .body(axum::body::Body::from(format!("v{i}")))
+                    .unwrap();
+                router.oneshot(req).await.unwrap().status()
+            }
+        });
+        for status in futures_join_all(writes).await {
+            assert_eq!(status, StatusCode::OK);
+        }
+        for i in 0..8 {
+            let (status, body) = get_status_and_body(&router, &format!("/secrets/k{i}")).await;
+            assert_eq!(status, StatusCode::OK, "k{i}");
+            assert_eq!(body, format!("v{i}").into_bytes());
+        }
+        let audit = state.audit.lock().await;
+        assert_eq!(
+            audit
+                .entries()
+                .iter()
+                .filter(|e| e.event.starts_with("data-key keyring created"))
+                .count(),
+            1
+        );
+    }
+
+    async fn futures_join_all<F: std::future::Future<Output = StatusCode> + Send + 'static>(
+        futures: impl Iterator<Item = F>,
+    ) -> Vec<StatusCode> {
+        let handles: Vec<_> = futures.map(tokio::spawn).collect();
+        let mut out = Vec::new();
+        for h in handles {
+            out.push(h.await.unwrap());
+        }
+        out
     }
 
     /// The attack the bound format exists to stop: someone who can write to
@@ -1093,7 +1197,7 @@ mod tests {
         state.seal_forwarder = Arc::new(Recorder(calls.clone(), reason.clone()));
 
         // A follower cannot take writes through Raft, so place the ciphertext directly.
-        let blob = secret_codec::seal(&kek, "k", b"v").unwrap();
+        let blob = secret_codec::seal_v2(&kek, "k", b"v").unwrap();
         state.storage.put("secrets/k", blob).await.unwrap();
         let kek_handle = state.kek.clone();
         let router = app(state);
