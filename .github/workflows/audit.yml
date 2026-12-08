@@ -31,5 +31,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-audit --locked
       # Fails on a vulnerability. Warnings (unmaintained / unsound crates) are
-      # printed but do not fail the run; they are tracked in the README.
+      # printed but do not fail the run; they are tracked in docs/security.md (13.2).
       - run: cargo audit

@@ -1,0 +1,68 @@
+# HTTP API reference
+
+[← Back to the README](../README.md) · [Documentation index](README.md)
+
+## 7. HTTP API Reference
+
+All routes are served **only** over mTLS, and every route group requires a role (see [§12](security.md#12-security-model)). A valid certificate whose Common Name has no role gets `403`.
+
+### 7.1 Routes
+
+| Method & path | Role | Behaviour |
+|---|---|---|
+| `GET /` | admin, reader, writer | Dashboard page (polls `/api/status`) |
+| `GET /api/status` | admin, reader, writer | JSON: role, term, commit index, sealed, audit (verified, persistent, healthy, tip hash, recent events), anomaly snapshot |
+| `GET /cluster/status` | admin, reader, writer | `{role, term, commit_index, applied_index}` |
+| `GET /healthz` | monitor, admin | Liveness: `200 {"status":"ok"}`, or `503` if the Raft actor stops answering (the failure class of an earlier deadlock) |
+| `GET /readyz` | monitor, admin | Readiness: `200 {"ready":true,"role":...}`, or `503 {"ready":false,"reasons":[...]}` while the vault is sealed, the audit log cannot be written, or Raft is unresponsive. It does **not** prove a leader exists; a write sent to a follower still gets `421` |
+| `GET /metrics` | monitor, admin | Prometheus text (format 0.0.4): sealed, audit health and size, Raft term/indexes/leadership, and counters for reads, writes, deletes, denials, auto-seals, unseals, legacy-envelope reads, rewraps, keyring rotations and rekeys. Values are numbers only: no identity or secret name appears in it |
+| `GET /secrets[?consistent=true\|false]` | reader, writer | List secret names (`503` if sealed) |
+| `GET /secrets/{key}[?consistent=true\|false]` | reader, writer | Decrypt and return. Successful reads feed the anomaly detector. `consistent=true` makes the read linearizable ([§5.6](concepts.md#56-raft-consensus)): leader only (`421` elsewhere), `504` if the leader cannot confirm its majority. Without the parameter, the node's `linearizable_reads` setting decides |
+| `PUT /secrets/{key}` | writer | Encrypt, replicate, return only after a **majority commit** and local apply. Leader only |
+| `DELETE /secrets/{key}` | writer | Same contract as `PUT` |
+| `POST /sys/unseal` | admin | Body `{"holder_id": "...", "share": "<hex>"}`; `{"status":"pending",...}` until the threshold, then `{"status":"unsealed"}` |
+| `DELETE /sys/unseal` | admin | Discard a half-finished unseal session |
+| `POST /sys/seal` | admin | Seal this node now |
+| `POST /sys/rotate` | admin | Add a new active term to the keyring ([§5.1](concepts.md#51-envelope-encryption)). Returns `{active_term, terms}`. `409` if the keyring changed meanwhile; leader only |
+| `POST /sys/rekey` | admin | Start a rekey: body `{"canary": "<hex of the new canary.bin>"}`. `201 {"status":"started","threshold":K}`; `409` if one is in progress or v1/v2 values remain; leader only |
+| `POST /sys/rekey/share` | admin | Body `{"holder_id", "share": "<hex>", "key": "current"\|"new"}`. `{"status":"collecting","current":n,"new":m,...}` until both quorums are in, then `{"status":"rekeyed"}` |
+| `GET /sys/rekey` / `DELETE /sys/rekey` | admin | Progress of the rekey in progress (`{"status":"none"}` if none) / cancel it |
+| `POST /sys/rewrap[?dry_run=true]` | admin | Re-seal every outdated secret value (v1, v2, or v3 under an inactive term) as v3 under the keyring's active term, one replicated compare-and-swap per value ([§5.1](concepts.md#51-envelope-encryption)). Returns `{dry_run, scanned, current, outdated, unbound, upgraded, changed_meanwhile, failed: [names]}`; never plaintext. `503` if sealed; `421` on a follower once there is something to change. A dry run changes nothing and works on any node |
+| `POST /raft/vote` | peer | Raft `RequestVote` |
+| `POST /raft/append-entries` | peer | Raft `AppendEntries` |
+| `POST /raft/install-snapshot` | peer | A leader sends a follower that fell behind its trimmed log a whole snapshot. Body is bincode, not JSON (JSON would spell every byte of the image as a number, about four times the size); the one route with a body limit above axum's 2 MiB default, capped at the snapshot size limit plus 1 MiB |
+| `POST /raft/seal-request` | peer | A follower asks the leader to seal the cluster; `202` from the leader, `421` otherwise |
+
+### 7.2 Error model
+
+Errors are JSON `{"error": "<message>"}`. Internal errors are logged server-side and returned as a generic `internal server error`.
+
+| Status | Meaning |
+|---|---|
+| `400` | Malformed input (bad share, bad holder id, bad secret name), or the submitted shares did not rebuild the vault key |
+| `403` | Authenticated, but the certificate's identity has no permission for this route (audited once per identity and permission per minute) |
+| `404` | Secret does not exist |
+| `409` | Conflict: already unsealed, duplicate holder in the session, or the vault has no canary and bootstrap is not allowed |
+| `421` | This node is not the Raft leader; write (or read consistently) there instead |
+| `503` | Vault sealed, leadership changed before the write committed (retry), or the **audit log is not writable** (secret operations are refused) |
+| `504` | A write was not confirmed by a majority in time. **It may or may not have been applied**: check before retrying. For a consistent read: the leader could not confirm its majority in time, and nothing was returned |
+
+### 7.3 Examples
+
+```bash
+# Unseal (each holder runs this themselves, with their own share file)
+sentinel-cli unseal-file --node https://localhost:8443 --cert pki/alice-admin.crt \
+  --key pki/alice-admin.key --ca pki/ca.crt --file vault/share-alice.enc
+
+# Write and read as an application client
+curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key \
+  -X PUT -d 'hunter2' https://localhost:8443/secrets/db-password        # 200
+curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key \
+  https://localhost:8443/secrets/db-password                             # hunter2
+# The same read, guaranteed not to be stale (on the leader; 421 elsewhere)
+curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key   "https://localhost:8443/secrets/db-password?consistent=true"           # hunter2
+
+# Role separation: an admin cannot read secrets
+curl --cacert pki/ca.crt --cert pki/alice-admin.crt --key pki/alice-admin.key \
+  https://localhost:8443/secrets/db-password                             # 403
+```

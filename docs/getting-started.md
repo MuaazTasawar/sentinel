@@ -1,0 +1,137 @@
+# Getting started
+
+[← Back to the README](../README.md) · [Documentation index](README.md)
+
+## 10. Getting Started
+
+### 10.1 Prerequisites
+
+Rust 1.88 or newer (edition 2024; `rust-toolchain.toml` selects `stable`). A CI job (`msrv`) checks that 1.88 really builds the workspace; it was non-blocking in phases 24 to 26 and has been a gate since phase 27. The minimum was 1.87 until phase 24: the locked dependencies (`time` 0.3.55 and the `icu_*` 2.3 crates, among others) need 1.88, and an earlier version of that CI job did not test what its name said (see the comment above the `msrv` job in `ci.yml`). Until phase 26 no crate inherited the workspace's `rust-version`, so cargo enforced nothing for this workspace; now all nine crates declare 1.88 and an older compiler is refused up front, with a list of the packages that need a newer one. No `openssl` is needed: the CLI creates the PKI.
+
+**Linux only, for building and running `sentinel-cli`:** its (unverified) YubiKey support links the PC/SC smart-card library, so install `pkg-config` and `libpcsclite-dev` to build (`sudo apt install pkg-config libpcsclite-dev` on Debian/Ubuntu; `pcsc-lite-devel` on Fedora; `pcsclite` on Arch) and `libpcsclite1` to run it. **`sentinel-node` does not need it**: build it alone with `cargo build -p sentinel-node` on a machine with no smart-card stack. Windows needs nothing extra (it uses the built-in smart-card API). macOS is untested.
+
+### 10.2 Build and test
+
+```bash
+cargo build --workspace
+cargo test --workspace --no-fail-fast
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check      # CI gate; fix with `cargo fmt --all`
+```
+
+The first build compiles `rustls`, `ring`, `redb` and `sled` and takes a few minutes. The consensus and property tests take around 10-40 s.
+
+### 10.3 Provision a vault (once)
+
+```bash
+CLI=target/debug/sentinel-cli
+
+$CLI pki ca --out ca
+mkdir pki && cp ca/ca.crt pki/
+$CLI pki issue --ca ca --out pki --cn node1       --kind node   --san localhost --san 127.0.0.1
+$CLI pki issue --ca ca --out pki --cn alice-admin --kind client
+$CLI pki issue --ca ca --out pki --cn app-writer  --kind client
+
+$CLI init --holder alice --holder bob --holder carol --threshold 2 --out vault
+# prompts for each holder's passphrase (12+ characters, typed twice); read vault/PROVISIONING.txt next
+```
+
+On Windows PowerShell use `.\target\debug\sentinel-cli.exe`. **Run `init` as a single command on its own line**: pasting several lines can feed stray Enter keypresses to the hidden passphrase prompts.
+
+### 10.4 Run a single node
+
+`.env.toml`:
+
+```toml
+node_id          = 1
+api_bind_addr    = "127.0.0.1:8443"
+storage_path     = "data/node1"
+tls_cert_path    = "pki/node1.crt"
+tls_key_path     = "pki/node1.key"
+ca_cert_path     = "pki/ca.crt"
+canary_file      = "vault/canary.bin"
+unseal_threshold = 2
+admin_cns        = ["alice-admin"]
+writer_cns       = ["app-writer"]
+```
+
+```bash
+cargo run -p sentinel-node
+```
+
+### 10.5 Unseal and use it
+
+```bash
+for h in alice bob; do
+  $CLI unseal-file --node https://localhost:8443 \
+    --cert pki/alice-admin.crt --key pki/alice-admin.key --ca pki/ca.crt \
+    --file vault/share-$h.enc          # each holder is prompted for their own passphrase
+done
+curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key \
+  -X PUT -d 'hunter2' https://localhost:8443/secrets/db-password
+```
+
+The dashboard is at `https://localhost:8443/` (your browser needs a client certificate whose CN is an admin, reader or writer).
+
+### 10.6 Run a 3-node cluster
+
+Issue one certificate per node (`--cn node1`, `node2`, `node3`, each with its own `--san`) and give every node:
+
+```toml
+peers    = ["2=https://host2:8443", "3=https://host3:8443"]   # the others, "<id>=<url>"
+peer_cns = ["node1", "node2", "node3"]
+```
+
+Start all three; they elect a leader. **Unseal every node** (the key lives only in memory), write through the leader, read from any node. A write sent to a follower returns `421`.
+
+### 10.7 Check the audit log
+
+```bash
+$CLI verify data/node1.audit.jsonl
+$CLI verify data/node1.audit.jsonl --expect-tip <hash shown on the dashboard earlier>
+```
+
+### 10.8 Fuzzing and Miri (nightly)
+
+```bash
+cargo +nightly install cargo-fuzz
+cd crates/crypto && cargo +nightly fuzz run decrypt
+```
+
+See [§11.3](testing.md#113-what-has-not-been-executed): these have not been run by the author.
+
+### 10.9 Health checks and metrics
+
+Give the monitoring system its own client certificate (`pki issue ... --kind client --cn prometheus`) and list it:
+
+```toml
+monitor_cns = ["prometheus"]
+```
+
+It can then call exactly three routes, and nothing else (no secrets, no dashboard):
+
+```bash
+curl --cacert pki/ca.crt --cert pki/prometheus.crt --key pki/prometheus.key https://localhost:8443/healthz   # {"status":"ok"}
+curl ... https://localhost:8443/readyz     # 200 when unsealed and healthy; 503 with "reasons" otherwise
+curl ... https://localhost:8443/metrics    # Prometheus text
+```
+
+A Prometheus scrape job looks like this (**written from the documentation; only `curl` was used to test it**):
+
+```yaml
+scrape_configs:
+  - job_name: sentinel
+    scheme: https
+    metrics_path: /metrics
+    tls_config:
+      ca_file: pki/ca.crt
+      cert_file: pki/prometheus.crt
+      key_file: pki/prometheus.key
+      server_name: localhost        # must be one of the node certificate's SANs
+    static_configs:
+      - targets: ["node1:8443"]
+```
+
+Notes: every request needs a client certificate, so a plain HTTP probe (such as a Kubernetes `httpGet`) cannot call these routes; use a probe that can present a certificate. `/readyz` says whether *this node* should receive traffic (unsealed, audit log writable, Raft responding); it does not prove that the cluster has a leader. Useful alerts: `sentinel_sealed == 1`, `sentinel_audit_healthy == 0`, `sentinel_raft_responsive == 0`, an increase in `sentinel_auto_seals_total` or `sentinel_unseal_failures_total`, any increase in `sentinel_secret_legacy_envelope_reads_total` after legacy values were thought gone, and a rapid increase in `sentinel_authz_denials_total`.
+
+Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log index the Raft log is trimmed to, 0 = never) and the counters `sentinel_raft_snapshots_taken_total`, `sentinel_raft_snapshots_installed_total` and `sentinel_raft_snapshots_sent_total`.

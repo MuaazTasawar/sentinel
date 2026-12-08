@@ -1,0 +1,36 @@
+# Configuration
+
+[← Back to the README](../README.md) · [Documentation index](README.md)
+
+## 9. Configuration
+
+Settings come from an optional **`.env.toml`** in the working directory and from environment variables named `SENTINEL__<KEY>` (note the **double underscore**). **The environment overrides the file.** List values from the environment are comma-separated: `SENTINEL__PEERS="2=https://h2:8443,3=https://h3:8443"`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `node_id` | required | This node's Raft id (u64) |
+| `api_bind_addr` | required | Address of the mTLS listener |
+| `storage_path` | required | Directory for the store: `data.redb` inside it. A directory still holding a `sled` store from before phase 37 is migrated on the first start ([§13.2-19](security.md#132-remaining)) |
+| `tls_cert_path`, `tls_key_path`, `ca_cert_path` | required | This node's certificate and key, and the CA it trusts |
+| `peers` | `[]` | `"<node_id>=<base_url>"` entries for the other nodes; empty = single node |
+| `unseal_threshold` | `2` | Key holders needed to unseal; must match what `init` used; minimum 2 |
+| `raft_dir` | `<storage_path>.raft` | Raft's durable state. Keep it paired with `storage_path` |
+| `commit_timeout_ms` | `5000` | How long a write waits for a majority commit |
+| `peer_cns` | `[]` | Identities of the other cluster nodes (required whenever `peers` is set). Every `*_cns` entry is a Common Name, `uri:<URI SAN>` or `sha256:<fingerprint>` ([§5.8](concepts.md#58-mutual-tls-mtls)) |
+| `admin_cns` | `[]` | Identities allowed to seal/unseal (at least one required) |
+| `writer_cns`, `reader_cns` | `[]` | Identities allowed to write/delete+read, or read only (at least one of the two required) |
+| `monitor_cns` | `[]` | Monitoring identities: `/healthz`, `/readyz` and `/metrics` only. They cannot read secrets or the dashboard (which shows audit events). A node certificate cannot also be a monitor |
+| `revoked_serials` | `[]` | Certificate serial numbers (hex) refused after the handshake |
+| `linearizable_reads` | `false` | Make every secret read and listing linearizable ([§5.6](concepts.md#56-raft-consensus)): served by the leader only, after a heartbeat round to a majority. A request can still choose with `?consistent=true\|false` |
+| `allow_cn_identities` | `true` | Whether role entries may match by Common Name (`name`, `cn:name`). Off: every entry must be `uri:` or `sha256:` ([§5.8](concepts.md#58-mutual-tls-mtls)) |
+| `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |
+| `canary_file` | none | The `canary.bin` from `init`, installed into storage at startup |
+| `allow_canary_bootstrap` | `false` | **Dev only**: let the first unseal of an empty vault define the canary |
+| `allow_legacy_envelopes` | `true` | Read secrets stored before values were bound to their names ([§5.1](concepts.md#51-envelope-encryption)). Turn off once `sentinel_secret_legacy_envelope_reads_total` stays at zero; a legacy value is then refused with 500 until rewritten |
+| `snapshot_threshold` | `1000` | Take a snapshot, and let Raft forget the log entries it replaces, after this many applied entries since the last one. `0` turns taking snapshots off (the Raft log then grows without bound and the node warns at start-up); installing a snapshot a leader sends is always on |
+| `anomaly_min_burst` | `10` | Auto-seal floor: a one-second bucket with fewer than this many secret reads is never flagged. An app that reads N secrets at start-up needs a value above N. Minimum 1 |
+| `insecure_allow_any_client` | `false` | **Dev only**: any valid certificate may do anything. Logs a warning at startup |
+
+**Startup refuses**: a policy that would lock everyone out (no admins, no secret clients, peers without `peer_cns`, a node certificate that is also listed as a client; a malformed identity entry; a Common Name entry while `allow_cn_identities` is off); an audit log that fails verification; a storage directory whose canary differs from `canary_file`; `unseal_threshold < 2`; `anomaly_min_burst = 0`.
+
+A fully commented example is in [`.env.toml.example`](../.env.toml.example).

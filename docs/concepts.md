@@ -1,0 +1,347 @@
+# Concept guide
+
+[← Back to the README](../README.md) · [Documentation index](README.md)
+
+## 5. Concept Guide
+
+Each concept below explains **what it is**, **why Sentinel uses it**, and **where it lives in the code**.
+
+### 5.1 Envelope encryption
+
+Instead of encrypting data directly with one master key, generate a fresh random **Data Encryption Key (DEK)** per secret, encrypt the data with it, then encrypt (wrap) the DEK with a longer-lived **Key Encryption Key (KEK)**. The stored artifact is `{encrypted_DEK, encrypted_data}`.
+
+**Why:** the KEK only ever wraps 32-byte DEKs and never touches secret data directly. Rotating the KEK means re-wrapping DEKs, not re-encrypting every secret; compromising one DEK exposes one secret, not the vault.
+
+**Code:** `crates/crypto/src/envelope.rs` — AES-256-GCM (an AEAD, so tampering is detected, not just hidden).
+
+```
+EnvelopeCiphertext  (bincode-serialized, stored at  secrets/<key>)
+├── encrypted_dek : Vec<u8>   48 bytes  = 32-byte DEK + 16-byte GCM tag
+├── dek_nonce     : [u8; 12]  fresh random nonce for the wrap
+├── ciphertext    : Vec<u8>   plaintext length + 16-byte GCM tag
+└── data_nonce    : [u8; 12]  fresh random nonce for the data
+```
+
+- Random 96-bit nonces from `OsRng`, a new one for *every* encryption.
+- Wrong-length KEK (≠ 32 bytes) is rejected up front.
+- **Bound to the secret's name (phase 31).** A stored secret is sealed with `encrypt_with_aad`, whose associated data is a fixed domain string followed by the secret's name; both the DEK wrap and the data encryption carry it. A ciphertext only decrypts when read under the name it was written under, so someone who can write to storage (or restore a backup) but has no key cannot copy `prod/db-password`'s value into `test/db-password`'s slot and have it handed to whoever may read the latter.
+- The unwrapped DEK lives in a `SecretBytes` and is zeroized when it goes out of scope.
+- Tests: round-trip, wrong KEK fails closed, tampered ciphertext fails closed, wrong key length rejected, a different (or missing) AAD fails closed, a DEK wrap lifted from another value fails closed.
+
+**The keyring (phase 34a).** Secrets are no longer sealed directly under the root key. The root key (the KEK the key holders rebuild) seals only a small **keyring** of data keys, stored at `sys/keyring`; each secret's DEK is wrapped under the keyring's active **term** key:
+
+```
+root key (memory only) ──seals──▶ keyring { active: 1, terms: {1: key₁, 2: key₂, …} }   (sys/keyring)
+                                     └── term key ──wraps──▶ each secret's DEK ──encrypts──▶ value
+```
+
+Why: replacing the root key (a rekey with new shares) then means re-sealing one small keyring, not re-encrypting every secret through Raft, which would hit the message size limits; and a write that was in flight while the root key changed is never left unreadable, because its term key is still in the keyring. The keyring is created by the leader on the first write (or rewrap) with a replicated compare-and-swap (`Command::SetKeyring`, so concurrent first writes install exactly one), is carried by snapshots, and is never cached: every operation reads it from storage and opens it with the root key in memory.
+
+**Stored format** (`crates/api/src/secret_codec.rs`):
+
+```
+v3 keyed  (written from phase 34a on): "SNTLENV" 0x03 | term u32 | bincode(Envelope: DEK under term key, AAD = domain ‖ term ‖ name)
+v2 bound  (written in phases 31-33):   "SNTLENV" 0x02 |            bincode(Envelope: DEK under root key, AAD = domain ‖ name)
+v1 legacy (written before):                                        bincode(Envelope: DEK under root key, no AAD)
+```
+
+All three are read; only v3 is written. A v1 value starts with the `u64` length 48 of the wrapped DEK, so its first byte is `0x30` and never the `S` of a prefix, and the two prefixes differ in their version byte: the formats are told apart without trial decryption. The term is part of the v3 associated data, so editing it in the header does not redirect a value to another key. Legacy values are **still readable** by default (`allow_legacy_envelopes = true`), so an upgraded vault keeps working, but they are *not* bound to their names. Each legacy read bumps `sentinel_secret_legacy_envelope_reads_total` and is marked `[legacy envelope, not bound to its name]` in the audit log. Rewriting a secret stores it bound. To upgrade every older value at once, run `sentinel-cli rewrap` against the leader (phase 33; `--dry-run` only counts). Since phase 34a it rewrites v1 and v2 values, and v3 values under a term that is no longer active, as v3 under the active term (creating the keyring if there is none yet). For each it decrypts, seals again, and proposes a **compare-and-swap** (`Command::Replace`) that every node applies only if the value is still the one that was read, so a secret a client writes or deletes during the rewrap is left as the client left it. It reports counts (never plaintext), names any value the current key cannot open, is audited, and does not feed the auto-seal detector. Its report counts `current`, `outdated` and, of those, `unbound` (v1). Once it reports no outdated values, set `allow_legacy_envelopes = false`; a rekey will need every value in v3, because v1 and v2 values are tied to the root key.
+
+**Rotate and rekey (phase 34b).** Two different key changes:
+
+* **Rotate** (`sentinel-cli rotate`, `POST /sys/rotate`) adds a fresh data key to the keyring as a new term and makes it active, through the same compare-and-swap as the keyring's creation (it expects the exact keyring bytes it changed, so two concurrent rotations cannot lose a term). New values use the new term at once; older values stay readable under their own terms, and `rewrap` moves them to the new one. Nothing seals. Old terms are kept: removing a term is not built, because a write sealed just before a rotation could still be on its way.
+* **Rekey** replaces the **root key** and the shares. The holders generate a new set with `init` (a new key, new share files, a new `canary.bin`), then:
+
+```text
+sentinel-cli rekey start --canary new/canary.bin      + node flags (the leader)
+sentinel-cli rekey share --file old/share-alice.enc     (each current holder, K times)
+sentinel-cli rekey share --file new/share-alice.enc --new   (each new holder, K times)
+```
+
+  The leader collects a quorum of **current** shares (the holders consent; the rebuilt key must open the stored canary) and a quorum of **new** shares (they must rebuild the key that opens the new canary, so a mistake in the new set can never lock the vault out, and a new set that rebuilds the current key is refused). It then re-seals the keyring under the new root key and commits one `Command::Rekey`: a compare-and-swap on both the keyring and the canary. Nothing else is re-encrypted, because values are sealed under the keyring's data keys, which do not change. Every node seals when it applies the rekey (the root key it holds no longer opens the keyring) and records it like a seal, so a node that catches up from a snapshot seals too; the leader that ran it already holds the new key and stays unsealed. Unseal the other nodes with the new shares, and point each node's `canary_file` at the new `canary.bin` (a node whose stored canary differs from that file refuses to start). A rekey is refused while any value is still v1 or v2, which would become unreadable: run `rewrap` first. The session lives in the leader's memory, takes the configured `unseal_threshold` for both sets (generate the new shares with the same threshold), is discarded after ten minutes or when the node seals, and can be cancelled (`rekey cancel`). Every step is audited; shares and keys never are.
+
+**Upgrade every node before writing.** A node from before phase 31 cannot read a v2 value, and a node from before phase 34a cannot read a v3 value, decode `SetKeyring`, or install a version-2 snapshot (its state machine stops).
+
+### 5.2 Shamir's Secret Sharing
+
+Split a secret into `N` shares so that any `K` reconstruct it but any `K−1` reveal **nothing** — information-theoretically, not "computationally hard". The secret is the constant term of a random degree-`K−1` polynomial; shares are points `(x, p(x))`; `K` points determine the polynomial via **Lagrange interpolation**.
+
+**Code:** `crates/crypto/src/shamir.rs` — hand-rolled over **GF(2⁸)** (the AES field, reduction constant `0x1B`):
+
+- Each secret byte is an *independent* polynomial; a share is `{ x: u8, y: Vec<u8> }` with `x ∈ 1..=N`.
+- `gf_mul` is a shift-and-XOR multiply with **no secret-dependent branches** (phase 32): each conditional step is a mask (`(b & 1).wrapping_neg()`), and the loop always runs 8 times. A test checks it against the textbook branching version on all 65,536 input pairs, plus the FIPS-197 known answers. `gf_inv` is a fixed exponentiation chain (`a²⁵⁴`); a test verifies **all 255** nonzero inverses. This is constant-time in the source, not formally verified in the compiled code.
+- The Lagrange coefficients depend only on the (public) x-coordinates, so they are computed once per share set instead of once per byte.
+- Validation: threshold ≥ 2, total ≥ threshold, no duplicate `x`, **no `x = 0`**, equal share lengths. A share at `x = 0` is refused because it would not be a share at all: the secret is the polynomial's value at 0, and with 0 in the set every other share's coefficient is 0, so one forged share would *set* the reconstructed key. (The key canary would reject that key, but the input is refused before it gets that far.)
+- Memory: the polynomial coefficients (the first is the secret byte) are zeroized after each split, and a `ShamirShare` zeroizes its `y` bytes when dropped, clones included.
+- Randomness comes from a caller-supplied `RngCore` (tests use `OsRng`).
+
+**Why hand-rolled:** an earlier attempt with the `vsss-rs` crate pulled in elliptic-curve scalar machinery just to split 32 raw bytes. GF(256) does it in ~150 lines with no extra surface.
+
+> **A property worth understanding:** Shamir has **no integrity check**. Combining too few or wrong shares does not error — it silently returns garbage that looks like a secret. That is why the node verifies every reconstructed KEK against a **key canary** (`sentinel_crypto::canary`: a known plaintext encrypted under the KEK, created by `sentinel-cli init` and installed at startup) before accepting it. `combine_shares` does not know the threshold and `QuorumUnseal` only guards the count, so the canary is what turns "some bytes came out" into "this is the vault's key".
+
+### 5.3 Hardware-rooted unsealing (YubiKey PIV)
+
+PIV is a smart-card standard; a PIV-enabled YubiKey holds a private key that **never leaves the device**. Each Shamir share is meant to be encrypted to one holder's PIV public key at provisioning time, so recovering it requires that physical key plus its PIN (plus a touch, depending on slot policy).
+
+**Code (deliberately split in two):**
+
+| File | Role | Verified how |
+|---|---|---|
+| `hardware/src/quorum.rs` | Pure composition logic: collect fragments in any order, reject a repeated `holder_id`, reconstruct at threshold. Touches no `yubikey` types. | 5 unit tests, including "one holder touching twice cannot fake a 2-of-3 quorum" |
+| `hardware/src/yubikey_piv.rs` | `YubiKeyUnsealer::decrypt_share(pin, encrypted_share)` — open device, verify PIN, PIV-decrypt (slot 9d "Key Management"). | **Never run against a physical device.** |
+
+> ⚠️ **Worth double-checking before relying on it:** the code requests `AlgorithmId::EccP256` through `yubikey::piv::decrypt_data`. PIV's *decrypt* operation is defined for RSA keys, whereas ECC keys on PIV perform ECDH key agreement. Confirm against the `yubikey` crate's documentation (or use an RSA slot) when you first test on real hardware. This is not just a doubt: it is the main open finding in [§13](security.md#13-known-limitations--findings). `sentinel-cli init` does **not** use hardware; it protects each share with its holder's passphrase (Argon2id + AES-256-GCM), and no tool in the repo encrypts a share to a YubiKey.
+
+### 5.4 Memory hygiene: `mlock` and zeroize
+
+| Protection | Defends against | Mechanism |
+|---|---|---|
+| **Lock pages** | A KEK being swapped to disk and read long after the process exits | `libc::mlock` (Unix) / `VirtualLock` via `windows-sys` (Windows) |
+| **Zeroize on drop** | A later allocation reading stale bytes | `zeroize` overwrites the buffer in `Drop`, then unlocks |
+
+**Code:** `crates/crypto/src/secret.rs` — `SecretBytes`, the project's **only hand-written `unsafe`**.
+
+- `shrink_to_fit()` *before* locking, so no later reallocation can silently move the secret to an unlocked page.
+- Every `unsafe` block has a `SAFETY:` comment justifying pointer/length validity.
+- If locking fails (e.g. low `RLIMIT_MEMLOCK`), it falls back to zeroize-only protection instead of panicking.
+- `Debug` prints only the length — a stray `{:?}` in a log line cannot leak key bytes.
+- A real Windows compile failure (no `mlock` there) drove the `cfg`-gated split.
+
+### 5.5 Argon2id and HKDF
+
+| KDF | Use when | Property | API |
+|---|---|---|---|
+| **Argon2id** | Input may be low-entropy | Deliberately slow and memory-hard | `derive_kek_argon2(input, salt)` — crate defaults: **19 MiB memory, t=2, p=1**, 32-byte output |
+| **HKDF-SHA256** | Input is already high-entropy | Fast; derives independent per-purpose keys | `derive_key_hkdf(master, info, out_len)` |
+
+Plus `random_salt()` (16 bytes). Tests cover determinism, salt separation, context separation, and no-panic across all lengths. *(Argon2id derives the key that protects each holder's share file in `sentinel-cli init` / `unseal-file`. HKDF is available for context-separated subkeys but is not yet used by the node.)*
+
+### 5.6 Raft consensus
+
+Raft gets a cluster to agree on an ordered log despite crashes and partitions: one **leader** per **term** accepts writes and replicates them; an entry is committed once a **majority** has it.
+
+**Why hand-rolled instead of `raft-rs`/`openraft`:** a portfolio decision (implementing from the paper demonstrates understanding) and consistency with the project's preference for small, fully understood dependencies.
+
+**Files (separated by concern):**
+
+| File | Contents |
+|---|---|
+| `log.rs` | `ReplicatedLog` — 1-based indices, `append_new` (leader), `append_entries` (follower consistency check §5.3 + delete-conflicting-suffix), `entries_from`, `term_at` |
+| `rpc.rs` | `RequestVote{Request,Response}`, `AppendEntries{Request,Response}` — all `serde`-serializable (JSON on the wire) |
+| `state.rs` | `RaftState` — synchronous, no `async`, no timers, no I/O: vote granting, step-down, `become_candidate`, `record_vote`, `handle_append_entries` |
+| `actor.rs` | Tokio actor owning one `RaftState`, driven by a mailbox; election timer, heartbeat ticker, `Transport` trait |
+
+**Safety properties:**
+
+| Property | How it is upheld | How it is tested |
+|---|---|---|
+| **Election Safety** — ≤ 1 leader per term | One vote per term; candidate's log must be at least as up-to-date | `SimWorld::check_election_safety()` across partition / heal / skew / reordering scenarios |
+| **Leader Append-Only** | Leader only ever calls `append_new` (push) | Structural |
+| **Log Matching** | `append_entries` rejects a mismatched `prev_log_term` and truncates conflicting suffixes | Log unit tests, and `SimWorld::check_log_matching()` after every step of the chaos runs |
+| **State Machine Safety** — no two nodes apply different commands at one index | Only entries committed by a majority are applied; current-term rule for commit | `SimWorld` records the first command applied at each index and flags any later mismatch, including replays after a restart |
+| **Leader Completeness** — a new leader already holds every applied entry | Election restriction (a candidate's log must be at least as up-to-date) | Checked at the moment of every election in the simulator (entries a leader has compacted are looked up in its snapshot) |
+| **Snapshot consistency** — a snapshot holds exactly the entries the cluster committed, and a node's log, state machine and snapshot agree | A snapshot only ever covers *applied* entries; installs and restarts reconcile the log with the snapshot ([§5.13](#513-log-compaction-and-snapshots-library-level-not-yet-in-the-node)) | `SimWorld::check_snapshot_consistency()` after every simulator step, including after crashes in the middle of a compaction or an install |
+
+> **Scope:** the simulator checks all four Raft properties above, plus snapshot consistency, under partitions, crashes with restart, message loss, duplication and reordering (see [§5.11](#511-deterministic-simulation-testing) and [§11.2](testing.md#112-the-simulator)). One protection is covered by a unit test rather than the simulator: the "commit only entries of the current term" rule (Raft's Figure 8) cannot be reached from outside, because every leader appends a no-op and so an old entry always travels with a current-term one.
+
+**Linearizable reads (phase 36).** By default a read is served from the node's own storage, so a follower a moment behind, or an old leader cut off from the majority that still believes it leads, can return a value older than a write the cluster has already acknowledged. A **consistent** read (`?consistent=true`, or every read with `linearizable_reads = true`) first gets a **read index** (Raft §6.4):
+
+1. Only the leader can do this; a follower answers `421`.
+2. The leader starts a fresh heartbeat round and waits until a majority (itself included) has answered a message of that round or a later one in its current term. That proves no newer leader existed when the read arrived. A leader cut off from the majority never gets there, and the read fails with `504`.
+3. It also waits until it has committed an entry of its own term (the no-op it appends on election); until then its commit index may be behind what the previous leader committed.
+4. Its commit index is the read index; the node waits until its state machine has applied it, then reads.
+
+It costs one round trip to a majority, writes nothing to the log, and is tested with a leader isolated from a three-node cluster after the majority has elected a new leader and committed a write (it gets no read index), and through the HTTP handlers. Lease-based reads (no round trip, but relying on clocks) are not built.
+
+### 5.7 The actor model — and the deadlock that really happened
+
+An **actor** owns its state exclusively; everything else talks to it via a channel. No shared locks, no data races by construction.
+
+**The bug:** an early `actor.rs` sent `RequestVote` RPCs on election timeout and then **awaited the replies inline**, inside the same loop that handles the node's own mailbox. If two nodes campaigned simultaneously, each blocked waiting for the other's vote while neither could answer — a genuine deadlock, reproduced against the buggy code before it was fixed.
+
+**The fix:** vote requests are `tokio::spawn`ed as independent tasks that report back via the actor's *own* mailbox as `RaftMessage::VoteResult`. The loop never blocks on a peer. The regression test (`repeated_elections_do_not_deadlock_under_tight_simultaneous_timeouts`) runs 20 clusters with 30–60 ms election timeouts and requires a leader within 2 s each.
+
+**A second bug, found the same way:** a single-node cluster (`peers: []`) could never elect itself, because the majority check lived only in the vote-*response* path, which never runs with no peers. Fixed (a lone node's own vote is a majority of one) with a regression test.
+
+### 5.8 Mutual TLS (mTLS)
+
+Ordinary TLS authenticates the server; **mTLS makes the server demand a CA-signed client certificate too**, and aborts the handshake otherwise.
+
+- `crates/api/src/middleware/mtls.rs` builds a `rustls::ServerConfig` with `WebPkiClientVerifier` — client certs are **mandatory**; there is no config path that admits an anonymous connection.
+- `main.rs` runs a raw `tokio-rustls` accept loop (not `axum-server`, which doesn't expose peer certificates the way this project needs) and bridges each connection into the Axum router via `hyper-util`.
+- The client certificate's identity is read once per connection and attached to every request on it: its **Common Name**, its **URI subject alternative names**, and its **SHA-256 fingerprint** (`CertIdentity`), plus a display name (`ClientIdentity`, the CN, else the first URI) used for audit attribution. A certificate with neither a CN nor a URI SAN, or with a malformed SAN extension, is refused.
+- **Naming identities (phase 35).** Each entry in a role list (`admin_cns`, `writer_cns`, …; the names are kept for compatibility) is one of:
+
+  | Entry | Matches a certificate whose… |
+  |---|---|
+  | `name` or `cn:name` | Common Name is `name` |
+  | `uri:spiffe://sentinel/app` | URI SANs include that URI (`sentinel-cli pki issue --uri …`) |
+  | `sha256:<64 hex digits>` | DER encoding has that SHA-256 (`sentinel-cli pki fingerprint FILE`) |
+
+  The CA can put any Common Name in any certificate, so two certificates with the same CN are the same identity to a CN entry. A URI SAN has the same property but is the usual place for a workload identity (SPIFFE IDs); a fingerprint names exactly one certificate, and has to be updated when that certificate is renewed. `allow_cn_identities = false` refuses plain and `cn:` entries at startup. A policy that mixes CN entries with URI or fingerprint entries logs a warning naming a CN entry.
+- `ring` is installed as the process-wide crypto provider (`Once`-guarded) because `reqwest` pulls in `aws-lc-rs` and rustls 0.23 refuses to guess between two compiled-in providers.
+- Cluster RPCs use the *same* listener — no weaker internal channel.
+
+**Observed behaviour (real handshakes against generated certs):**
+
+| Client presents | Result |
+|---|---|
+| Cert signed by the trusted CA | ✅ handshake succeeds, CN extracted |
+| No certificate | ❌ `peer sent no certificates` (curl exit 56) |
+| Certificate from an untrusted CA | ❌ `invalid peer certificate` (curl exit 56) |
+
+### 5.9 Hash-chained audit log
+
+Each entry's hash covers its own content **plus the previous entry's hash**, so changing, deleting, or forging any entry breaks every link after it.
+
+```
+hash = SHA-256( index (u64, big-endian)
+              ‖ timestamp (RFC 3339 string)
+              ‖ event (UTF-8 bytes)
+              ‖ prev_hash (32 bytes) )          genesis prev_hash = 32 zero bytes
+```
+
+An explicit byte layout (not `serde_json`) is hashed, so the encoding is unambiguous and stable.
+
+`verify()` walks the chain and reports the first break with its type:
+
+| Error | Meaning |
+|---|---|
+| `HashMismatch { index }` | An entry's content/timestamp was altered |
+| `BrokenLink { index, … }` | `prev_hash` doesn't match the real predecessor (e.g. a spliced forgery) |
+| `NonSequentialIndex { expected, found }` | An entry was deleted or reordered |
+
+**What it proves:** *tamper-evidence*, not tamper-prevention — someone who can rewrite the whole file consistently can recompute every hash. It defeats the realistic attack: editing one entry to cover tracks.
+
+> **Persistence.** The node opens `audit_path` at startup, verifies the whole chain, and appends every new entry to it as one JSON line, fsync'd. A log that fails verification stops the node; a half-written final record from a crash is cut off and reported. If the file ever cannot be written, the chain is marked *degraded* and the secret endpoints refuse to operate until it is restored. `sentinel-cli verify` reads exactly this file. Truncation of the **newest** entries cannot be seen from the file alone; compare the tip hash against a copy recorded elsewhere (`--expect-tip`).
+
+### 5.10 Rolling z-score anomaly detection
+
+```
+time ─► │ bucket │ bucket │ bucket │ … │ current (open) bucket │
+         counts feed a rolling window of the last N closed buckets
+
+mean = Σcᵢ / n          stddev = √( Σ(cᵢ − mean)² / n )     (population stddev)
+z    = (current_count − mean) / stddev        flag if  z > threshold
+```
+
+| Parameter | Node default | Meaning |
+|---|---|---|
+| Bucket width | 1 s | Resolution of the rate signal |
+| `max_history` | 60 buckets | Rolling baseline length |
+| `z_threshold` | 3.0 | Std-devs above mean that counts as anomalous |
+| `min_history_for_detection` | 5 | Warm-up — **no detection before 5 closed buckets** |
+| `min_burst` (`anomaly_min_burst`) | 10 | Count floor — **a bucket with fewer reads than this is never flagged**, whatever its z-score |
+
+Behaviours worth knowing:
+
+- **Idle gaps count as zero buckets** — silence is part of the baseline.
+- **Flat baseline (stddev = 0):** *any* count above the mean is flagged (`z = ∞`) — which is exactly why the count floor exists. After a quiet spell the baseline is all zeros, and without a floor a **single ordinary read** scores as an infinite-sigma outlier: with the node's old settings (1 s buckets, 60-bucket window, `z = 3.0`) two reads 20 s apart gave `z = 4.36` and would have sealed the vault. A bucket now needs at least `anomaly_min_burst` reads before it can flag (the library default is 1, i.e. no floor; the node sets 10). An application that reads N secrets in one burst at start-up needs a value greater than N, or it will seal its own vault.
+- **Worked example:** a baseline alternating 2 and 4 reads/second has mean 3, stddev 1, so with `z = 3.0` the current bucket is flagged once it exceeds `3 + 3×1 = 6` → on the **7th read** within that second.
+- Detection fires *during* a burst, not after (tested: flagged well before 40 requests land).
+- One detector covers **aggregate** node traffic, so a coordinated multi-identity attack still shows as one spike. Only **successful** reads count: lookups of names that do not exist (404), requests while sealed, and failed decryptions do not, so a client looping over made-up names cannot lock the vault.
+- Time is passed in as an `Instant` parameter (never read internally), which makes the detector fully deterministic to test.
+
+**`SealCommand`:** `{ reason, current_count, baseline_mean, z_score }`, encoded as the ASCII tag `SEAL:` + bincode payload so a log applier can distinguish it from other commands without a shared enum (which would invert the crate layering).
+
+### 5.11 Deterministic simulation testing
+
+Instead of real sockets and real timers, `sentinel-sim` replaces the network and clock with programmer-controlled versions:
+
+- **`SimTime`** — virtual milliseconds; a "30-second partition" costs microseconds of test time.
+- **`NetworkConditions`** — symmetric partitions (`partition`, `heal`, `heal_all`), base latency, 0–3 ms random jitter (which naturally reorders in-flight messages), and a configurable percentage of messages **lost** or **delivered twice**.
+- **`SimWorld`** — a discrete-event scheduler (binary heap ordered by `(time, seq)`) that drives the **production** `RaftState`: elections, `build_append_entries` / `handle_append_entries_response`, majority commit, `take_newly_committed`, and `RaftState::restore` for crashed nodes. Same seed + same actions ⇒ byte-identical results.
+
+```mermaid
+flowchart LR
+    Q[("Event queue<br/>(time, seq)")] -->|pop earliest| P["process(event)"]
+    P -->|"real RaftState methods"| S["RaftState x N"]
+    S -->|"send()"| NET["NetworkConditions<br/>partition? latency + jitter"]
+    NET -->|"schedule delivery"| Q
+    P --> LOG["leadership_log<br/>(time, node, term)"]
+    LOG --> CHK["check_all(): election safety,<br/>log matching, state machine safety,<br/>leader completeness"]
+```
+
+**Scenarios tested** (all seeded):
+
+| Test | Asserts |
+|---|---|
+| Five nodes, no faults | One leader; every node applies the same commands in order |
+| 2-node minority partitioned; leader isolated then healed; clock skew; heavy jitter; 4 partition/heal cycles | Election Safety, stepping down, convergence (the original election suite) |
+| A deposed leader accepts a write while cut off | The orphaned write never commits, and is gone from the old leader's log after healing |
+| A node misses 30 commands, then reconnects | It catches up completely and in order |
+| 30% message loss, 25% duplication, reordering | Safety holds at every step; the cluster still commits; one history after the faults stop |
+| Every node crashes at once, then restarts | No committed command lost or reordered; the cluster keeps working |
+| The leader is crashed and restarted six times | Acknowledged commits survive |
+| **200 random fault schedules** (proposals, partitions, heals, crashes, restarts, loss) | All four properties after every step; after recovery the cluster converges and commits a fresh command |
+| Same seed twice | Identical commits, leadership history and event count, faults included |
+| Each checker, fed a deliberately corrupted node | The checker **fails**, so a silent checker means something |
+
+**Snapshot scenarios** (added in phase 20a, in `crates/sim/tests/snapshot_test.rs`):
+
+| Test | Asserts |
+|---|---|
+| Periodic snapshots on every node during normal operation | Committed and applied history is identical to a run without snapshots; every node's log stays short |
+| A node is cut off while the others compact | It is caught up by a real `InstallSnapshot` and ends with exactly the committed history |
+| A node is only slightly behind a compacted leader | It is served from the retained tail; **no** snapshot is sent |
+| A node dies after writing a snapshot but before trimming its log | The restart finishes the compaction; nothing is lost |
+| A node dies in the middle of installing a snapshot | The snapshot is on its disk, its old log is not yet replaced; the restart repairs it and it converges |
+| Every node restarts after compaction | No committed command lost |
+| **200 random fault schedules** with snapshots at random moments, random retained tails, nodes dying mid-compaction and mid-install | All five properties after every step; the cluster recovers, commits a fresh command, and every node converges. The test also requires that snapshots were really taken, followers really installed them and nodes really died mid-install, so a run that never exercised the feature cannot pass |
+
+*Not modelled:* disk corruption (the Raft storage layer has its own tests), Byzantine behaviour, membership changes, and snapshots larger than one message.
+
+### 5.12 Property-based testing and fuzzing
+
+- **`proptest`** (stable Rust, runs in every `cargo test`): states a property over generated inputs and shrinks failures. **7 properties** — `decrypt` never panics on arbitrary/garbage bytes (two variants), encrypt→decrypt round-trips for arbitrary plaintext, `combine_shares` never panics on arbitrary shares, HKDF never panics, `split_secret` never panics across the full 0–255 threshold/total space (40 cases), Argon2 never panics across input/salt lengths (20 cases).
+- **`cargo-fuzz`/libFuzzer** (nightly, long coverage-guided runs): `crates/crypto/fuzz/fuzz_targets/{decrypt,combine_shares,kdf}.rs` mirror the same boundaries. The fuzz crate is deliberately isolated from the workspace (own empty `[workspace]` table).
+
+Why both: the property tests catch regressions on every commit; the fuzzers find inputs a human or random sampler wouldn't. `decrypt` is the highest-value target — it parses attacker-influenced bytes read back from storage.
+
+### 5.13 Log compaction and snapshots (library level; not yet in the node)
+
+Without compaction the Raft log grows with every write and a node that was offline for a long time must replay all of it. The fix is the Raft paper's §7: the state machine takes a *snapshot* of itself at some applied index, and the log entries up to there are discarded.
+
+**What exists today** (`sentinel-consensus`, exercised by `sentinel-sim`; the running node does not use it yet):
+
+- **A log with a base.** `ReplicatedLog` remembers the index and term of the last discarded entry (`snapshot_index`/`snapshot_term`); everything else is addressed as before. With nothing compacted the base is 0 and behaviour is unchanged (all earlier tests pass untouched).
+- **Local compaction.** `RaftState::compact(upto)` discards entries up to `upto`, but only entries that have been **applied**: a snapshot is the state machine's state, so it cannot cover what the state machine has not seen.
+- **Catching a follower up.** If the entries a follower needs were compacted, the leader's `needs_snapshot(peer)` is true, `build_append_entries` returns `None`, and the leader sends an `InstallSnapshotRequest` instead (one message, carrying the whole state). `handle_install_snapshot` decides what it means for the follower:
+
+| The snapshot is... | Result |
+|---|---|
+| from a stale term | rejected |
+| at or below what the follower has already **applied** | acknowledged and ignored (installing would roll the state machine back) |
+| inside a log that agrees with it | installed; the entries after it are kept |
+| contradicted by the log, or beyond everything the log holds | installed; the whole log is discarded |
+
+  After an install the commit and applied indices jump to the snapshot's index; if the follower's commit index was already further ahead, the entries between are applied from the log exactly once.
+- **Crash safety by reconciliation, not by a new log format.** A compaction is two steps: make the snapshot durable, then trim the stored log. A crash between them leaves a log that overlaps the snapshot. An install has the same gap. Rather than journaling compaction, loading **reconciles** the two (`ReplicatedLog::reconcile_with_snapshot`): the snapshot is authoritative, and stored entries are kept only where they provably agree with it (the log holds the snapshot's last entry with the same term, or already starts right after it). A log that stops short of the snapshot, or contradicts it, is discarded; a log that cannot be joined to the snapshot is reported as damaged. This is pure logic, so the simulator runs the same code after crashes injected at exactly those two moments.
+
+**Persistence (phase 20b, step 1).** The store can now hold a snapshot, and it is the part where a crash costs data if it is done in the wrong order. `RaftStore` gained two calls that must be made in this order: `save_snapshot` (a `snapshot` file, written to a temporary file, fsynced, renamed over the old one, directory fsynced; carries a CRC and the term and index it covers) and then `rewrite_log` (the WAL is rewritten with only the entries after the snapshot, by the same temp-and-rename dance). Properties, each with a test:
+
+- **A crash at any point loses nothing.** One test copies the data directory at five moments of a compaction (before, snapshot temp file half written, snapshot durable but log untouched, trimmed-log temp file half written, log trimmed) and restarts a node from every copy: all of them come back with the same log and the same retained entries.
+- **The WAL says where it starts.** A trimmed WAL begins at `snapshot + 1`, an untrimmed one at 1; `load` reads the first record to tell which. No new record format and no migration: a WAL written before this phase loads exactly as before, and a WAL that starts anywhere other than 1 with no snapshot to explain it is refused as corrupt.
+- **A damaged snapshot is a refusal to start.** Unlike a torn WAL tail, which is simply cut off, a snapshot that fails its checksum, is truncated, has an unknown format, covers nothing or cannot be read is an error, because the WAL no longer holds what it covered and starting "fresh" would silently drop committed data.
+- **Leftover `*.tmp` files are ignored** and removed at startup; the real files are never half-written.
+- **A snapshot cannot move backwards**, cannot exceed `MAX_SNAPSHOT_BYTES` (64 MiB, so that it can travel in one message and a corrupt file cannot make a node allocate without bound; larger fails loudly with `SnapshotTooLarge`), and the retained log must continue exactly after it.
+
+**The actor (phase 20b, step 2).** The Raft actor now drives all of this, still only inside the library:
+
+- **One ordered stream.** The state machine receives `ApplyItem::Entry` and `ApplyItem::Snapshot` on the same channel, so a snapshot arrives exactly between the entries before and after it. A state machine already at or past a snapshot's index ignores it.
+- **Compaction is requested from outside.** Only the state machine can serialize itself, so after applying entry N it calls `RaftHandle::compact(N, image)`. Entries up to N are dropped and the image is kept to serve to followers. A request ahead of what was applied, or an image over 64 MiB, is refused and changes nothing; an index at or below the current snapshot is a no-op. If the disk fails the node stops, as for any other write.
+- **Durable before visible.** A follower that is sent a snapshot saves it and trims its WAL *before* handing it to the state machine and *before* replying, so a leader never counts a snapshot the follower could lose. A local compaction saves the snapshot before trimming the log.
+- **Restart redelivers.** A node with a snapshot on disk hands it to the state machine first, before any entry, because the state machine may not have installed it before the crash.
+- **Leaders serve them.** When a follower's next entry has been compacted away, the leader sends the snapshot instead (also from heartbeats). It is one message per peer at a time, a failed send is retried only after a one-second delay (a 64 MiB message at heartbeat speed to a dead peer would be a self-inflicted outage), and a send that never returns is abandoned after 60 seconds. A node that was itself caught up by a snapshot, or restarted with one, can serve it when it leads.
+- **A transport must opt in.** `Transport::send_install_snapshot` defaults to "unsupported", so existing transports compile, and a leader whose transport cannot carry snapshots keeps serving the followers that do not need one.
+
+**The node (phase 20b, step 3).** The node now uses all of the above:
+
+- **The image.** After applying enough entries the state machine serializes every secret, *still encrypted*, plus `last_seal_index`, and asks Raft to compact (`RaftHandle::compact`). The key-encryption key, the key canary (installed from its file at start-up, not through Raft), the sealed state and the applied-index checkpoint are not in it. A node that is sealed can serve an image. It is bounded at 64 MiB; an image that would be larger is not taken, an error is logged, and the log keeps growing.
+- **A seal must survive compaction.** Sealing only changes memory, so a node caught up by an image would skip a cluster-wide seal that replaying the log would have applied, and stay unsealed while the rest of the cluster is sealed. Each applied `Seal` therefore records its log index, the image carries the last one, and a node that installs an image with a seal newer than its own applied index seals itself and says so in the audit log. An in-process 3-node test isolates a node, commits writes, a delete and a seal, lets the others trim their logs, reconnects it, and checks it ends with the same secrets, without the deleted one, and sealed.
+- **A tail.** The image is taken at the threshold, but the log is trimmed to it only after `snapshot_threshold / 10` more entries (at most 100) have been applied, so a follower that is only a little behind is served entries and not a whole snapshot.
+- **Restoring.** The secrets are made to match the image exactly (stale keys deleted, the rest written) and the applied-index checkpoint is written last. It is not atomic, deliberately: a crash in the middle leaves the old checkpoint, Raft hands the same snapshot over again after the restart, and the restore starts over. Until it finishes, a read on that node can see a mixture of old and new secrets (reads were never linearizable). An image can name only `secrets/` keys: it can never overwrite the checkpoint or the canary, and anything else makes the node stop applying rather than carry on with state it cannot trust.
+- **On the wire.** `POST /raft/install-snapshot` takes a bincode body, with its own body limit and its own 120-second upload allowance (the shared client gives a request 5 seconds). The reply means "durable on this node's Raft disk and handed to the state machine", not "restored": the state machine installs it a moment later.
+- **Metrics.** `sentinel_raft_snapshot_index` (gauge) and `sentinel_raft_snapshots_{taken,installed,sent}_total`, numbers only like the others.
+
+**What does not exist yet, or is not verified:** chunked transfer for state larger than one message (so a vault whose encrypted secrets exceed 64 MiB cannot be snapshotted); a real-process run across several hosts or a real network (the runs in [§11.5](testing.md#115-a-real-process-run-of-snapshots-phase-20b-step-4) and [§11.6](testing.md#116-the-real-process-scenarios-as-a-script-phase-21a) were on one machine over loopback, on Linux and on Windows); and a mixed-version cluster: an old node has no `/raft/install-snapshot` route, so a new leader's snapshot to it would fail and be retried once a second. Upgrade every node before relying on snapshots, or set `snapshot_threshold = 0` meanwhile. Snapshots are **on by default**, a behaviour change for existing deployments.

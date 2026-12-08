@@ -1,0 +1,35 @@
+# Roadmap
+
+[← Back to the README](../README.md) · [Documentation index](README.md)
+
+## 14. Roadmap
+
+**Next, in rough priority order:**
+
+- [ ] Resolve the hardware-key design on a real device (see [§13.2-1](security.md#132-remaining)), then re-enable hardware shares in `init`. This also removes the two accepted advisories ([§13.2-13](security.md#132-remaining)).
+- [x] Replace the `sled` backend with `redb`, migrating existing data on the first start (phase 37).
+- [ ] Drop the sled migration path (and with it `sled`, `fxhash`, `instant`) once every deployment has started on phase 37 or later.
+- [ ] Plan the `bincode` 1.x format migration ([§13.2-14](security.md#132-remaining)).
+- [x] Snapshot and compaction **logic** in the Raft library, verified in the simulator (phase 20a).
+- [x] Durable snapshot file and crash-safe WAL trimming in the Raft store (phase 20b, step 1).
+- [x] The Raft actor driving snapshots: compaction on request, `InstallSnapshot` to far-behind followers, durable-before-reply installs (phase 20b, step 2).
+- [x] Snapshots in the node: `InstallSnapshot` route and `HttpTransport` method, state machine producing and restoring images (carrying cluster-wide seals), `snapshot_threshold`, metrics (phase 20b, step 3).
+- [x] A real multi-node run with the real binaries that kills nodes around a snapshot (phase 20b, step 4; [§11.5](testing.md#115-a-real-process-run-of-snapshots-phase-20b-step-4)).
+- [ ] The same run across hosts, with a realistic threshold and larger state. (Windows on one machine is done: [§11.6](testing.md#116-the-real-process-scenarios-as-a-script-phase-21a).)
+- [x] Bind every stored value to its secret name with AES-GCM associated data (phase 31).
+- [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).
+- [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).
+- [x] Data-key keyring and the v3 value format; snapshots (image version 2) carry the keyring and the canary (phase 34a).
+- [x] Rekey (a new root key and new shares; the keyring re-sealed) and rotate (a new keyring term) (phase 34b).
+- [x] Stronger client identity: roles named by URI SAN or certificate fingerprint, CN optional (phase 35).
+- [x] Linearizable reads as an option: a read index confirmed by a heartbeat round to a majority (phase 36).
+- [ ] Forward consistent reads (and writes) from a follower to the leader.
+- [ ] Replicate or merge audit logs; periodic external tip anchoring.
+- [ ] Dynamic membership (joint consensus).
+- [ ] CRL/OCSP or short-lived certificates instead of a restart-time deny-list.
+- [ ] Auto-unseal options (KMS) for restarts, with their own threat model.
+- [x] Packaged releases: a tag builds Linux, Windows and macOS binaries with checksums (phase 38).
+- [x] Documentation split into `docs/`, with the test count kept in one place and checked by CI (phase 38).
+- [ ] Signed releases (for example Sigstore or minisign) and a container image.
+
+**Done in phases 12-19:** everything in [§13.1](security.md#131-resolved).

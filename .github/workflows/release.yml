@@ -1,0 +1,143 @@
+name: Release
+
+# Builds sentinel-node and sentinel-cli for Linux, Windows and macOS when a
+# version tag is pushed, and publishes them as a GitHub release with SHA-256
+# checksums. To release:
+#
+#   1. set `version` in the root Cargo.toml (every crate inherits it),
+#   2. merge that change to main,
+#   3. git tag v0.2.0 && git push origin v0.2.0
+#
+# The tag must match the workspace version, or nothing is built. The full test
+# suite runs again on Linux before anything is published.
+#
+# macOS has never been tested by the author (see ci.yml); its archive is built
+# but labelled untested in the release notes. The YubiKey path in sentinel-cli
+# is unverified on hardware whatever the platform.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  check:
+    name: tag matches the workspace version, tests pass
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Tag and Cargo.toml agree
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          echo "tag $TAG, workspace version $version"
+          [ "$TAG" = "v$version" ] || { echo "tag must be v$version"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install PC/SC development files
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
+      - name: Test
+        shell: bash
+        run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee test-output.txt
+      - name: The documented test count must be current
+        run: bash scripts/check-test-count.sh test-output.txt
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Install PC/SC development files (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p sentinel-node -p sentinel-cli
+
+      - name: Package
+        shell: bash
+        run: |
+          name="sentinel-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          for bin in sentinel-node sentinel-cli; do
+            cp "target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "dist/$name/"
+          done
+          cp README.md LICENSE .env.toml.example "dist/$name/"
+          cp -r docs "dist/$name/docs"
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -rf "$name"
+          ls -l
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish the GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="Binaries for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon, untested by the author).
+          On Linux, sentinel-cli needs the PC/SC library at run time (libpcsclite1); sentinel-node does not.
+          Verify a download with: sha256sum -c SHA256SUMS.txt --ignore-missing"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "Sentinel $TAG" --notes "$notes" --generate-notes
+          fi

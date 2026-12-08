@@ -48,8 +48,15 @@ jobs:
         run: cargo build --workspace --all-targets
 
       # --no-fail-fast: one failing crate must not hide failures in the rest.
+      # `shell: bash` runs with pipefail, so a failing test still fails the step.
       - name: Test
-        run: cargo test --workspace --no-fail-fast
+        shell: bash
+        run: cargo test --workspace --no-fail-fast 2>&1 | tee test-output.txt
+
+      # The documented test total (docs/testing.md) must match what really ran.
+      - name: The documented test count must be current
+        if: runner.os == 'Linux'
+        run: bash scripts/check-test-count.sh test-output.txt
 
       # Guard: the server must stay buildable on a machine with no smart-card
       # stack. Only sentinel-cli (feature `yubikey`) may depend on it.
@@ -121,7 +128,7 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
 
   # NOT a gate (continue-on-error). Runs scripts/cluster-test.ps1 (three REAL
-  # sentinel-node processes, real mTLS, kills and pauses; README 11.6) on a
+  # sentinel-node processes, real mTLS, kills and pauses; docs/testing.md 11.6) on a
   # GitHub-hosted Windows machine, once under Windows PowerShell 5.1 (the version
   # the author verified by hand) and once under PowerShell 7. A pass is a second,
   # independent Windows machine agreeing; a failure is a lead, not a verdict: it may
