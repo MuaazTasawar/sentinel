@@ -41,4 +41,8 @@ pub enum ConsensusError {
     SnapshotRefused(String),
     #[error("the raft actor has stopped")]
     Stopped,
+    /// A read index was asked for, but a majority did not confirm this
+    /// node's leadership in time (it may have lost its majority).
+    #[error("timed out confirming leadership with a majority for a read")]
+    ReadTimeout,
 }

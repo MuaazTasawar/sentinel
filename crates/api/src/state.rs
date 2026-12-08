@@ -56,6 +56,8 @@ pub struct AppState {
     /// values were bound to their names) may still be read. See
     /// `secret_codec`.
     pub allow_legacy_envelopes: bool,
+    /// Whether reads are linearizable unless a request says otherwise.
+    pub linearizable_reads: bool,
 }
 
 /// Shared fixtures for handler and router tests, so every test module
@@ -197,6 +199,7 @@ pub mod test_support {
             seal_forwarder: Arc::new(crate::transport::NoForwarder),
             allow_canary_bootstrap: true,
             allow_legacy_envelopes: true,
+            linearizable_reads: false,
         };
         (state, dir)
     }

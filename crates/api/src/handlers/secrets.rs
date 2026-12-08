@@ -1,6 +1,6 @@
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use std::time::{Duration, Instant};
 
@@ -169,9 +169,52 @@ pub async fn put_secret(
     Ok(StatusCode::OK)
 }
 
-/// Reads a secret. Requires the vault to be unsealed. Does not require
-/// leadership: reads are served from this node's own storage, so a follower
-/// that is a moment behind the leader can briefly return an older value.
+/// How fresh a read must be.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ReadQuery {
+    /// `true`: linearizable (see [`read_barrier`]); `false`: from this node's
+    /// storage as it is. Absent: the node's `linearizable_reads` setting.
+    pub consistent: Option<bool>,
+}
+
+impl ReadQuery {
+    fn consistent(&self, state: &AppState) -> bool {
+        self.consistent.unwrap_or(state.linearizable_reads)
+    }
+}
+
+/// Makes the next read of this node's storage **linearizable**: it will see
+/// every write acknowledged before this call, wherever it was taken.
+///
+/// This node asks Raft for a read index (it confirms with a majority, in a
+/// fresh heartbeat round, that it is still the leader, and takes its commit
+/// index) and then waits until its own state machine has applied that index.
+/// Only the leader can do this: a follower answers 421, a leader that has
+/// lost its majority 504, and nothing is read in either case. It costs one
+/// round trip to a majority and writes nothing to the log.
+pub(crate) async fn read_barrier(state: &AppState) -> Result<(), AppError> {
+    let index = state.raft.read_index(state.commit_timeout).await?;
+    let mut applied = state.applied.clone();
+    // The guard `wait_for` returns is dropped at once, as in `commit`.
+    let caught_up = tokio::time::timeout(state.commit_timeout, applied.wait_for(|&v| v >= index))
+        .await
+        .is_ok_and(|waited| waited.is_ok());
+    if caught_up {
+        return Ok(());
+    }
+    tracing::error!(
+        index,
+        applied_index = *applied.borrow(),
+        "a consistent read was confirmed but this node did not apply up to its read index in time"
+    );
+    Err(AppError::ReadTimeout)
+}
+
+/// Reads a secret. Requires the vault to be unsealed. By default it does not
+/// require leadership: reads are served from this node's own storage, so a
+/// follower that is a moment behind the leader can briefly return an older
+/// value. With `?consistent=true` (or `linearizable_reads = true`) the read
+/// goes through [`read_barrier`] first and never returns a stale value.
 ///
 /// Every **successful** read is recorded against the node's anomaly detector.
 /// If the resulting access rate is a statistical outlier against this node's
@@ -187,10 +230,14 @@ pub async fn get_secret(
     State(state): State<AppState>,
     Extension(identity): Extension<ClientIdentity>,
     Path(key): Path<String>,
+    Query(query): Query<ReadQuery>,
 ) -> Result<Bytes, AppError> {
     require_audit_healthy(&state).await?;
     if state.kek.lock().await.is_none() {
         return Err(AppError::Sealed);
+    }
+    if query.consistent(&state) {
+        read_barrier(&state).await?;
     }
     let blob = state
         .storage
@@ -309,9 +356,13 @@ pub async fn delete_secret(
 /// names without that prefix.)
 pub async fn list_secrets(
     State(state): State<AppState>,
+    Query(query): Query<ReadQuery>,
 ) -> Result<axum::Json<Vec<String>>, AppError> {
     require_audit_healthy(&state).await?;
     require_unsealed(&state).await?;
+    if query.consistent(&state) {
+        read_barrier(&state).await?;
+    }
     let full_keys = state.storage.list("secrets/").await?;
     let keys = full_keys
         .into_iter()
@@ -1286,6 +1337,164 @@ mod tests {
         assert!(
             state.kek.lock().await.is_some(),
             "refusing is not the same as sealing"
+        );
+    }
+
+    // ---- linearizable reads ------------------------------------------------
+
+    async fn status_and_body(router: &Router, uri: &str) -> (StatusCode, Vec<u8>) {
+        let req = axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_consistent_read_on_the_leader_returns_the_latest_value() {
+        let (state, _dir) = test_state().await;
+        let router = app(state.clone());
+        let put = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/secrets/db")
+            .body(axum::body::Body::from("v2"))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(put).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        assert_eq!(
+            status_and_body(&router, "/secrets/db?consistent=true").await,
+            (StatusCode::OK, b"v2".to_vec())
+        );
+        let (status, body) = status_and_body(&router, "/secrets?consistent=true").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&body).unwrap(),
+            vec!["db"]
+        );
+        assert_eq!(
+            status_and_body(&router, "/secrets/nope?consistent=true")
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A leader that has lost its majority still believes it leads. A plain
+    /// read is served from its storage (and may be stale); a consistent one
+    /// is refused, because it cannot prove no newer leader took a write.
+    #[tokio::test]
+    async fn a_leader_without_a_majority_refuses_consistent_reads_but_not_plain_ones() {
+        use crate::state::test_support::{VotesButNoReplication, build, default_detector};
+        let kek = sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]);
+        let (state, _dir) = build(
+            Some(kek),
+            default_detector(),
+            UnsealState::new(2),
+            vec![2, 3],
+            std::sync::Arc::new(VotesButNoReplication),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while state.raft.inspect().await.0 != sentinel_consensus::Role::Leader {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("node should win the (fake) election");
+        state.storage.put("secrets/old", vec![1]).await.unwrap();
+        let router = app(state.clone());
+
+        assert_eq!(
+            status_and_body(&router, "/secrets/old?consistent=true")
+                .await
+                .0,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            status_and_body(&router, "/secrets?consistent=true").await.0,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            status_and_body(&router, "/secrets").await.0,
+            StatusCode::OK,
+            "a plain listing is still served from local storage"
+        );
+        assert_eq!(
+            crate::metrics::Metrics::get(&state.metrics.secret_reads),
+            0,
+            "a refused read is not a read"
+        );
+    }
+
+    /// A transport through which nothing ever arrives: the node never wins an
+    /// election, so it is never the leader.
+    struct NobodyAnswers;
+
+    #[async_trait::async_trait]
+    impl sentinel_consensus::Transport for NobodyAnswers {
+        async fn send_request_vote(
+            &self,
+            peer_id: u64,
+            _req: sentinel_consensus::RequestVoteRequest,
+        ) -> Result<sentinel_consensus::RequestVoteResponse, sentinel_consensus::TransportError>
+        {
+            Err(sentinel_consensus::TransportError::Unreachable(peer_id))
+        }
+        async fn send_append_entries(
+            &self,
+            peer_id: u64,
+            _req: sentinel_consensus::AppendEntriesRequest,
+        ) -> Result<sentinel_consensus::AppendEntriesResponse, sentinel_consensus::TransportError>
+        {
+            Err(sentinel_consensus::TransportError::Unreachable(peer_id))
+        }
+    }
+
+    #[tokio::test]
+    async fn on_a_follower_consistent_reads_are_421_and_the_setting_makes_them_the_default() {
+        use crate::state::test_support::{build, default_detector};
+        let kek = sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]);
+        let (mut state, _dir) = build(
+            Some(kek),
+            default_detector(),
+            UnsealState::new(2),
+            vec![2, 3],
+            std::sync::Arc::new(NobodyAnswers),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        state.storage.put("secrets/k", vec![1]).await.unwrap();
+
+        let router = app(state.clone());
+        assert_eq!(
+            status_and_body(&router, "/secrets/k?consistent=true")
+                .await
+                .0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+
+        state.linearizable_reads = true;
+        let router = app(state.clone());
+        assert_eq!(
+            status_and_body(&router, "/secrets").await.0,
+            StatusCode::MISDIRECTED_REQUEST,
+            "linearizable_reads makes every read consistent"
+        );
+        assert_eq!(
+            status_and_body(&router, "/secrets?consistent=false")
+                .await
+                .0,
+            StatusCode::OK,
+            "a request may still ask for a plain read"
         );
     }
 }

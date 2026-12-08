@@ -206,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
         seal_forwarder,
         allow_canary_bootstrap: cfg.allow_canary_bootstrap,
         allow_legacy_envelopes: cfg.allow_legacy_envelopes,
+        linearizable_reads: cfg.linearizable_reads,
     };
     let router = routes::build_router(app_state);
 
