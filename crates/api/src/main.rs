@@ -234,17 +234,17 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
 
-            let identity = {
+            let cert_identity = {
                 let (_, conn) = tls_stream.get_ref();
                 conn.peer_certificates()
                     .and_then(|certs| certs.first())
-                    .and_then(mtls::extract_cn)
-                    .map(ClientIdentity)
+                    .and_then(mtls::cert_identity)
             };
-            let Some(identity) = identity else {
-                tracing::warn!(peer = %peer_addr, "handshake succeeded but client cert had no readable CN; refusing connection");
+            let Some(cert_identity) = cert_identity else {
+                tracing::warn!(peer = %peer_addr, "handshake succeeded but the client certificate names nobody (no readable CN or URI SAN); refusing connection");
                 return;
             };
+            let identity = ClientIdentity(cert_identity.display_name());
 
             // Revocation: refuse a certificate whose serial is on the deny-list,
             // even though the CA signed it and the handshake succeeded.
@@ -257,11 +257,13 @@ async fn main() -> anyhow::Result<()> {
             if let Some(serial) = &serial
                 && policy.is_revoked(serial)
             {
-                tracing::warn!(peer = %peer_addr, identity = %identity.0, serial = %serial, "refusing a connection from a revoked certificate");
+                tracing::warn!(peer = %peer_addr, identity = %identity.0, serial = %serial, sha256 = %cert_identity.sha256, "refusing a connection from a revoked certificate");
                 return;
             }
 
-            let router_with_identity = router.layer(axum::Extension(identity));
+            let router_with_identity = router
+                .layer(axum::Extension(identity))
+                .layer(axum::Extension(cert_identity));
             let hyper_service = hyper_util::service::TowerToHyperService::new(router_with_identity);
 
             if let Err(e) =

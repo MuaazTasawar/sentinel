@@ -178,6 +178,11 @@ enum PkiCommand {
     },
     /// Issue a node or client certificate. The Common Name is the identity the
     /// node's authorization policy (peer_cns, admin_cns, ...) matches on.
+    /// Print the `sha256:` policy entry naming exactly this certificate.
+    Fingerprint {
+        /// The certificate (PEM).
+        cert: PathBuf,
+    },
     Issue {
         /// Directory holding ca.crt and ca.key.
         #[arg(long)]
@@ -193,6 +198,10 @@ enum PkiCommand {
         /// Required for `node` certificates.
         #[arg(long = "san")]
         sans: Vec<String>,
+        /// URI subject alternative name (for example spiffe://sentinel/app),
+        /// for a `uri:` entry in the node's policy. Repeatable.
+        #[arg(long = "uri")]
+        uris: Vec<String>,
         #[arg(long, default_value_t = 90)]
         days: u32,
     },
@@ -443,6 +452,10 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Commands::Pki(PkiCommand::Fingerprint { cert }) => {
+            outln!("{}", pki::fingerprint(&cert)?);
+            Ok(())
+        }
         Commands::Pki(PkiCommand::Ca { out, cn, days }) => {
             let (crt, key) = pki::create_ca(&out, &cn, days)?;
             outln!(
@@ -458,6 +471,7 @@ fn main() -> anyhow::Result<()> {
             cn,
             kind,
             sans,
+            uris,
             days,
         }) => {
             let kind = match kind.as_str() {
@@ -465,7 +479,7 @@ fn main() -> anyhow::Result<()> {
                 "client" => pki::CertKind::Client,
                 other => anyhow::bail!("unknown --kind {other:?}: use `node` or `client`"),
             };
-            let (crt, key) = pki::issue(&ca, &out, &cn, kind, &sans, days)?;
+            let (crt, key) = pki::issue_with_uris(&ca, &out, &cn, kind, &sans, &uris, days)?;
             outln!(
                 "issued {cn}:\n  certificate: {}\n  private key: {}",
                 crt.display(),

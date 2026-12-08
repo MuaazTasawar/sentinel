@@ -38,6 +38,9 @@ pub struct NodeConfig {
     pub commit_timeout_ms: u64,
 
     // ---- authorization (see middleware/authz.rs) ----
+    // Every `*_cns` entry names certificates by Common Name (`name` or
+    // `cn:name`), by URI subject alternative name (`uri:spiffe://...`), or by
+    // SHA-256 fingerprint (`sha256:<hex>`). The lists keep their old names.
     /// Certificate Common Names of the other cluster nodes (may call /raft/*).
     #[serde(default)]
     pub peer_cns: Vec<String>,
@@ -57,6 +60,11 @@ pub struct NodeConfig {
     /// Certificate serial numbers (hex) to refuse after the TLS handshake.
     #[serde(default)]
     pub revoked_serials: Vec<String>,
+    /// Whether role entries may match by Common Name. Turn off to require a
+    /// `uri:` or `sha256:` entry for every identity: any certificate the CA
+    /// issues can carry any Common Name.
+    #[serde(default = "default_allow_cn_identities")]
+    pub allow_cn_identities: bool,
     /// DEVELOPMENT ONLY: any client with a valid certificate may do anything.
     #[serde(default)]
     pub insecure_allow_any_client: bool,
@@ -125,6 +133,10 @@ fn default_allow_legacy_envelopes() -> bool {
     true
 }
 
+fn default_allow_cn_identities() -> bool {
+    true
+}
+
 impl NodeConfig {
     pub fn policy_config(&self) -> crate::middleware::authz::PolicyConfig {
         crate::middleware::authz::PolicyConfig {
@@ -134,6 +146,7 @@ impl NodeConfig {
             reader_cns: self.reader_cns.clone(),
             monitor_cns: self.monitor_cns.clone(),
             revoked_serials: self.revoked_serials.clone(),
+            allow_cn_identities: self.allow_cn_identities,
             insecure_allow_any_client: self.insecure_allow_any_client,
         }
     }
@@ -418,6 +431,18 @@ mod tests {
                 .unwrap()
                 .allow_legacy_envelopes
         );
+    }
+
+    #[test]
+    fn cn_identities_are_allowed_by_default_and_can_be_turned_off() {
+        let cfg = NodeConfig::build(None, Some(base_env())).unwrap();
+        assert!(cfg.allow_cn_identities, "existing CN policies keep working");
+        assert!(cfg.policy_config().allow_cn_identities);
+        let mut env = base_env();
+        env.insert("SENTINEL__ALLOW_CN_IDENTITIES".into(), "false".into());
+        let cfg = NodeConfig::build(None, Some(env)).unwrap();
+        assert!(!cfg.allow_cn_identities);
+        assert!(!cfg.policy_config().allow_cn_identities);
     }
 
     #[test]
