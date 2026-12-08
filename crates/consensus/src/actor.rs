@@ -86,6 +86,77 @@ const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 type CommitWaiter = oneshot::Sender<Result<u64, ConsensusError>>;
 
+/// A read waiting for its read index (see [`RaftHandle::read_index`]).
+struct PendingRead {
+    /// The heartbeat round started for it: only acknowledgements of
+    /// messages sent in this round or later prove leadership *after* the read
+    /// arrived.
+    round: u64,
+    reply: oneshot::Sender<Result<u64, ConsensusError>>,
+}
+
+/// Which heartbeat rounds each peer has acknowledged as follower of this
+/// leader, in the term they are counted for.
+#[derive(Default)]
+struct ReadAcks {
+    term: u64,
+    acked: HashMap<u64, u64>,
+}
+
+impl ReadAcks {
+    fn record(&mut self, term: u64, peer: u64, round: u64) {
+        if self.term != term {
+            self.term = term;
+            self.acked.clear();
+        }
+        let r = self.acked.entry(peer).or_insert(0);
+        *r = (*r).max(round);
+    }
+
+    /// How many nodes, this one included, have acknowledged `round` or a
+    /// later one in `term`.
+    fn confirmations(&self, term: u64, round: u64, peers: &[u64]) -> usize {
+        if self.term != term {
+            return 1;
+        }
+        1 + peers
+            .iter()
+            .filter(|p| self.acked.get(p).is_some_and(|&r| r >= round))
+            .count()
+    }
+}
+
+/// Answers every pending read that can be answered: with the commit index
+/// once a majority has confirmed this node's leadership since the read
+/// arrived and this leader has committed an entry of its own term (before
+/// that, its commit index may lag what an earlier leader committed); with
+/// `NotLeader` if this node is no longer the leader.
+fn serve_reads(state: &RaftState, peers: &[u64], acks: &ReadAcks, reads: &mut Vec<PendingRead>) {
+    if reads.is_empty() {
+        return;
+    }
+    if state.role != Role::Leader {
+        for read in reads.drain(..) {
+            let _ = read.reply.send(Err(ConsensusError::NotLeader));
+        }
+        return;
+    }
+    if state.log.term_at(state.commit_index) != state.current_term {
+        return;
+    }
+    let cluster = peers.len() + 1;
+    let (ready, waiting): (Vec<_>, Vec<_>) = reads
+        .drain(..)
+        .partition(|r| acks.confirmations(state.current_term, r.round, peers) * 2 > cluster);
+    *reads = waiting
+        .into_iter()
+        .filter(|r| !r.reply.is_closed())
+        .collect();
+    for read in ready {
+        let _ = read.reply.send(Ok(state.commit_index));
+    }
+}
+
 enum RaftMessage {
     RequestVote(RequestVoteRequest, oneshot::Sender<RequestVoteResponse>),
     AppendEntries(AppendEntriesRequest, oneshot::Sender<AppendEntriesResponse>),
@@ -94,10 +165,14 @@ enum RaftMessage {
     /// Append a command and reply only when a majority has committed it.
     ProposeAndWait(Vec<u8>, CommitWaiter),
     VoteResult(RequestVoteResponse, u64),
+    /// Confirm leadership with a majority and report the index a read must
+    /// wait for (see [`RaftHandle::read_index`]).
+    ReadIndex(oneshot::Sender<Result<u64, ConsensusError>>),
     /// A follower's answer to an AppendEntries this leader sent.
     AppendResult {
         peer: u64,
         sent_term: u64,
+        sent_round: u64,
         sent_prev_index: u64,
         sent_len: u64,
         resp: AppendEntriesResponse,
@@ -174,6 +249,27 @@ impl RaftHandle {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ConsensusError::Stopped),
             Err(_) => Err(ConsensusError::CommitTimeout),
+        }
+    }
+
+    /// The **read index** for a linearizable read (Raft §6.4): this node
+    /// confirms with a majority that it is still the leader (a heartbeat
+    /// round started after this call), and returns its commit index. A read
+    /// served after this node's state machine has applied that index sees
+    /// every write that was acknowledged before the call.
+    ///
+    /// Errors: `NotLeader` (on a follower, or if leadership is lost while
+    /// waiting), `ReadTimeout` (no majority confirmed in `timeout`), `Stopped`.
+    pub async fn read_index(&self, timeout: Duration) -> Result<u64, ConsensusError> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(RaftMessage::ReadIndex(tx))
+            .await
+            .map_err(|_| ConsensusError::Stopped)?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ConsensusError::Stopped),
+            Err(_) => Err(ConsensusError::ReadTimeout),
         }
     }
 
@@ -444,6 +540,7 @@ fn drain_committed(
 fn replicate_to(
     state: &RaftState,
     peer: u64,
+    round: u64,
     transport: &Arc<dyn Transport>,
     self_tx: &mpsc::Sender<RaftMessage>,
     held: &HeldSnapshot,
@@ -464,6 +561,7 @@ fn replicate_to(
                 .send(RaftMessage::AppendResult {
                     peer,
                     sent_term,
+                    sent_round: round,
                     sent_prev_index,
                     sent_len,
                     resp,
@@ -557,6 +655,11 @@ fn spawn_inner(
         let mut held: HeldSnapshot = None;
         let mut snapshot_sender = SnapshotSender::default();
         let mut status = SnapshotStatus::default();
+        // Linearizable reads: the current heartbeat round, what each peer
+        // has acknowledged, and the reads still waiting.
+        let mut round: u64 = 0;
+        let mut read_acks = ReadAcks::default();
+        let mut reads: Vec<PendingRead> = Vec::new();
         if let Some((index, term, data)) = initial_snapshot {
             if let Some(tx) = &apply_tx {
                 let _ = tx.send(ApplyItem::Snapshot {
@@ -588,6 +691,7 @@ fn spawn_inner(
                 replicate_to(
                     &state,
                     $peer,
+                    round,
                     &transport,
                     &self_tx,
                     &held,
@@ -597,6 +701,7 @@ fn spawn_inner(
         }
 
         loop {
+            serve_reads(&state, &peers, &read_acks, &mut reads);
             tokio::select! {
                 maybe_msg = rx.recv() => {
                     let Some(msg) = maybe_msg else { break; };
@@ -669,7 +774,28 @@ fn spawn_inner(
                                 drain_committed(&mut state, &apply_tx, &mut pending);
                             }
                         }
-                        RaftMessage::AppendResult { peer, sent_term, sent_prev_index, sent_len, resp } => {
+                        RaftMessage::ReadIndex(reply) => {
+                            if state.role != Role::Leader {
+                                let _ = reply.send(Err(ConsensusError::NotLeader));
+                            } else {
+                                // A fresh round, sent at once: only answers to
+                                // it (or later ones) confirm leadership as of now.
+                                round += 1;
+                                reads.push(PendingRead { round, reply });
+                                for &peer in &peers {
+                                    replicate!(peer);
+                                }
+                            }
+                        }
+                        RaftMessage::AppendResult { peer, sent_term, sent_round, sent_prev_index, sent_len, resp } => {
+                            // Any answer in this leader's own term, success or
+                            // not, says the peer still follows it.
+                            if state.role == Role::Leader
+                                && sent_term == state.current_term
+                                && resp.term == sent_term
+                            {
+                                read_acks.record(sent_term, peer, sent_round);
+                            }
                             let was_leader = state.role == Role::Leader;
                             let outcome = state.handle_append_entries_response(peer, sent_term, sent_prev_index, sent_len, resp);
                             persist!();
@@ -1386,6 +1512,104 @@ mod tests {
                 "node {id} applied the orphan"
             );
         }
+    }
+
+    // ---- read index (linearizable reads) ----
+
+    #[tokio::test]
+    async fn the_read_index_covers_every_committed_write_and_followers_refuse() {
+        let ids = [1, 2, 3];
+        let cluster = spawn_cluster(&ids, Duration::from_millis(20), FAST).await;
+        let leader = cluster.wait_for_leader(&ids).await;
+        let written = cluster.propose_ok(&ids, b"w1").await;
+
+        let index = cluster.handles[&leader]
+            .read_index(Duration::from_secs(2))
+            .await
+            .expect("a leader with a majority gets a read index");
+        assert!(
+            index >= written,
+            "read index {index} < committed write {written}"
+        );
+
+        for &id in ids.iter().filter(|&&i| i != leader) {
+            assert!(matches!(
+                cluster.handles[&id]
+                    .read_index(Duration::from_secs(1))
+                    .await,
+                Err(ConsensusError::NotLeader)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_node_gets_its_read_index_at_once() {
+        let cluster = spawn_cluster(&[1], Duration::from_millis(20), FAST).await;
+        cluster.wait_for_leader(&[1]).await;
+        let w = cluster.propose_ok(&[1], b"x").await;
+        let index = cluster.handles[&1]
+            .read_index(Duration::from_millis(500))
+            .await
+            .unwrap();
+        assert_eq!(index, w);
+    }
+
+    /// The case read index exists for: a leader cut off from the majority
+    /// still believes it leads, and a newer leader may already have taken
+    /// writes it has not seen. It must not hand out a read index.
+    #[tokio::test]
+    async fn a_leader_cut_off_from_the_majority_gets_no_read_index() {
+        let ids = [1, 2, 3];
+        let cluster = spawn_cluster(&ids, Duration::from_millis(20), FAST).await;
+        let old = cluster.wait_for_leader(&ids).await;
+        cluster.propose_ok(&ids, b"before").await;
+
+        cluster.isolate(old);
+        let others: Vec<u64> = ids.iter().copied().filter(|&i| i != old).collect();
+        cluster.wait_for_leader(&others).await;
+        let newer = cluster.propose_ok(&others, b"after").await;
+
+        let (role, _, commit) = cluster.handles[&old].inspect().await;
+        assert_eq!(
+            role,
+            Role::Leader,
+            "the isolated node still thinks it leads"
+        );
+        assert!(commit < newer, "and it has not seen the newer write");
+        let read = cluster.handles[&old]
+            .read_index(Duration::from_millis(400))
+            .await;
+        assert!(
+            matches!(
+                read,
+                Err(ConsensusError::ReadTimeout | ConsensusError::NotLeader)
+            ),
+            "a stale leader must not serve a linearizable read: {read:?}"
+        );
+    }
+
+    #[test]
+    fn read_acknowledgements_count_only_for_their_round_and_term() {
+        let mut acks = ReadAcks::default();
+        acks.record(3, 2, 5);
+        assert_eq!(acks.confirmations(3, 5, &[2, 3]), 2);
+        assert_eq!(
+            acks.confirmations(3, 6, &[2, 3]),
+            1,
+            "an older round proves nothing now"
+        );
+        assert_eq!(
+            acks.confirmations(4, 5, &[2, 3]),
+            1,
+            "another term's acks do not count"
+        );
+        acks.record(4, 3, 1);
+        assert_eq!(
+            acks.confirmations(4, 1, &[2, 3]),
+            2,
+            "a new term starts from scratch"
+        );
+        assert_eq!(acks.confirmations(4, 1, &[2]), 1);
     }
 
     #[tokio::test]

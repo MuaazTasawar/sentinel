@@ -12,7 +12,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 ![Axum](https://img.shields.io/badge/HTTP-Axum%200.8-5b21b6)
 ![TLS](https://img.shields.io/badge/TLS-rustls%20mTLS-2ea043)
 ![Crypto](https://img.shields.io/badge/AEAD-AES--256--GCM-0f766e)
-![Tests](https://img.shields.io/badge/tests-520%20passing-2ea043)
+![Tests](https://img.shields.io/badge/tests-528%20passing-2ea043)
 ![Crates](https://img.shields.io/badge/workspace-9%20crates-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -66,14 +66,14 @@ It is also a **learning artifact**: the code is heavily commented with the *why*
 
 ## 2. Project Status — What Works Today
 
-Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (520 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
+Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (528 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
 
 | Layer | Status | Evidence |
 |---|:-:|---|
 | Envelope encryption, Shamir (GF(256)), HKDF/Argon2id, `mlock` + zeroize | ✅ | 25 unit + 7 property tests |
 | Key canary: a reconstructed key is *verified* before it is accepted | ✅ | 5 canary tests + unseal handler tests |
 | **Stored values bound to their secret name** (AES-GCM associated data on the DEK wrap and the data; a ciphertext copied to another name does not decrypt) | ✅ | 4 envelope tests, 1 property test, 10 codec tests, 4 handler tests including the copy attack; legacy values still readable, counted and audited, and upgraded in bulk by `POST /sys/rewrap` / `sentinel-cli rewrap` (phase 33) through a replicated compare-and-swap; 5 handler, 2 state-machine, 1 route and 4 CLI tests (§5.1) |
-| Raft elections, **log replication, majority commit, apply loop** | ✅ | 74 consensus tests incl. real multi-node clusters over a cuttable network |
+| Raft elections, **log replication, majority commit, apply loop**; opt-in **linearizable reads** by read index (phase 36) | ✅ | 74 consensus tests incl. real multi-node clusters over a cuttable network |
 | **Durable Raft state** (term, vote, log; CRC-checked WAL, fsync before replying) | ✅ | Restart-the-whole-cluster test; disk-failure test; torn-tail recovery tests |
 | **Writes gated on majority commit**; storage changed only by the apply loop | ✅ | A leader without a majority returns 504 and writes nothing (tested) |
 | **Cluster-wide seal** (`Seal` command applied on every node) | ✅ | 3-node test; follower-detected anomalies are forwarded to the leader |
@@ -560,6 +560,15 @@ Raft gets a cluster to agree on an ordered log despite crashes and partitions: o
 
 > **Scope:** the simulator checks all four Raft properties above, plus snapshot consistency, under partitions, crashes with restart, message loss, duplication and reordering (see [§5.11](#511-deterministic-simulation-testing) and [§11.2](#112-the-simulator)). One protection is covered by a unit test rather than the simulator: the "commit only entries of the current term" rule (Raft's Figure 8) cannot be reached from outside, because every leader appends a no-op and so an old entry always travels with a current-term one.
 
+**Linearizable reads (phase 36).** By default a read is served from the node's own storage, so a follower a moment behind, or an old leader cut off from the majority that still believes it leads, can return a value older than a write the cluster has already acknowledged. A **consistent** read (`?consistent=true`, or every read with `linearizable_reads = true`) first gets a **read index** (Raft §6.4):
+
+1. Only the leader can do this; a follower answers `421`.
+2. The leader starts a fresh heartbeat round and waits until a majority (itself included) has answered a message of that round or a later one in its current term. That proves no newer leader existed when the read arrived. A leader cut off from the majority never gets there, and the read fails with `504`.
+3. It also waits until it has committed an entry of its own term (the no-op it appends on election); until then its commit index may be behind what the previous leader committed.
+4. Its commit index is the read index; the node waits until its state machine has applied it, then reads.
+
+It costs one round trip to a majority, writes nothing to the log, and is tested with a leader isolated from a three-node cluster after the majority has elected a new leader and committed a write (it gets no read index), and through the HTTP handlers. Lease-based reads (no round trip, but relying on clocks) are not built.
+
 ### 5.7 The actor model — and the deadlock that really happened
 
 An **actor** owns its state exclusively; everything else talks to it via a channel. No shared locks, no data races by construction.
@@ -762,14 +771,14 @@ Without compaction the Raft log grows with every write and a node that was offli
 | `sentinel-crypto` | `crates/crypto` | Cryptographic primitives | `envelope::{encrypt, decrypt, EnvelopeCiphertext}`, `shamir::{split_secret, combine_shares, ShamirShare}`, `canary::{create, verify}`, `kdf::{derive_kek_argon2, derive_key_hkdf, random_salt}`, `SecretBytes` | 25 + 7 property |
 | `sentinel-storage` | `crates/storage` | Pluggable ciphertext store | `trait Storage { get, put, delete, list }`, `SledStorage` | 4 |
 | `sentinel-audit` | `crates/audit` | Tamper-evident, **durable** log | `AuditChain::{append, verify, tip_hash, is_healthy}`, `open_persistent`, `parse_log`, `AuditSink`, `FileSink` | 19 |
-| `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` | 143 |
+| `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` | 147 |
 | `sentinel-hardware` | `crates/hardware` | Quorum + YubiKey (**hardware path unverified**; the `yubikey` feature, on by default, is off for the server) | `QuorumUnseal`, `UnsealFragment`, `YubiKeyUnsealer` | 5 |
 | `sentinel-anomaly` | `crates/anomaly` | Access-rate detection | `AnomalyDetector::{record_access, snapshot}`, `AnomalyReport`, `SealCommand` | 18 |
-| `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` | 144 |
+| `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` | 148 |
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` | 26 + 8 + 7 + 8 |
 | `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki` (issue, fingerprint), `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `verify`, `unseal` | 36 + 2 |
 
-**Total: 520 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 528 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `sled 0.34`, `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
 
@@ -789,8 +798,8 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | `GET /healthz` | monitor, admin | Liveness: `200 {"status":"ok"}`, or `503` if the Raft actor stops answering (the failure class of an earlier deadlock) |
 | `GET /readyz` | monitor, admin | Readiness: `200 {"ready":true,"role":...}`, or `503 {"ready":false,"reasons":[...]}` while the vault is sealed, the audit log cannot be written, or Raft is unresponsive. It does **not** prove a leader exists; a write sent to a follower still gets `421` |
 | `GET /metrics` | monitor, admin | Prometheus text (format 0.0.4): sealed, audit health and size, Raft term/indexes/leadership, and counters for reads, writes, deletes, denials, auto-seals, unseals, legacy-envelope reads, rewraps, keyring rotations and rekeys. Values are numbers only: no identity or secret name appears in it |
-| `GET /secrets` | reader, writer | List secret names (`503` if sealed) |
-| `GET /secrets/{key}` | reader, writer | Decrypt and return. Successful reads feed the anomaly detector |
+| `GET /secrets[?consistent=true\|false]` | reader, writer | List secret names (`503` if sealed) |
+| `GET /secrets/{key}[?consistent=true\|false]` | reader, writer | Decrypt and return. Successful reads feed the anomaly detector. `consistent=true` makes the read linearizable (§5.6): leader only (`421` elsewhere), `504` if the leader cannot confirm its majority. Without the parameter, the node's `linearizable_reads` setting decides |
 | `PUT /secrets/{key}` | writer | Encrypt, replicate, return only after a **majority commit** and local apply. Leader only |
 | `DELETE /secrets/{key}` | writer | Same contract as `PUT` |
 | `POST /sys/unseal` | admin | Body `{"holder_id": "...", "share": "<hex>"}`; `{"status":"pending",...}` until the threshold, then `{"status":"unsealed"}` |
@@ -816,9 +825,9 @@ Errors are JSON `{"error": "<message>"}`. Internal errors are logged server-side
 | `403` | Authenticated, but the certificate's identity has no permission for this route (audited once per identity and permission per minute) |
 | `404` | Secret does not exist |
 | `409` | Conflict: already unsealed, duplicate holder in the session, or the vault has no canary and bootstrap is not allowed |
-| `421` | This node is not the Raft leader; write there instead |
+| `421` | This node is not the Raft leader; write (or read consistently) there instead |
 | `503` | Vault sealed, leadership changed before the write committed (retry), or the **audit log is not writable** (secret operations are refused) |
-| `504` | A write was not confirmed by a majority in time. **It may or may not have been applied**: check before retrying |
+| `504` | A write was not confirmed by a majority in time. **It may or may not have been applied**: check before retrying. For a consistent read: the leader could not confirm its majority in time, and nothing was returned |
 
 ### 7.3 Examples
 
@@ -832,6 +841,8 @@ curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key \
   -X PUT -d 'hunter2' https://localhost:8443/secrets/db-password        # 200
 curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key \
   https://localhost:8443/secrets/db-password                             # hunter2
+# The same read, guaranteed not to be stale (on the leader; 421 elsewhere)
+curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key   "https://localhost:8443/secrets/db-password?consistent=true"           # hunter2
 
 # Role separation: an admin cannot read secrets
 curl --cacert pki/ca.crt --cert pki/alice-admin.crt --key pki/alice-admin.key \
@@ -886,6 +897,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `writer_cns`, `reader_cns` | `[]` | Identities allowed to write/delete+read, or read only (at least one of the two required) |
 | `monitor_cns` | `[]` | Monitoring identities: `/healthz`, `/readyz` and `/metrics` only. They cannot read secrets or the dashboard (which shows audit events). A node certificate cannot also be a monitor |
 | `revoked_serials` | `[]` | Certificate serial numbers (hex) refused after the handshake |
+| `linearizable_reads` | `false` | Make every secret read and listing linearizable (§5.6): served by the leader only, after a heartbeat round to a majority. A request can still choose with `?consistent=true\|false` |
 | `allow_cn_identities` | `true` | Whether role entries may match by Common Name (`name`, `cn:name`). Off: every entry must be `uri:` or `sha256:` (§5.8) |
 | `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |
 | `canary_file` | none | The `canary.bin` from `init`, installed into storage at startup |
@@ -1048,7 +1060,7 @@ Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log 
 | Key canary | Only the right key verifies; wrong lengths and tampering do not panic |
 | Key changes | A rotation adds a term, new writes use it, older values still read; a full rekey keeps every value readable and the leader on the new key; wrong current shares, new shares that do not match the new canary, and a rekey to the same key change nothing; refused while v1/v2 values remain; the `Rekey` command applies only when keyring and canary both match, seals the node, and finishes when replayed after a crash between its two writes |
 | Raft state machine | Vote rules, log rules, commit only by current-term replicas (Figure 8), one-step back-off per rejection, reordered/duplicated/stale replies |
-| Raft actor | Real multi-node clusters over a network that can be cut: ordering, catch-up, a deposed leader's write never applied, fail-stop on disk failure, restart of the **whole cluster** loses nothing, a restarted node cannot vote twice |
+| Raft actor | Real multi-node clusters over a network that can be cut: ordering, catch-up, a deposed leader's write never applied, a leader cut off from the majority gets no read index, fail-stop on disk failure, restart of the **whole cluster** loses nothing, a restarted node cannot vote twice |
 | Persistence | CRC-checked WAL, torn-tail recovery, a damaged vote file is refused rather than read as zero |
 | Authorization | Every role against every route group; an identity with no role; denials audited once; the original `/raft/*` hole |
 | Audit | Tampered/deleted/reordered entries detected; torn tail recovered; a failing disk degrades the log; tail truncation shown to be detectable **only** by an external tip |
@@ -1266,7 +1278,7 @@ The original list of problems in this project (functional gaps, security finding
 2. **Snapshots are verified in-process and on one Linux host, not beyond.** The node trims its Raft log (`snapshot_threshold`, default 1000) and catches far-behind followers up by snapshot; this was verified in the simulator, in-process, and with three real `sentinel-node` processes over mTLS (§11.5), but only with a tiny threshold (10), small values, loopback networking and plain-format shares. Snapshots travel in one message, so state over 64 MiB cannot be snapshotted (chunked transfer is not built), and an upgrade needs every node on the new version (§5.13).
 3. **No dynamic membership.** The peer set is static; no joint consensus.
 4. **Per-node audit logs.** Each node records what it saw; they are not merged or replicated. Tail truncation is detectable only against an externally recorded tip.
-5. **Reads are not linearizable.** They are served from the node's own storage, so a lagging follower can return an older value.
+5. **Reads are not linearizable by default.** A plain read is served from the node's own storage, so a lagging follower (or a cut-off old leader) can return an older value. `?consistent=true` or `linearizable_reads = true` fixes that at the cost of a round trip to a majority, and only on the leader (phase 36); the node does not forward a consistent read from a follower, the client has to send it to the leader.
 6. **Revocation is a deny-list**, edited in config and applied on restart; not CRL or OCSP.
 7. **CN identities are still the default.** Plain entries match the certificate's Common Name, so two certificates with the same CN are one identity to them. Since phase 35 a role can be held by a URI SAN or a fingerprint instead, and `allow_cn_identities = false` enforces that; a URI SAN, like a CN, is whatever the CA wrote, so the CA's issuance is still the root of trust. Fingerprint entries must be updated when a certificate is renewed.
 8. **Auto-seal needs a warm-up and a minimum burst.** The detector needs history before it can flag anything, and a bucket needs at least `anomaly_min_burst` reads. A fast attacker on a freshly started node is not caught, and a slow read rate below the floor is never flagged. A reader with a valid certificate can also deliberately trigger a seal by reading fast: that is the defence working, but it is also a lever.
@@ -1301,7 +1313,8 @@ The original list of problems in this project (functional gaps, security finding
 - [x] Data-key keyring and the v3 value format; snapshots (image version 2) carry the keyring and the canary (phase 34a).
 - [x] Rekey (a new root key and new shares; the keyring re-sealed) and rotate (a new keyring term) (phase 34b).
 - [x] Stronger client identity: roles named by URI SAN or certificate fingerprint, CN optional (phase 35).
-- [ ] Linearizable reads (read-index or lease reads) as an option.
+- [x] Linearizable reads as an option: a read index confirmed by a heartbeat round to a majority (phase 36).
+- [ ] Forward consistent reads (and writes) from a follower to the leader.
 - [ ] Replicate or merge audit logs; periodic external tip anchoring.
 - [ ] Dynamic membership (joint consensus).
 - [ ] CRL/OCSP or short-lived certificates instead of a restart-time deny-list.

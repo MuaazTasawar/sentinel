@@ -111,6 +111,12 @@ pub struct NodeConfig {
     /// stays at zero (rewriting a secret stores it in the bound format).
     #[serde(default = "default_allow_legacy_envelopes")]
     pub allow_legacy_envelopes: bool,
+    /// Serve every secret read linearizably (a read index confirmed with a
+    /// majority, see `handlers::secrets::read_barrier`): only the leader then
+    /// answers reads, each one a heartbeat round slower. A request can still
+    /// choose with `?consistent=true|false`.
+    #[serde(default)]
+    pub linearizable_reads: bool,
 }
 
 fn default_unseal_threshold() -> u8 {
@@ -430,6 +436,22 @@ mod tests {
             !NodeConfig::build(None, Some(env))
                 .unwrap()
                 .allow_legacy_envelopes
+        );
+    }
+
+    #[test]
+    fn linearizable_reads_are_off_by_default_and_can_be_turned_on() {
+        assert!(
+            !NodeConfig::build(None, Some(base_env()))
+                .unwrap()
+                .linearizable_reads
+        );
+        let mut env = base_env();
+        env.insert("SENTINEL__LINEARIZABLE_READS".into(), "true".into());
+        assert!(
+            NodeConfig::build(None, Some(env))
+                .unwrap()
+                .linearizable_reads
         );
     }
 

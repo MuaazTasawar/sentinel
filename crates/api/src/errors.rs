@@ -33,6 +33,13 @@ pub enum AppError {
     CommitTimeout,
     #[error("leadership changed before the write committed; it was discarded, please retry")]
     LeadershipLost,
+    /// A consistent read could not confirm, with a majority, that this node is
+    /// still the leader (or could not catch up to the confirmed index) in time.
+    /// Nothing was returned.
+    #[error(
+        "could not confirm with a majority in time that this node's data is current; the read was not served"
+    )]
+    ReadTimeout,
     /// The audit log could not be written. Secret operations are refused
     /// rather than performed without a durable record of them.
     #[error("the audit log is not writable, so secret operations are refused until it is restored")]
@@ -56,6 +63,7 @@ impl IntoResponse for AppError {
             AppError::NotLeader(_) => (StatusCode::MISDIRECTED_REQUEST, self.to_string()),
             AppError::CommitTimeout => (StatusCode::GATEWAY_TIMEOUT, self.to_string()),
             AppError::LeadershipLost => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+            AppError::ReadTimeout => (StatusCode::GATEWAY_TIMEOUT, self.to_string()),
             AppError::AuditUnavailable => {
                 tracing::error!("refusing a secret operation: the audit log is degraded");
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
@@ -78,6 +86,7 @@ impl From<sentinel_consensus::ConsensusError> for AppError {
             C::NotLeader => AppError::NotLeader(None),
             C::CommitTimeout => AppError::CommitTimeout,
             C::LeadershipLost => AppError::LeadershipLost,
+            C::ReadTimeout => AppError::ReadTimeout,
             other => AppError::Internal(other.into()),
         }
     }
