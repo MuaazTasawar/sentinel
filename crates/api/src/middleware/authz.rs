@@ -9,7 +9,7 @@
 //! | role   | may do                                              |
 //! |--------|-----------------------------------------------------|
 //! | peer   | the cluster-internal `/raft/*` RPCs, and nothing else |
-//! | admin  | `/sys/*` (unseal, seal, reset the unseal session, rewrap) |
+//! | admin  | `/sys/*` (unseal, seal, reset the unseal session, rewrap, rotate, rekey) |
 //! | writer | write/delete secrets, and everything a reader can     |
 //! | reader | read/list secrets, view the dashboard and status      |
 //! | monitor| `/healthz`, `/readyz`, `/metrics`, and nothing else    |

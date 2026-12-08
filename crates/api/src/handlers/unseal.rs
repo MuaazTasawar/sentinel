@@ -77,6 +77,11 @@ impl UnsealState {
         }
     }
 
+    /// How many holders must submit a share.
+    pub fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
     fn fresh_session(&self) -> Session {
         Session {
             quorum: QuorumUnseal::new(self.threshold),
@@ -201,6 +206,7 @@ pub async fn seal(
 ) -> StatusCode {
     *state.kek.lock().await = None;
     *state.unseal.session.lock().await = state.unseal.fresh_session();
+    state.rekey.clear().await;
     state
         .audit
         .lock()
@@ -259,7 +265,7 @@ async fn verify_or_initialise_canary(state: &AppState, kek: &SecretBytes) -> Res
     }
 }
 
-fn validate_holder_id(id: &str) -> Result<(), AppError> {
+pub(crate) fn validate_holder_id(id: &str) -> Result<(), AppError> {
     let ok = !id.is_empty()
         && id.len() <= MAX_HOLDER_ID_LEN
         && id
@@ -274,7 +280,7 @@ fn validate_holder_id(id: &str) -> Result<(), AppError> {
     }
 }
 
-fn decode_share(hex: &str) -> Result<ShamirShare, AppError> {
+pub(crate) fn decode_share(hex: &str) -> Result<ShamirShare, AppError> {
     let bad = || AppError::BadRequest("share must be the hex encoding of a Shamir share".into());
     if hex.len() > MAX_SHARE_HEX_LEN {
         return Err(bad());
@@ -290,7 +296,7 @@ fn decode_share(hex: &str) -> Result<ShamirShare, AppError> {
         .map_err(|_| bad())
 }
 
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }

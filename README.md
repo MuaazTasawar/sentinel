@@ -12,7 +12,7 @@ durable hash-chained audit log · statistical auto-seal · deterministic simulat
 ![Axum](https://img.shields.io/badge/HTTP-Axum%200.8-5b21b6)
 ![TLS](https://img.shields.io/badge/TLS-rustls%20mTLS-2ea043)
 ![Crypto](https://img.shields.io/badge/AEAD-AES--256--GCM-0f766e)
-![Tests](https://img.shields.io/badge/tests-491%20passing-2ea043)
+![Tests](https://img.shields.io/badge/tests-509%20passing-2ea043)
 ![Crates](https://img.shields.io/badge/workspace-9%20crates-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -66,7 +66,7 @@ It is also a **learning artifact**: the code is heavily commented with the *why*
 
 ## 2. Project Status — What Works Today
 
-Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (491 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
+Everything below is implemented, tested, and — for the cluster behaviour — exercised against real `sentinel-node` binaries over real mTLS. Test counts come from `cargo test --workspace` (509 tests, 0 failures, 0 clippy warnings), run on Linux in CI and on the author's Windows machine.
 
 | Layer | Status | Evidence |
 |---|:-:|---|
@@ -463,6 +463,19 @@ v1 legacy (written before):                                        bincode(Envel
 
 All three are read; only v3 is written. A v1 value starts with the `u64` length 48 of the wrapped DEK, so its first byte is `0x30` and never the `S` of a prefix, and the two prefixes differ in their version byte: the formats are told apart without trial decryption. The term is part of the v3 associated data, so editing it in the header does not redirect a value to another key. Legacy values are **still readable** by default (`allow_legacy_envelopes = true`), so an upgraded vault keeps working, but they are *not* bound to their names. Each legacy read bumps `sentinel_secret_legacy_envelope_reads_total` and is marked `[legacy envelope, not bound to its name]` in the audit log. Rewriting a secret stores it bound. To upgrade every older value at once, run `sentinel-cli rewrap` against the leader (phase 33; `--dry-run` only counts). Since phase 34a it rewrites v1 and v2 values, and v3 values under a term that is no longer active, as v3 under the active term (creating the keyring if there is none yet). For each it decrypts, seals again, and proposes a **compare-and-swap** (`Command::Replace`) that every node applies only if the value is still the one that was read, so a secret a client writes or deletes during the rewrap is left as the client left it. It reports counts (never plaintext), names any value the current key cannot open, is audited, and does not feed the auto-seal detector. Its report counts `current`, `outdated` and, of those, `unbound` (v1). Once it reports no outdated values, set `allow_legacy_envelopes = false`; a rekey will need every value in v3, because v1 and v2 values are tied to the root key.
 
+**Rotate and rekey (phase 34b).** Two different key changes:
+
+* **Rotate** (`sentinel-cli rotate`, `POST /sys/rotate`) adds a fresh data key to the keyring as a new term and makes it active, through the same compare-and-swap as the keyring's creation (it expects the exact keyring bytes it changed, so two concurrent rotations cannot lose a term). New values use the new term at once; older values stay readable under their own terms, and `rewrap` moves them to the new one. Nothing seals. Old terms are kept: removing a term is not built, because a write sealed just before a rotation could still be on its way.
+* **Rekey** replaces the **root key** and the shares. The holders generate a new set with `init` (a new key, new share files, a new `canary.bin`), then:
+
+```text
+sentinel-cli rekey start --canary new/canary.bin      + node flags (the leader)
+sentinel-cli rekey share --file old/share-alice.enc     (each current holder, K times)
+sentinel-cli rekey share --file new/share-alice.enc --new   (each new holder, K times)
+```
+
+  The leader collects a quorum of **current** shares (the holders consent; the rebuilt key must open the stored canary) and a quorum of **new** shares (they must rebuild the key that opens the new canary, so a mistake in the new set can never lock the vault out, and a new set that rebuilds the current key is refused). It then re-seals the keyring under the new root key and commits one `Command::Rekey`: a compare-and-swap on both the keyring and the canary. Nothing else is re-encrypted, because values are sealed under the keyring's data keys, which do not change. Every node seals when it applies the rekey (the root key it holds no longer opens the keyring) and records it like a seal, so a node that catches up from a snapshot seals too; the leader that ran it already holds the new key and stays unsealed. Unseal the other nodes with the new shares, and point each node's `canary_file` at the new `canary.bin` (a node whose stored canary differs from that file refuses to start). A rekey is refused while any value is still v1 or v2, which would become unreadable: run `rewrap` first. The session lives in the leader's memory, takes the configured `unseal_threshold` for both sets (generate the new shares with the same threshold), is discarded after ten minutes or when the node seals, and can be cancelled (`rekey cancel`). Every step is audited; shares and keys never are.
+
 **Upgrade every node before writing.** A node from before phase 31 cannot read a v2 value, and a node from before phase 34a cannot read a v3 value, decode `SetKeyring`, or install a version-2 snapshot (its state machine stops).
 
 ### 5.2 Shamir's Secret Sharing
@@ -743,11 +756,11 @@ Without compaction the Raft log grows with every write and a node that was offli
 | `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` | 143 |
 | `sentinel-hardware` | `crates/hardware` | Quorum + YubiKey (**hardware path unverified**; the `yubikey` feature, on by default, is off for the server) | `QuorumUnseal`, `UnsealFragment`, `YubiKeyUnsealer` | 5 |
 | `sentinel-anomaly` | `crates/anomaly` | Access-rate detection | `AnomalyDetector::{record_access, snapshot}`, `AnomalyReport`, `SealCommand` | 18 |
-| `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` | 119 |
+| `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` | 135 |
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` | 26 + 8 + 7 + 8 |
-| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki`, `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `verify`, `unseal` | 32 + 2 |
+| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki`, `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `verify`, `unseal` | 34 + 2 |
 
-**Total: 491 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 509 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 Key dependencies (resolved in `Cargo.lock`): `axum 0.8`, `tokio 1.53`, `rustls 0.23`, `tokio-rustls 0.26`, `hyper-util 0.1`, `reqwest 0.12` (rustls), `x509-parser 0.16`, `rcgen 0.13`, `aes-gcm 0.10`, `argon2 0.5`, `hkdf 0.12`, `sled 0.34`, `yubikey 0.8`, `zeroize 1.9`, `proptest 1.11`, `time 0.3`.
 
@@ -766,7 +779,7 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | `GET /cluster/status` | admin, reader, writer | `{role, term, commit_index, applied_index}` |
 | `GET /healthz` | monitor, admin | Liveness: `200 {"status":"ok"}`, or `503` if the Raft actor stops answering (the failure class of an earlier deadlock) |
 | `GET /readyz` | monitor, admin | Readiness: `200 {"ready":true,"role":...}`, or `503 {"ready":false,"reasons":[...]}` while the vault is sealed, the audit log cannot be written, or Raft is unresponsive. It does **not** prove a leader exists; a write sent to a follower still gets `421` |
-| `GET /metrics` | monitor, admin | Prometheus text (format 0.0.4): sealed, audit health and size, Raft term/indexes/leadership, and counters for reads, writes, deletes, denials, auto-seals, unseals, legacy-envelope reads and rewraps. Values are numbers only: no identity or secret name appears in it |
+| `GET /metrics` | monitor, admin | Prometheus text (format 0.0.4): sealed, audit health and size, Raft term/indexes/leadership, and counters for reads, writes, deletes, denials, auto-seals, unseals, legacy-envelope reads, rewraps, keyring rotations and rekeys. Values are numbers only: no identity or secret name appears in it |
 | `GET /secrets` | reader, writer | List secret names (`503` if sealed) |
 | `GET /secrets/{key}` | reader, writer | Decrypt and return. Successful reads feed the anomaly detector |
 | `PUT /secrets/{key}` | writer | Encrypt, replicate, return only after a **majority commit** and local apply. Leader only |
@@ -774,6 +787,10 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | `POST /sys/unseal` | admin | Body `{"holder_id": "...", "share": "<hex>"}`; `{"status":"pending",...}` until the threshold, then `{"status":"unsealed"}` |
 | `DELETE /sys/unseal` | admin | Discard a half-finished unseal session |
 | `POST /sys/seal` | admin | Seal this node now |
+| `POST /sys/rotate` | admin | Add a new active term to the keyring (§5.1). Returns `{active_term, terms}`. `409` if the keyring changed meanwhile; leader only |
+| `POST /sys/rekey` | admin | Start a rekey: body `{"canary": "<hex of the new canary.bin>"}`. `201 {"status":"started","threshold":K}`; `409` if one is in progress or v1/v2 values remain; leader only |
+| `POST /sys/rekey/share` | admin | Body `{"holder_id", "share": "<hex>", "key": "current"\|"new"}`. `{"status":"collecting","current":n,"new":m,...}` until both quorums are in, then `{"status":"rekeyed"}` |
+| `GET /sys/rekey` / `DELETE /sys/rekey` | admin | Progress of the rekey in progress (`{"status":"none"}` if none) / cancel it |
 | `POST /sys/rewrap[?dry_run=true]` | admin | Re-seal every outdated secret value (v1, v2, or v3 under an inactive term) as v3 under the keyring's active term, one replicated compare-and-swap per value (§5.1). Returns `{dry_run, scanned, current, outdated, unbound, upgraded, changed_meanwhile, failed: [names]}`; never plaintext. `503` if sealed; `421` on a follower once there is something to change. A dry run changes nothing and works on any node |
 | `POST /raft/vote` | peer | Raft `RequestVote` |
 | `POST /raft/append-entries` | peer | Raft `AppendEntries` |
@@ -829,6 +846,8 @@ Commands that talk to a node take `--node <URL> --cert <PEM> --key <PEM> --ca <P
 | `submit-share --holder NAME` + node flags | Submit one already-decrypted share (hex on stdin). **Scripting and tests only**: it puts a plaintext share in your shell. |
 | `seal` / `reset-unseal` + node flags | Seal a node now / discard a half-finished unseal session. |
 | `rewrap [--dry-run]` + node flags | Upgrade every secret not yet in the current format (v3, under the keyring's active term) (§5.1). Run against the leader; prints the counts, the names of values that could not be decrypted, and whether `allow_legacy_envelopes` can now be turned off. Waits up to 10 minutes. |
+| `rotate` + node flags | Add a new active data-key term (§5.1). Run against the leader, then `rewrap` to move older values to it. |
+| `rekey start --canary FILE` / `rekey share --file FILE [--new] [--passphrase-env VAR]` / `rekey status` / `rekey cancel` + node flags | Replace the root key with the one behind a new set of shares from `init` (§5.1). A share is decrypted locally, as with `unseal-file`; `--new` marks one of the new set. |
 | `verify [PATH] [--expect-tip HASH] [--expect-entries N] [--allow-torn-tail]` | Verify an audit log (the node's JSON-lines file or a JSON-array export). Exit code is non-zero on any failure. |
 | `unseal [--manifest FILE]` + node flags | Interactive YubiKey unseal. **Unverified on hardware**; see [§13](#13-known-limitations--findings). |
 
@@ -1016,6 +1035,7 @@ Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log 
 | Crypto | Round trips; wrong key, tampered ciphertext and a different associated-data context fail closed; Shamir for every subset; property tests (no panics on arbitrary input; AAD binds the context) |
 | Stored values | A value opens only under its own name and key; a copy into another name's slot is refused by the handler; legacy values open only when allowed, are counted and audited; every single-bit flip fails closed; garbage never panics |
 | Key canary | Only the right key verifies; wrong lengths and tampering do not panic |
+| Key changes | A rotation adds a term, new writes use it, older values still read; a full rekey keeps every value readable and the leader on the new key; wrong current shares, new shares that do not match the new canary, and a rekey to the same key change nothing; refused while v1/v2 values remain; the `Rekey` command applies only when keyring and canary both match, seals the node, and finishes when replayed after a crash between its two writes |
 | Raft state machine | Vote rules, log rules, commit only by current-term replicas (Figure 8), one-step back-off per rejection, reordered/duplicated/stale replies |
 | Raft actor | Real multi-node clusters over a network that can be cut: ordering, catch-up, a deposed leader's write never applied, fail-stop on disk failure, restart of the **whole cluster** loses nothing, a restarted node cannot vote twice |
 | Persistence | CRC-checked WAL, torn-tail recovery, a damaged vote file is refused rather than read as zero |
@@ -1169,6 +1189,7 @@ Running the PowerShell 7 step for the first time on that sandbox (one core, debu
 | The KEK never touches disk | Held in `mlock`-ed, zeroizing memory; rebuilt from shares at unseal; `init` never writes it |
 | No single person can unseal | Shamir K-of-N; each holder submits only their own share |
 | A wrong or partial quorum is rejected | The rebuilt key must open the provisioned canary; no trust-on-first-use by default |
+| The root key can be replaced without exposing or rewriting the data | A rekey needs a quorum of the current shares and a quorum of the new ones, each checked against its canary; only the keyring is re-sealed |
 | Every client is authenticated and authorized | Mandatory mTLS, then a default-deny role policy; revoked serials refused |
 | A node certificate cannot read secrets; an admin cannot either; a monitor cannot do anything except observe | Roles are separate by design. `/metrics` carries only numbers: no identity or secret name |
 | An acknowledged write is on a majority and survives restarts | Commit-gated writes; fsync'd Raft state; whole-cluster restart tested |
@@ -1185,6 +1206,8 @@ Running the PowerShell 7 step for the first time on that sandbox (one core, debu
 | Rogue application with a valid certificate | Role policy limits it to its role; auto-seal on abnormal read rates |
 | A stolen node certificate | Cannot read secrets or unseal; can still act as a Raft peer (see limits). Revoke the serial |
 | One malicious or coerced key holder | Needs K holders |
+| An admin certificate used to take over the root key | A rekey also needs K current holders to submit their shares |
+| Leaked shares, or a holder leaving | Rekey to a new set; the old shares no longer open anything once every node has the new canary |
 | A client probing for names | 404s are not counted, cannot trigger a seal, and are not recorded as reads |
 | Tampering with the audit log | Detected at startup and by `verify`; truncation of the tail needs an external tip |
 | A node whose disk fails | Raft actor stops (fail-stop); audit degradation refuses secret operations |
@@ -1244,6 +1267,7 @@ The original list of problems in this project (functional gaps, security finding
 15. **The daily audit can go red with no change in this repository.** On 2026-12-01 it did, on two advisories published since the last green run: `url` 2.5.8 (RUSTSEC-2026-0592, stack overflow in `Url::origin()` on nested `blob:` URLs; `url` is in both binaries through `reqwest` and `tower-http`; whether anything here calls that function with untrusted input was not established, the URLs come from configuration) and `quinn-udp` 0.5.15 (RUSTSEC-2026-0538; it is in `Cargo.lock` only because `reqwest` has an optional HTTP/3 dependency on `quinn`, and neither `sentinel-node` nor `sentinel-cli` builds it). Both were fixed by a lockfile-only update (phase 23): `url` 2.5.9, `form_urlencoded` 1.2.3 (which `url` 2.5.9 needs) and `quinn-udp` 0.5.16, nothing else; no source file changed. Checked in a Linux sandbox: `cargo audit` exits 1 on the old lockfile and 0 on the new one (the five warnings above remain), and build, all 426 tests and clippy pass. Not checked by that run: Windows and macOS builds (CI does that).
 16. **Values written before phase 31 are not bound to their names.** They stay readable (and swappable by someone with storage write access) until rewritten or until `allow_legacy_envelopes` is turned off (§5.1). `sentinel-cli rewrap` upgrades them in bulk (phase 33). A cluster must be fully upgraded before an upgraded leader takes writes, because an older node cannot read the bound format, and before a rewrap, because an older node cannot decode the `Replace` command and keeps the old bytes (it records that in its audit log).
 17. **Phase 34a changes three formats at once** (v3 values, the `SetKeyring` command, version-2 snapshot images). Every node must run phase 34a or later before any of them is written; there is no mixed-version mode. A version-1 image from an older leader is still installed.
+18. **Rekey: every node must run phase 34b or later first.** An older node cannot decode `Command::Rekey`, skips it (visibly, in its audit log) and keeps the old keyring and canary. After a rekey, the nodes other than the leader are sealed and must be unsealed with the new shares, and each node's `canary_file` must point at the new `canary.bin` before its next restart. Keyring terms accumulate (32 bytes each); removing old ones is not built.
 
 ---
 
@@ -1263,7 +1287,7 @@ The original list of problems in this project (functional gaps, security finding
 - [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).
 - [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).
 - [x] Data-key keyring and the v3 value format; snapshots (image version 2) carry the keyring and the canary (phase 34a).
-- [ ] Rekey (a new root key and new shares; the keyring re-sealed) and rotate (a new keyring term) (phase 34b).
+- [x] Rekey (a new root key and new shares; the keyring re-sealed) and rotate (a new keyring term) (phase 34b).
 - [ ] Linearizable reads (read-index or lease reads) as an option.
 - [ ] Replicate or merge audit logs; periodic external tip anchoring.
 - [ ] Dynamic membership (joint consensus).
@@ -1302,7 +1326,7 @@ sentinel/
     ├── sim/          src/{world,mock_clock,mock_network}.rs   tests/{raft_safety,log_matching}_test.rs
     ├── cli/          src/{main,init,pki,unseal,verify}.rs
     └── api/          src/{main,config,state,statemachine,bootstrap,transport,errors,secret_codec,keyring}.rs
-                      src/handlers/{secrets,unseal,rewrap,raft,cluster,dashboard,ops}.rs   src/metrics.rs
+                      src/handlers/{secrets,unseal,rewrap,keys,raft,cluster,dashboard,ops}.rs   src/metrics.rs
                       src/middleware/{mtls,authz}.rs   src/routes/mod.rs   dashboard/index.html
 ```
 

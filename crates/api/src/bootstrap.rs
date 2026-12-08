@@ -36,7 +36,7 @@ pub async fn install_canary(storage: &dyn Storage, path: &Path) -> anyhow::Resul
     match storage.get(CANARY_KEY).await {
         Ok(existing) if existing == bytes => Ok(CanaryOutcome::AlreadyPresent),
         Ok(_) => bail!(
-            "this node's storage already holds a different key canary than {}: it belongs to a different vault. Refusing to start; check storage_path and canary_file",
+            "this node's storage already holds a different key canary than {}: it belongs to a different vault, or the vault was rekeyed since that file was written (then point canary_file at the new canary.bin, or remove the setting). Refusing to start; check storage_path and canary_file",
             path.display()
         ),
         Err(StorageError::NotFound(_)) => {

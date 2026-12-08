@@ -198,6 +198,7 @@ async fn main() -> anyhow::Result<()> {
         kek,
         anomaly_detector,
         unseal,
+        rekey: Default::default(),
         applied,
         commit_timeout: Duration::from_millis(cfg.commit_timeout_ms),
         policy: policy.clone(),

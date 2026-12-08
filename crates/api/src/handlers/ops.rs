@@ -250,6 +250,16 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
             "Legacy values rewritten in the bound envelope format by a rewrap.",
             &m.secret_rewraps,
         ),
+        (
+            "sentinel_keyring_rotations_total",
+            "New data-key terms added to the keyring.",
+            &m.keyring_rotations,
+        ),
+        (
+            "sentinel_rekeys_total",
+            "Root-key replacements completed on this node.",
+            &m.rekeys,
+        ),
     ] {
         metric(&mut out, name, "counter", help, Metrics::get(counter));
     }
@@ -425,6 +435,8 @@ mod tests {
             "sentinel_unseal_failures_total",
             "sentinel_secret_legacy_envelope_reads_total",
             "sentinel_secret_rewraps_total",
+            "sentinel_keyring_rotations_total",
+            "sentinel_rekeys_total",
         ] {
             assert!(
                 text.contains(&format!("# TYPE {counter} counter")),

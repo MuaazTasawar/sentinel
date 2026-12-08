@@ -35,6 +35,8 @@ pub struct AppState {
     pub anomaly_detector: Arc<Mutex<AnomalyDetector>>,
     /// The in-progress unseal quorum (shares collected so far).
     pub unseal: UnsealState,
+    /// The rekey in progress on this node, if any (see `handlers::keys`).
+    pub rekey: crate::handlers::keys::RekeyState,
     /// Highest Raft log index this node's state machine has applied to
     /// storage. A write handler waits on it so a client reads its own write.
     pub applied: watch::Receiver<u64>,
@@ -187,6 +189,7 @@ pub mod test_support {
             kek,
             anomaly_detector: Arc::new(Mutex::new(detector)),
             unseal,
+            rekey: Default::default(),
             applied,
             commit_timeout,
             policy: Arc::new(Policy::allow_any()),
