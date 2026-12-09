@@ -763,6 +763,7 @@ fn spawn_inner(
                             if won {
                                 state.become_leader();
                                 state.on_elected(&peers);
+                                tracing::info!(term = state.current_term, "elected leader");
                             }
                             persist!();
                             if won {
@@ -926,6 +927,7 @@ fn spawn_inner(
 
                 _ = tokio::time::sleep_until(election_deadline), if state.role != Role::Leader => {
                     let vote_req = state.become_candidate();
+                    tracing::debug!(term = state.current_term, "election timeout: standing for election");
                     persist!();
                     election_deadline = Instant::now() + random_election_timeout(election_timeout_range);
 

@@ -69,3 +69,18 @@ The node under test needs a large `anomaly_min_burst` (the script sets 100000): 
 - **Not a tuned result.** No batching ("group commit": many proposals or many audit entries made durable by one fsync) exists yet; it is on the [roadmap](roadmap.md) and would be the first thing to change for write throughput.
 - **Not a comparison.** No other vault was measured on this machine, so nothing here says Sentinel is faster or slower than anything else.
 - **Short runs.** 8-10 s per phase, one run each. Expect a few percent of noise between runs; the shape (reads far cheaper than writes, 3-node writes bound by fsyncs) is what to take away, not the exact figures.
+
+### 17.5 In containers (phase 41)
+
+`scripts/docker-cluster-test.sh` also runs `sentinel-cli bench` (8 clients, 8 s per phase) against the leader of the three-container cluster ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)), once on the plain Docker network and once with 20 ms of delay added on every node's interface. On the author's machine (Docker Desktop, 4 virtual CPUs on the same 2-core laptop as 17.2), two runs gave:
+
+| Network | Phase | Run 1: ops/s, p50 | Run 2: ops/s, p50 |
+|---|---|---|---|
+| plain | write | 23.7, 307 ms | 20.5, 337 ms |
+| plain | read | 49.0, 86 ms | 31.1, 231 ms |
+| plain | read-consistent | 23.6, 293 ms | 24.7, 252 ms |
+| +20 ms delay | write | 16.3, 473 ms | 25.1, 289 ms |
+| +20 ms delay | read | 46.5, 151 ms | 55.2, 134 ms |
+| +20 ms delay | read-consistent | 48.0, 133 ms | 32.2, 210 ms |
+
+**These are not performance results.** The same request varies by a factor of 2-3 between two runs, and run 2 was faster *with* the added delay than without it. On this machine the virtual machine Docker Desktop runs in (four containers doing TLS on two real cores, and every fsync going through a virtual disk) sets the numbers, not the network or Sentinel. They show only that the cluster serves every request correctly while degraded. The `cluster-docker` CI job records the same numbers on a GitHub runner in its artifact; numbers worth quoting need nodes on separate machines.

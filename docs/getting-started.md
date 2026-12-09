@@ -106,6 +106,8 @@ peer_cns = ["node1", "node2", "node3"]
 
 Start all three; they elect a leader. **Unseal every node** (the key lives only in memory), write through the leader, read from any node. A write sent to a follower returns `421`.
 
+**Or in containers:** `deploy/docker/` holds a Dockerfile for the node and the CLI and a Compose file for three nodes on one Docker network. `scripts/docker-cluster-test.sh --keep` builds the image, provisions a vault inside Docker, starts and unseals the nodes, runs the fault scenarios ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)) and leaves the cluster running (`docker compose -f deploy/docker/compose.yml down -v` removes it). The image includes `tc` and `iptables` for those tests; a production image would leave them out.
+
 ### 10.7 Check the audit log
 
 ```bash
