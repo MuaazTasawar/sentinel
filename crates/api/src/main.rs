@@ -158,12 +158,18 @@ async fn main() -> anyhow::Result<()> {
     // make it forget a vote or lose an entry it already confirmed.
     let raft_dir = cfg.raft_dir();
     let raft_store = sentinel_consensus::FileStore::open(&raft_dir)?;
+    let (heartbeat, election_timeout) = cfg.raft_timing()?;
+    tracing::info!(
+        heartbeat_ms = cfg.heartbeat_interval_ms,
+        election_timeout_ms = format!("{}-{}", election_timeout.min_ms, election_timeout.max_ms),
+        "raft timing"
+    );
     let (raft, committed) = sentinel_consensus::spawn_raft_actor_persistent(
         cfg.node_id,
         peer_ids,
         raft_transport,
-        Duration::from_millis(50),
-        sentinel_consensus::ElectionTimeoutRange::default(),
+        heartbeat,
+        election_timeout,
         Box::new(raft_store),
     )?;
     tracing::info!(dir = %raft_dir.display(), "raft state loaded");

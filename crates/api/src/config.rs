@@ -36,6 +36,19 @@ pub struct NodeConfig {
     /// How long a write waits for a majority of the cluster to commit it.
     #[serde(default = "default_commit_timeout_ms")]
     pub commit_timeout_ms: u64,
+    /// How often the leader sends a heartbeat (an empty AppendEntries) to
+    /// each follower, in milliseconds.
+    #[serde(default = "default_heartbeat_interval_ms")]
+    pub heartbeat_interval_ms: u64,
+    /// A follower that hears nothing from a leader for a random time between
+    /// this and twice this (milliseconds) stands for election. It must be
+    /// well above the time one round of peer RPCs takes, TLS handshakes and
+    /// network delay included: when it is not, elections split over and over
+    /// and the cluster has no leader for seconds at a time (seen in the
+    /// multi-container runs with 150-300 ms, the value before phase 41).
+    /// Lower it only on a fast, quiet network; at least 3x the heartbeat.
+    #[serde(default = "default_election_timeout_ms")]
+    pub election_timeout_ms: u64,
 
     // ---- authorization (see middleware/authz.rs) ----
     // Every `*_cns` entry names certificates by Common Name (`name` or
@@ -127,6 +140,14 @@ fn default_commit_timeout_ms() -> u64 {
     5_000
 }
 
+fn default_heartbeat_interval_ms() -> u64 {
+    100
+}
+
+fn default_election_timeout_ms() -> u64 {
+    1_000
+}
+
 fn default_anomaly_min_burst() -> u32 {
     10
 }
@@ -214,6 +235,37 @@ impl NodeConfig {
             .source(env_override);
         builder = builder.add_source(env);
         Ok(builder.build()?.try_deserialize()?)
+    }
+
+    /// The heartbeat interval and the election-timeout range Raft runs with,
+    /// checked: a heartbeat of at least 10 ms, and an election timeout of at
+    /// least three heartbeats, so one lost heartbeat never starts an election.
+    pub fn raft_timing(
+        &self,
+    ) -> anyhow::Result<(
+        std::time::Duration,
+        sentinel_consensus::ElectionTimeoutRange,
+    )> {
+        if self.heartbeat_interval_ms < 10 {
+            anyhow::bail!(
+                "heartbeat_interval_ms must be at least 10 (got {})",
+                self.heartbeat_interval_ms
+            );
+        }
+        if self.election_timeout_ms < 3 * self.heartbeat_interval_ms {
+            anyhow::bail!(
+                "election_timeout_ms ({}) must be at least three heartbeats ({} ms)",
+                self.election_timeout_ms,
+                3 * self.heartbeat_interval_ms
+            );
+        }
+        Ok((
+            std::time::Duration::from_millis(self.heartbeat_interval_ms),
+            sentinel_consensus::ElectionTimeoutRange {
+                min_ms: self.election_timeout_ms,
+                max_ms: 2 * self.election_timeout_ms,
+            },
+        ))
     }
 
     /// Parses `peers` (each entry formatted `"<node_id>=<base_url>"`,
@@ -329,6 +381,32 @@ mod tests {
             NodeConfig::build(None, Some(env)).unwrap().unseal_threshold,
             3
         );
+    }
+
+    #[test]
+    fn raft_timing_defaults_to_100_ms_heartbeats_and_1_to_2_s_elections_and_is_checked() {
+        let cfg = NodeConfig::build(None, Some(base_env())).unwrap();
+        let (hb, et) = cfg.raft_timing().unwrap();
+        assert_eq!(hb, std::time::Duration::from_millis(100));
+        assert_eq!((et.min_ms, et.max_ms), (1_000, 2_000));
+
+        let mut env = base_env();
+        env.insert("SENTINEL__HEARTBEAT_INTERVAL_MS".into(), "50".into());
+        env.insert("SENTINEL__ELECTION_TIMEOUT_MS".into(), "150".into());
+        let (hb, et) = NodeConfig::build(None, Some(env))
+            .unwrap()
+            .raft_timing()
+            .unwrap();
+        assert_eq!(hb, std::time::Duration::from_millis(50));
+        assert_eq!((et.min_ms, et.max_ms), (150, 300));
+
+        for (hb, et) in [("5", "1000"), ("100", "299"), ("200", "500")] {
+            let mut env = base_env();
+            env.insert("SENTINEL__HEARTBEAT_INTERVAL_MS".into(), hb.into());
+            env.insert("SENTINEL__ELECTION_TIMEOUT_MS".into(), et.into());
+            let cfg = NodeConfig::build(None, Some(env)).unwrap();
+            assert!(cfg.raft_timing().is_err(), "heartbeat {hb}, election {et}");
+        }
     }
 
     #[test]

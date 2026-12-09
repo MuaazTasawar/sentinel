@@ -32,6 +32,7 @@ sentinel/
 │   ├── ci.yml                    # Linux + Windows build/test, MSRV 1.88 check, rustfmt and clippy gates, server-has-no-PC/SC guard;
 │   │                             # non-blocking: macOS, 45 s fuzz smoke,
 │   │                             # real 3-node cluster scenarios on Windows (§11.6)
+│   │                             # multi-container cluster with network faults on Linux (§11.7)
 │   ├── audit.yml                 # cargo audit: on dependency changes and daily
 │   ├── release.yml               # on a v* tag: test, build Linux/Windows/macOS binaries, publish with SHA256SUMS
 │   └── scheduled.yml             # weekly: 10-minute-per-target fuzzing
@@ -39,8 +40,10 @@ sentinel/
 ├── README.md                     # overview, status, quick start
 ├── LICENSE                       # MIT
 ├── docs/                         # the full documentation, one file per topic (docs/README.md is the index)
+├── deploy/docker/                # Dockerfile (node + CLI) and compose.yml: a 3-node cluster in containers (§11.7)
 ├── scripts/
 │   ├── check-test-count.sh       # CI: the documented test total must match cargo test (§11.1)
+│   ├── docker-cluster-test.sh    # multi-container scenarios with tc netem / iptables faults (§11.7)
 │   └── cluster-test.ps1          # real-process cluster scenarios; Windows PowerShell 5.1 and PowerShell 7 (§11.6);
 │                                 # -Scenario bench: throughput and latency on 1 or 3 nodes (§17)
 └── crates/

@@ -192,6 +192,29 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # NOT a gate (continue-on-error). Runs scripts/docker-cluster-test.sh: three
+  # sentinel-node containers on their own IPs over a Docker network, with tc
+  # netem latency and loss and iptables partitions injected inside the
+  # containers (docs/testing.md 11.7). Like the Windows cluster job, a failure is
+  # a lead: it may be the runner (Docker, kernel modules for netem/iptables).
+  cluster-docker:
+    name: multi-container cluster with network faults (ubuntu-latest, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Scenarios
+        run: bash scripts/docker-cluster-test.sh --bench-seconds 6
+      - name: Keep the logs and benchmark numbers
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-test-logs-docker
+          path: target/docker-cluster-test/
+          retention-days: 14
+          if-no-files-found: ignore
+
   clippy:
     name: clippy (warnings are errors)
     runs-on: ubuntu-latest

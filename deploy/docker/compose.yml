@@ -1,0 +1,89 @@
+# A three-node Sentinel cluster in containers, each with its own IP address,
+# network stack and data volume, plus a client container on the same network.
+# Driven by scripts/docker-cluster-test.sh, which provisions the vault into the
+# `pki` volume (through the client) before starting the nodes.
+#
+# Every node is configured through SENTINEL__* environment variables; no
+# config file is mounted. cap_add NET_ADMIN lets the harness run tc netem and
+# iptables inside a node (as root, via `docker compose exec -u 0`).
+
+name: sentinel-cluster
+
+x-node-env: &node-env
+  SENTINEL__API_BIND_ADDR: "0.0.0.0:8443"
+  SENTINEL__STORAGE_PATH: /data/store
+  SENTINEL__CA_CERT_PATH: /pki/ca.crt
+  SENTINEL__CANARY_FILE: /pki/vault/canary.bin
+  SENTINEL__UNSEAL_THRESHOLD: "2"
+  SENTINEL__ADMIN_CNS: alice-admin
+  SENTINEL__WRITER_CNS: app-writer
+  SENTINEL__READER_CNS: app-reader
+  SENTINEL__PEER_CNS: node1,node2,node3
+  # Benchmarks read hundreds of secrets a second, which the auto-seal is built to stop.
+  SENTINEL__ANOMALY_MIN_BURST: "100000"
+  # Elections are logged at info (won) and debug (stood for election).
+  RUST_LOG: "info,sentinel_consensus=debug"
+
+x-node: &node
+  image: sentinel:local
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+  cap_add: [NET_ADMIN]
+  restart: "no"
+
+services:
+  node1:
+    <<: *node
+    hostname: node1
+    volumes: ["pki:/pki:ro", "node1-data:/data"]
+    environment:
+      <<: *node-env
+      SENTINEL__NODE_ID: "1"
+      SENTINEL__TLS_CERT_PATH: /pki/node1.crt
+      SENTINEL__TLS_KEY_PATH: /pki/node1.key
+      SENTINEL__PEERS: "2=https://node2:8443,3=https://node3:8443"
+    networks: [vaultnet]
+
+  node2:
+    <<: *node
+    hostname: node2
+    volumes: ["pki:/pki:ro", "node2-data:/data"]
+    environment:
+      <<: *node-env
+      SENTINEL__NODE_ID: "2"
+      SENTINEL__TLS_CERT_PATH: /pki/node2.crt
+      SENTINEL__TLS_KEY_PATH: /pki/node2.key
+      SENTINEL__PEERS: "1=https://node1:8443,3=https://node3:8443"
+    networks: [vaultnet]
+
+  node3:
+    <<: *node
+    hostname: node3
+    volumes: ["pki:/pki:ro", "node3-data:/data"]
+    environment:
+      <<: *node-env
+      SENTINEL__NODE_ID: "3"
+      SENTINEL__TLS_CERT_PATH: /pki/node3.crt
+      SENTINEL__TLS_KEY_PATH: /pki/node3.key
+      SENTINEL__PEERS: "1=https://node1:8443,2=https://node2:8443"
+    networks: [vaultnet]
+
+  # Provisions the vault and plays the application and the operator.
+  client:
+    image: sentinel:local
+    user: "0"
+    entrypoint: ["sleep", "infinity"]
+    volumes: ["pki:/pki"]
+    networks: [vaultnet]
+
+# Docker picks a free subnet; the harness looks the addresses up by name, so this
+# does not clash with networks that already exist on the machine.
+networks:
+  vaultnet: {}
+
+volumes:
+  pki: {}
+  node1-data: {}
+  node2-data: {}
+  node3-data: {}

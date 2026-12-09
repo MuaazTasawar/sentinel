@@ -16,6 +16,8 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `unseal_threshold` | `2` | Key holders needed to unseal; must match what `init` used; minimum 2 |
 | `raft_dir` | `<storage_path>.raft` | Raft's durable state. Keep it paired with `storage_path` |
 | `commit_timeout_ms` | `5000` | How long a write waits for a majority commit |
+| `heartbeat_interval_ms` | `100` | How often the leader sends heartbeats; at least 10 |
+| `election_timeout_ms` | `1000` | A follower stands for election after a random silence between this and twice this. At least three heartbeats; keep it well above one round of peer RPCs, or elections split repeatedly ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)). Before phase 41 it was fixed at 150-300 ms |
 | `peer_cns` | `[]` | Identities of the other cluster nodes (required whenever `peers` is set). Every `*_cns` entry is a Common Name, `uri:<URI SAN>` or `sha256:<fingerprint>` ([§5.8](concepts.md#58-mutual-tls-mtls)) |
 | `admin_cns` | `[]` | Identities allowed to seal/unseal (at least one required) |
 | `writer_cns`, `reader_cns` | `[]` | Identities allowed to write/delete+read, or read only (at least one of the two required) |
