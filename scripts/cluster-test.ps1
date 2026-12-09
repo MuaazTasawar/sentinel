@@ -17,7 +17,8 @@
     all      all of the above in this order (default)
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
-             (-BinDir targetelease) for numbers worth quoting.
+             (-BinDir target
+elease) for numbers worth quoting.
 
   Needs: target\debug\sentinel-node.exe and sentinel-cli.exe (cargo build -p sentinel-node -p sentinel-cli) and
   an openssl.exe (the one that ships with Git for Windows is found automatically). The client certificates made
@@ -756,8 +757,8 @@ function Scenario-Restart {
     Check 'it can be unsealed again' (Unseal-Node $f)
     $t = Test-NodeHasKeys $f $exp $absent
     Check 'the restarted node serves every right value and 404 for the deleted keys' $t.Ok $t.Sample
-    $audit = Read-SharedText $script:Nodes[$f].Audit
-    Check 'its audit log records the restore from a snapshot' ($audit -match 'state restored from a snapshot')
+    $restored = Wait-Until { (Read-SharedText $script:Nodes[$f].Audit) -match 'state restored from a snapshot' } 10
+    Check 'its audit log records the restore from a snapshot' $restored
 }
 
 function Scenario-Pause {
@@ -810,8 +811,10 @@ function Scenario-Pause {
     Check 'it was caught up by a snapshot' (($null -ne $installedAfter) -and ($installedAfter -gt $installedBefore)) "installed $installedBefore -> $installedAfter"
     $selfSealed = Get-Sealed $f
     Check 'it SEALED ITSELF although it never saw the seal command (sentinel_sealed 1)' ($selfSealed -eq 1) ('sentinel_sealed=' + $selfSealed + '; ' + (Get-ReadyDetail $f))
-    $audit = Read-SharedText $script:Nodes[$f].Audit
-    Check 'its audit log explains it: the snapshot covers a cluster-wide seal' ($audit -match 'covers a cluster-wide seal')
+    # The node drops its key first and appends the audit entry just after (sealing must never wait on the disk), so
+    # `sealed` can be seen a moment before the entry is in the file: wait for it rather than read once (failed once in CI).
+    $explained = Wait-Until { (Read-SharedText $script:Nodes[$f].Audit) -match 'covers a cluster-wide seal' } 10
+    Check 'its audit log explains it: the snapshot covers a cluster-wide seal' $explained
     Check 'it can be unsealed again' (Unseal-Node $f)
     $t = Test-NodeHasKeys $f $exp
     Check 'the resumed node serves every right value' $t.Ok $t.Sample
