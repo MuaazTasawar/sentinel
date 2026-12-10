@@ -789,6 +789,10 @@ function Scenario-Pause {
     Check 'a node certificate can ask the leader to seal the whole cluster (202)' ($r.Status -eq 202) "http $($r.Status) $($r.Error)"
     $sealed = Wait-Until { ((Get-Sealed $others[0]) -eq 1) -and ((Get-Sealed $others[1]) -eq 1) } 15
     Check 'both running nodes sealed (sentinel_sealed 1)' $sealed
+    # A node that has applied the seal entry is at or past its index. The snapshot the victim gets must cover that
+    # index, or it would receive the seal by replaying the log instead (failed once in CI on PowerShell 7).
+    $sealApplied = Read-AppliedIndex $others[0]
+    Log "the seal is applied by index $sealApplied"
     $un = (Unseal-Node $others[0]) -and (Unseal-Node $others[1])
     Check 'the two running nodes were unsealed again' $un
     $script:LeaderHint = 0
@@ -800,8 +804,8 @@ function Scenario-Pause {
         if (Put-SecretRetry $key $val) { $exp[$key] = $val; $more++ }
     }
     Check '40 writes acknowledged while the node was paused' ($more -eq 40)
-    $trimmed = Wait-Until { Test-LogTrimmedPast $appliedBefore } 30
-    Check 'the running nodes trimmed their log past the paused node' $trimmed
+    $trimmed = Wait-Until { Test-LogTrimmedPast ([math]::Max($appliedBefore, $sealApplied)) } 30
+    Check 'the running nodes trimmed their log past the paused node and the seal' $trimmed
 
     Resume-Node $f
     Log "node $f resumed"
