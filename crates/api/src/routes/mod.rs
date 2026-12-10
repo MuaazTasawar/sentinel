@@ -815,6 +815,7 @@ mod tests {
             leader_id: 2,
             last_included_index: 5,
             last_included_term: 1,
+            membership: None,
             data,
         })
         .unwrap()

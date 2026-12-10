@@ -8,6 +8,9 @@ use tokio::time::Instant;
 
 use crate::ConsensusError;
 use crate::log::LogEntry;
+#[cfg(test)]
+use crate::membership::CONFIG_MAGIC;
+use crate::membership::{Member, Membership, is_config_command};
 use crate::persist::{MAX_SNAPSHOT_BYTES, PersistError, RaftStore};
 use crate::rpc::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -113,16 +116,9 @@ impl ReadAcks {
         *r = (*r).max(round);
     }
 
-    /// How many nodes, this one included, have acknowledged `round` or a
-    /// later one in `term`.
-    fn confirmations(&self, term: u64, round: u64, peers: &[u64]) -> usize {
-        if self.term != term {
-            return 1;
-        }
-        1 + peers
-            .iter()
-            .filter(|p| self.acked.get(p).is_some_and(|&r| r >= round))
-            .count()
+    /// Whether `peer` has acknowledged `round` or a later one in `term`.
+    fn confirmed(&self, term: u64, round: u64, peer: u64) -> bool {
+        self.term == term && self.acked.get(&peer).is_some_and(|&r| r >= round)
     }
 }
 
@@ -131,7 +127,7 @@ impl ReadAcks {
 /// arrived and this leader has committed an entry of its own term (before
 /// that, its commit index may lag what an earlier leader committed); with
 /// `NotLeader` if this node is no longer the leader.
-fn serve_reads(state: &RaftState, peers: &[u64], acks: &ReadAcks, reads: &mut Vec<PendingRead>) {
+fn serve_reads(state: &RaftState, acks: &ReadAcks, reads: &mut Vec<PendingRead>) {
     if reads.is_empty() {
         return;
     }
@@ -144,10 +140,12 @@ fn serve_reads(state: &RaftState, peers: &[u64], acks: &ReadAcks, reads: &mut Ve
     if state.log.term_at(state.commit_index) != state.current_term {
         return;
     }
-    let cluster = peers.len() + 1;
-    let (ready, waiting): (Vec<_>, Vec<_>) = reads
-        .drain(..)
-        .partition(|r| acks.confirmations(state.current_term, r.round, peers) * 2 > cluster);
+    let term = state.current_term;
+    let (ready, waiting): (Vec<_>, Vec<_>) = reads.drain(..).partition(|r| {
+        state
+            .membership()
+            .has_quorum(|id| id == state.node_id || acks.confirmed(term, r.round, id))
+    });
     *reads = waiting
         .into_iter()
         .filter(|r| !r.reply.is_closed())
@@ -197,7 +195,52 @@ enum RaftMessage {
         resp: Option<InstallSnapshotResponse>,
     },
     SnapshotStatus(oneshot::Sender<SnapshotStatus>),
+    /// Move the cluster to these voters; reply once the final configuration
+    /// has committed.
+    ChangeMembership(Vec<Member>, CommitWaiter),
+    MembershipStatus(oneshot::Sender<MembershipStatus>),
     Shutdown,
+}
+
+/// What a node knows about the cluster's configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipStatus {
+    /// The configuration in force on this node.
+    pub membership: Membership,
+    /// Index of the log entry it came from (0: from the snapshot or from the
+    /// peer list the node was started with).
+    pub index: u64,
+    /// Whether this node knows that entry to be committed.
+    pub committed: bool,
+}
+
+/// A `change_membership` caller waiting for the final configuration.
+struct MembershipWaiter {
+    /// The voters asked for, sorted by id.
+    target: Vec<Member>,
+    term: u64,
+    reply: CommitWaiter,
+}
+
+/// Answers `change_membership` callers: with the index of the final
+/// configuration once it has committed, or with `LeadershipLost` once this
+/// node stops being the leader of the term the change started in.
+fn settle_membership_waiters(state: &RaftState, waiters: &mut Vec<MembershipWaiter>) {
+    if waiters.is_empty() {
+        return;
+    }
+    let settled = !state.membership().is_joint() && state.commit_index >= state.membership_index();
+    let mut keep = Vec::new();
+    for w in waiters.drain(..) {
+        if settled && state.membership().voters == w.target {
+            let _ = w.reply.send(Ok(state.membership_index()));
+        } else if state.current_term != w.term || state.role != Role::Leader {
+            let _ = w.reply.send(Err(ConsensusError::LeadershipLost));
+        } else if !w.reply.is_closed() {
+            keep.push(w);
+        }
+    }
+    *waiters = keep;
 }
 
 #[derive(Clone)]
@@ -325,6 +368,48 @@ impl RaftHandle {
         let _ = self.sender.send(RaftMessage::Shutdown).await;
     }
 
+    /// Changes the cluster's voters to `voters` by joint consensus (see
+    /// [`crate::membership`]) and waits until the final configuration has
+    /// committed, returning its log index. Must be sent to the leader.
+    ///
+    /// A node being added should already be running (it is not a voter
+    /// until the change reaches it, so it waits instead of standing for
+    /// election) and reachable through the transport. A leader that removes
+    /// itself steps down once the change has committed.
+    ///
+    /// Errors: `NotLeader`; `MembershipChangeInProgress` (another change is
+    /// under way, or this leader is too new; retry); `InvalidMembership`;
+    /// `LeadershipLost` (this node stopped leading before the change
+    /// finished: a later leader finishes a change whose first step reached
+    /// a quorum, so check [`membership`](Self::membership) to see where it
+    /// ended); `CommitTimeout` (the outcome is unknown); `Stopped`.
+    pub async fn change_membership(
+        &self,
+        voters: Vec<Member>,
+        timeout: Duration,
+    ) -> Result<u64, ConsensusError> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(RaftMessage::ChangeMembership(voters, tx))
+            .await
+            .map_err(|_| ConsensusError::Stopped)?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ConsensusError::Stopped),
+            Err(_) => Err(ConsensusError::CommitTimeout),
+        }
+    }
+
+    /// The configuration in force on this node.
+    pub async fn membership(&self) -> Result<MembershipStatus, ConsensusError> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(RaftMessage::MembershipStatus(tx))
+            .await
+            .map_err(|_| ConsensusError::Stopped)?;
+        rx.await.map_err(|_| ConsensusError::Stopped)
+    }
+
     pub async fn inspect(&self) -> (Role, u64, u64) {
         let (tx, rx) = oneshot::channel();
         let _ = self.sender.send(RaftMessage::Inspect(tx)).await;
@@ -352,6 +437,18 @@ fn random_election_timeout(range: ElectionTimeoutRange) -> Duration {
     Duration::from_millis(ms)
 }
 
+/// The configuration of a cluster started from a fixed peer list: every
+/// node, this one included, votes.
+fn bootstrap_from_peers(node_id: u64, peers: &[u64]) -> Membership {
+    let mut ids: Vec<u64> = peers.iter().copied().chain([node_id]).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Membership {
+        voters: ids.into_iter().map(|id| Member::new(id, "")).collect(),
+        joint_old: None,
+    }
+}
+
 /// Spawns a Raft node whose committed entries are discarded. Fine for tests
 /// and tools that only care about leadership; a node that must act on the
 /// replicated commands uses [`spawn_raft_actor_with_apply`].
@@ -364,7 +461,7 @@ pub fn spawn_raft_actor(
 ) -> RaftHandle {
     spawn_inner(
         RaftState::new(node_id),
-        peers,
+        bootstrap_from_peers(node_id, &peers),
         transport,
         heartbeat_interval,
         election_timeout_range,
@@ -387,7 +484,7 @@ pub fn spawn_raft_actor_with_apply(
     let (apply_tx, apply_rx) = mpsc::unbounded_channel();
     let handle = spawn_inner(
         RaftState::new(node_id),
-        peers,
+        bootstrap_from_peers(node_id, &peers),
         transport,
         heartbeat_interval,
         election_timeout_range,
@@ -395,6 +492,32 @@ pub fn spawn_raft_actor_with_apply(
         None,
     );
     (handle, apply_rx)
+}
+
+/// Starts a node that is joining an existing cluster: it persists like
+/// [`spawn_raft_actor_persistent`], but knows of no voters, so it never
+/// stands for election and only follows. It becomes a voter when a leader's
+/// [`change_membership`](RaftHandle::change_membership) adds it and that
+/// configuration reaches it. Restart it with the same function: once its
+/// log or snapshot holds a configuration, that is what it uses.
+pub fn spawn_raft_actor_joining(
+    node_id: u64,
+    transport: Arc<dyn Transport>,
+    heartbeat_interval: Duration,
+    election_timeout_range: ElectionTimeoutRange,
+    store: Box<dyn RaftStore>,
+) -> Result<(RaftHandle, mpsc::UnboundedReceiver<ApplyItem>), PersistError> {
+    spawn_persistent_with(
+        node_id,
+        Membership {
+            voters: Vec::new(),
+            joint_old: None,
+        },
+        transport,
+        heartbeat_interval,
+        election_timeout_range,
+        store,
+    )
 }
 
 /// The production constructor: like [`spawn_raft_actor_with_apply`], but the
@@ -411,6 +534,24 @@ pub fn spawn_raft_actor_with_apply(
 pub fn spawn_raft_actor_persistent(
     node_id: u64,
     peers: Vec<u64>,
+    transport: Arc<dyn Transport>,
+    heartbeat_interval: Duration,
+    election_timeout_range: ElectionTimeoutRange,
+    store: Box<dyn RaftStore>,
+) -> Result<(RaftHandle, mpsc::UnboundedReceiver<ApplyItem>), PersistError> {
+    spawn_persistent_with(
+        node_id,
+        bootstrap_from_peers(node_id, &peers),
+        transport,
+        heartbeat_interval,
+        election_timeout_range,
+        store,
+    )
+}
+
+fn spawn_persistent_with(
+    node_id: u64,
+    bootstrap: Membership,
     transport: Arc<dyn Transport>,
     heartbeat_interval: Duration,
     election_timeout_range: ElectionTimeoutRange,
@@ -432,7 +573,7 @@ pub fn spawn_raft_actor_persistent(
     let (apply_tx, apply_rx) = mpsc::unbounded_channel();
     let handle = spawn_inner(
         state,
-        peers,
+        bootstrap,
         transport,
         heartbeat_interval,
         election_timeout_range,
@@ -480,7 +621,7 @@ fn persist_snapshot(
     data: &[u8],
 ) -> Result<(), PersistError> {
     if let Some(store) = store {
-        store.save_snapshot(index, term, data)?;
+        store.save_snapshot(index, term, Some(state.snapshot_membership()), data)?;
         store.rewrite_log(&state.log.entries_from(0))?;
     }
     // The rewritten log is the whole truth: anything the journal still holds
@@ -526,6 +667,7 @@ fn drain_committed(
             let _ = waiter.send(result);
         }
         if !entry.is_noop()
+            && !is_config_command(&entry.command)
             && let Some(tx) = apply_tx
         {
             let _ = tx.send(ApplyItem::Entry(entry));
@@ -633,7 +775,7 @@ fn send_snapshot(
 
 fn spawn_inner(
     initial_state: RaftState,
-    peers: Vec<u64>,
+    bootstrap: Membership,
     transport: Arc<dyn Transport>,
     heartbeat_interval: Duration,
     election_timeout_range: ElectionTimeoutRange,
@@ -660,6 +802,10 @@ fn spawn_inner(
         let mut round: u64 = 0;
         let mut read_acks = ReadAcks::default();
         let mut reads: Vec<PendingRead> = Vec::new();
+        let mut membership_waiters: Vec<MembershipWaiter> = Vec::new();
+        // The configuration the node was started with holds until its log or
+        // snapshot says otherwise.
+        state.set_bootstrap_membership(bootstrap);
         if let Some((index, term, data)) = initial_snapshot {
             if let Some(tx) = &apply_tx {
                 let _ = tx.send(ApplyItem::Snapshot {
@@ -701,11 +847,19 @@ fn spawn_inner(
         }
 
         loop {
-            serve_reads(&state, &peers, &read_acks, &mut reads);
+            serve_reads(&state, &read_acks, &mut reads);
+            settle_membership_waiters(&state, &mut membership_waiters);
             tokio::select! {
                 maybe_msg = rx.recv() => {
                     let Some(msg) = maybe_msg else { break; };
                     match msg {
+                        RaftMessage::RequestVote(req, reply) if state.ignores_candidate(req.candidate_id) => {
+                            tracing::debug!(candidate = req.candidate_id, term = req.term, "ignoring a vote request from a node outside the configuration");
+                            let _ = reply.send(RequestVoteResponse {
+                                term: state.current_term,
+                                vote_granted: false,
+                            });
+                        }
                         RaftMessage::RequestVote(req, reply) => {
                             let candidate_term_is_current_or_newer = req.term >= state.current_term;
                             let resp = state.handle_request_vote(req);
@@ -734,7 +888,7 @@ fn spawn_inner(
                             let result = state.append_as_leader(command);
                             persist!();
                             if result.is_ok() {
-                                for &peer in &peers {
+                                for peer in state.peers() {
                                     replicate!(peer);
                                 }
                                 drain_committed(&mut state, &apply_tx, &mut pending);
@@ -746,7 +900,7 @@ fn spawn_inner(
                                 Ok(index) => {
                                     persist!();
                                     pending.insert(index, (state.current_term, waiter));
-                                    for &peer in &peers {
+                                    for peer in state.peers() {
                                         replicate!(peer);
                                     }
                                     // A single-node cluster commits instantly.
@@ -758,18 +912,17 @@ fn spawn_inner(
                             }
                         }
                         RaftMessage::VoteResult(resp, peer) => {
-                            let cluster_size = peers.len() + 1;
-                            let won = state.record_vote(resp, peer, cluster_size);
+                            let won = state.record_vote(resp, peer);
                             if won {
                                 state.become_leader();
-                                state.on_elected(&peers);
+                                state.on_elected();
                                 tracing::info!(term = state.current_term, "elected leader");
                             }
                             persist!();
                             if won {
                                 // Announce leadership (and start replicating)
                                 // immediately rather than at the next tick.
-                                for &p in &peers {
+                                for p in state.peers() {
                                     replicate!(p);
                                 }
                                 drain_committed(&mut state, &apply_tx, &mut pending);
@@ -783,7 +936,7 @@ fn spawn_inner(
                                 // it (or later ones) confirm leadership as of now.
                                 round += 1;
                                 reads.push(PendingRead { round, reply });
-                                for &peer in &peers {
+                                for peer in state.peers() {
                                     replicate!(peer);
                                 }
                             }
@@ -918,6 +1071,39 @@ fn spawn_inner(
                                 ..status
                             });
                         }
+                        RaftMessage::ChangeMembership(voters, waiter) => {
+                            let target = Membership::new(voters.clone())
+                                .map_err(|e| ConsensusError::InvalidMembership(e.to_string()));
+                            match target.and_then(|t| state.propose_membership(voters).map(|_| t)) {
+                                Ok(target) => {
+                                    persist!();
+                                    tracing::info!(
+                                        voters = ?target.voters.iter().map(|m| m.id).collect::<Vec<_>>(),
+                                        "membership change started"
+                                    );
+                                    membership_waiters.push(MembershipWaiter {
+                                        target: target.voters,
+                                        term: state.current_term,
+                                        reply: waiter,
+                                    });
+                                    for peer in state.peers() {
+                                        replicate!(peer);
+                                    }
+                                    drain_committed(&mut state, &apply_tx, &mut pending);
+                                }
+                                Err(e) => {
+                                    let _ = waiter.send(Err(e));
+                                }
+                            }
+                        }
+                        RaftMessage::MembershipStatus(reply) => {
+                            let index = state.membership_index();
+                            let _ = reply.send(MembershipStatus {
+                                membership: state.membership().clone(),
+                                index,
+                                committed: state.commit_index >= index,
+                            });
+                        }
                         RaftMessage::Inspect(reply) => {
                             let _ = reply.send((state.role, state.current_term, state.commit_index));
                         }
@@ -926,20 +1112,27 @@ fn spawn_inner(
                 }
 
                 _ = tokio::time::sleep_until(election_deadline), if state.role != Role::Leader => {
+                    if !state.can_campaign() {
+                        // Not a voter (removed, or joining and not yet
+                        // told it was added): never stand for election.
+                        election_deadline = Instant::now() + random_election_timeout(election_timeout_range);
+                        continue;
+                    }
                     let vote_req = state.become_candidate();
                     tracing::debug!(term = state.current_term, "election timeout: standing for election");
                     persist!();
                     election_deadline = Instant::now() + random_election_timeout(election_timeout_range);
 
-                    if peers.is_empty() {
+                    if state.election_won() {
+                        // The only voter.
                         state.become_leader();
-                        state.on_elected(&peers);
+                        state.on_elected();
                         persist!();
                         drain_committed(&mut state, &apply_tx, &mut pending);
                         continue;
                     }
 
-                    for &peer in &peers {
+                    for peer in state.peers() {
                         let transport = transport.clone();
                         let vote_req = vote_req.clone();
                         let reply_tx = self_tx.clone();
@@ -955,7 +1148,7 @@ fn spawn_inner(
                     // The heartbeat doubles as the retry loop: each peer gets
                     // whatever it is still missing (or an empty message if
                     // it is fully caught up).
-                    for &peer in &peers {
+                    for peer in state.peers() {
                         replicate!(peer);
                     }
                     // Forget waiters whose callers already gave up.
@@ -1153,6 +1346,58 @@ mod tests {
             .expect("could not commit a proposal within 10s")
         }
 
+        /// Starts node `id` as a joining node (not a voter) on this network.
+        async fn join(&mut self, id: u64) {
+            let transport = Arc::new(NodeTransport {
+                from: id,
+                net: self.net.clone(),
+            });
+            let (handle, rx) = spawn_raft_actor_joining(
+                id,
+                transport,
+                Duration::from_millis(20),
+                FAST,
+                Box::new(MemoryStore::new()),
+            )
+            .expect("an empty store loads");
+            self.net.handles.lock().await.insert(id, handle.clone());
+            self.handles.insert(id, handle);
+            self.applied_rx.insert(id, rx);
+            self.seen.insert(id, Vec::new());
+            self.items.insert(id, Vec::new());
+            self.ids.push(id);
+        }
+
+        /// Moves the cluster to `voters` through whoever leads among
+        /// `among`, retrying across leadership changes until it is done.
+        async fn change_ok(&self, among: &[u64], voters: &[u64]) {
+            let target = Membership::from_ids(voters.iter().copied()).unwrap();
+            let members: Vec<Member> = voters.iter().map(|&id| Member::new(id, "")).collect();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(leader) = self.leader_among(among).await {
+                        let handle = &self.handles[&leader];
+                        if handle
+                            .change_membership(members.clone(), Duration::from_secs(2))
+                            .await
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        if let Ok(st) = handle.membership().await
+                            && st.committed
+                            && st.membership == target
+                        {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the membership change did not complete within 10s")
+        }
+
         fn pump(&mut self) {
             for &id in &self.ids {
                 let rx = self.applied_rx.get_mut(&id).unwrap();
@@ -1195,6 +1440,90 @@ mod tests {
         min_ms: 80,
         max_ms: 150,
     };
+
+    // ---- membership changes ----
+
+    #[tokio::test]
+    async fn a_node_joins_then_the_leader_removes_itself_and_nothing_is_lost() {
+        let mut c = spawn_cluster(&[1, 2, 3], Duration::from_millis(20), FAST).await;
+        c.propose_ok(&[1, 2, 3], b"before").await;
+
+        c.join(4).await;
+        // Not a voter yet, so it waits instead of standing for election.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (role, term, _) = c.handles[&4].inspect().await;
+        assert_eq!(role, Role::Follower);
+        let cluster_term = c.handles[&c.wait_for_leader(&[1, 2, 3]).await]
+            .inspect()
+            .await
+            .1;
+        assert!(
+            term <= cluster_term,
+            "a joining node must not inflate terms"
+        );
+
+        c.change_ok(&[1, 2, 3], &[1, 2, 3, 4]).await;
+        c.propose_ok(&[1, 2, 3, 4], b"with-4").await;
+        c.wait_until_everyone_applied(&[1, 2, 3, 4], 2).await;
+        assert_eq!(
+            c.seen[&4],
+            cmds(&["before", "with-4"]),
+            "configuration entries never reach the state machine"
+        );
+        let status = c.handles[&4].membership().await.unwrap();
+        assert!(status.committed);
+        assert_eq!(
+            status.membership,
+            Membership::from_ids([1, 2, 3, 4]).unwrap()
+        );
+
+        // The leader takes itself out.
+        let old = c.wait_for_leader(&[1, 2, 3, 4]).await;
+        let rest: Vec<u64> = [1, 2, 3, 4].into_iter().filter(|&id| id != old).collect();
+        c.change_ok(&[old], &rest).await;
+        c.wait_for_leader(&rest).await;
+        c.propose_ok(&rest, b"without").await;
+        c.wait_until_everyone_applied(&rest, 3).await;
+        for id in &rest {
+            assert_eq!(c.seen[id], cmds(&["before", "with-4", "without"]));
+        }
+        // The removed node stays out: it never leads or campaigns again.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (role, _, _) = c.handles[&old].inspect().await;
+        assert_eq!(role, Role::Follower, "a removed node must not lead");
+        let leader = c.wait_for_leader(&rest).await;
+        let (_, term_before, _) = c.handles[&leader].inspect().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (role, term_after, _) = c.handles[&leader].inspect().await;
+        assert_eq!(
+            (role, term_after),
+            (Role::Leader, term_before),
+            "the removed node does not disrupt the cluster"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_is_refused_on_a_follower_and_for_an_invalid_configuration() {
+        let c = spawn_cluster(&[1, 2, 3], Duration::from_millis(20), FAST).await;
+        c.propose_ok(&[1, 2, 3], b"x").await;
+        let leader = c.wait_for_leader(&[1, 2, 3]).await;
+        let follower = [1, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+        let t = Duration::from_secs(1);
+        assert!(matches!(
+            c.handles[&follower]
+                .change_membership(vec![Member::new(1, "")], t)
+                .await,
+            Err(ConsensusError::NotLeader)
+        ));
+        assert!(matches!(
+            c.handles[&leader].change_membership(Vec::new(), t).await,
+            Err(ConsensusError::InvalidMembership(_))
+        ));
+        assert!(matches!(
+            c.handles[&leader].propose(CONFIG_MAGIC.to_vec()).await,
+            Err(ConsensusError::ReservedCommand)
+        ));
+    }
 
     // ---- the original election tests, unchanged in intent ----
 
@@ -1594,24 +1923,16 @@ mod tests {
     fn read_acknowledgements_count_only_for_their_round_and_term() {
         let mut acks = ReadAcks::default();
         acks.record(3, 2, 5);
-        assert_eq!(acks.confirmations(3, 5, &[2, 3]), 2);
-        assert_eq!(
-            acks.confirmations(3, 6, &[2, 3]),
-            1,
+        assert!(acks.confirmed(3, 5, 2));
+        assert!(!acks.confirmed(3, 5, 3), "node 3 never answered");
+        assert!(
+            !acks.confirmed(3, 6, 2),
             "an older round proves nothing now"
         );
-        assert_eq!(
-            acks.confirmations(4, 5, &[2, 3]),
-            1,
-            "another term's acks do not count"
-        );
+        assert!(!acks.confirmed(4, 5, 2), "another term's acks do not count");
         acks.record(4, 3, 1);
-        assert_eq!(
-            acks.confirmations(4, 1, &[2, 3]),
-            2,
-            "a new term starts from scratch"
-        );
-        assert_eq!(acks.confirmations(4, 1, &[2]), 1);
+        assert!(acks.confirmed(4, 1, 3));
+        assert!(!acks.confirmed(4, 1, 2), "a new term starts from scratch");
     }
 
     #[tokio::test]
@@ -1994,6 +2315,7 @@ mod tests {
             leader_id: 1,
             last_included_index: 1,
             last_included_term: 1,
+            membership: None,
             data: vec![],
         };
         assert!(matches!(
@@ -2070,7 +2392,7 @@ mod tests {
             })
             .collect();
         store.apply_log_ops(&ops).unwrap();
-        store.save_snapshot(4, 1, b"img4").unwrap();
+        store.save_snapshot(4, 1, None, b"img4").unwrap();
 
         let (node, mut applied) = single_node(&store);
         let items = next_items(&mut applied, 3).await;
@@ -2152,6 +2474,7 @@ mod tests {
             leader_id: 1,
             last_included_index: index,
             last_included_term: 1,
+            membership: None,
             data: data.to_vec(),
         }
     }
@@ -2552,7 +2875,7 @@ mod tests {
             })
             .collect();
         store.apply_log_ops(&ops).unwrap();
-        store.save_snapshot(5, 1, b"disk-img").unwrap();
+        store.save_snapshot(5, 1, None, b"disk-img").unwrap();
         store.rewrite_log(&[]).unwrap();
 
         let probe = Probe::new(SnapMode::Hang);

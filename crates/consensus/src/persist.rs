@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex};
 use bincode::Options;
 
 use crate::log::{LogEntry, LogOp};
+use crate::membership::Membership;
 
 #[derive(thiserror::Error, Debug)]
 pub enum PersistError {
@@ -66,6 +67,9 @@ pub struct PersistedState {
     pub snapshot_term: u64,
     /// The state machine image the snapshot stands for (empty if none).
     pub snapshot_data: Vec<u8>,
+    /// The cluster configuration as of the snapshot (`None` if there is no
+    /// snapshot, or it was written before membership changes existed).
+    pub snapshot_membership: Option<Membership>,
     pub entries: Vec<LogEntry>,
 }
 
@@ -85,7 +89,13 @@ pub trait RaftStore: Send {
     /// already stored and one larger than [`MAX_SNAPSHOT_BYTES`].
     ///
     /// [`rewrite_log`]: RaftStore::rewrite_log
-    fn save_snapshot(&mut self, index: u64, term: u64, data: &[u8]) -> Result<(), PersistError>;
+    fn save_snapshot(
+        &mut self,
+        index: u64,
+        term: u64,
+        membership: Option<&Membership>,
+        data: &[u8],
+    ) -> Result<(), PersistError>;
     /// Replaces the stored log with `entries`, which must be contiguous and
     /// start right after the stored snapshot (at index 1 if there is none).
     /// All or nothing: a crash leaves either the old log or the new one.
@@ -214,7 +224,13 @@ impl RaftStore for MemoryStore {
         Ok(())
     }
 
-    fn save_snapshot(&mut self, index: u64, term: u64, data: &[u8]) -> Result<(), PersistError> {
+    fn save_snapshot(
+        &mut self,
+        index: u64,
+        term: u64,
+        membership: Option<&Membership>,
+        data: &[u8],
+    ) -> Result<(), PersistError> {
         let mut inner = self.inner.lock().unwrap();
         if inner.fail_writes {
             return Err(PersistError::Injected);
@@ -231,6 +247,7 @@ impl RaftStore for MemoryStore {
         inner.state.snapshot_index = index;
         inner.state.snapshot_term = term;
         inner.state.snapshot_data = data.to_vec();
+        inner.state.snapshot_membership = membership.cloned();
         Ok(())
     }
 
@@ -255,7 +272,15 @@ const HARD_STATE_TMP: &str = "hard_state.tmp";
 const SNAPSHOT_FILE: &str = "snapshot";
 const SNAPSHOT_TMP: &str = "snapshot.tmp";
 const WAL_TMP: &str = "log.wal.tmp";
-const SNAPSHOT_MAGIC: &[u8; 4] = b"SNP1";
+/// Snapshot file formats: `SNP1` (index, term, image) is still read;
+/// `SNP2` adds the cluster configuration and is what is written.
+const SNAPSHOT_MAGIC_V1: &[u8; 4] = b"SNP1";
+const SNAPSHOT_MAGIC: &[u8; 4] = b"SNP2";
+/// Upper bound on the encoded configuration in a snapshot file.
+const MAX_MEMBERSHIP_BYTES: usize = 1024 * 1024;
+
+/// What a snapshot file holds: index, term, configuration, image.
+type StoredSnapshot = (u64, u64, Option<Membership>, Vec<u8>);
 /// Sanity bound on one WAL record, so a corrupt length prefix can never make
 /// us allocate gigabytes.
 const MAX_RECORD_BYTES: u32 = 64 * 1024 * 1024;
@@ -337,7 +362,7 @@ impl FileStore {
 
     /// Reads the snapshot file. A missing file means no snapshot; a damaged
     /// one is an error, because the WAL may no longer hold what it covers.
-    fn read_snapshot(&self) -> Result<Option<(u64, u64, Vec<u8>)>, PersistError> {
+    fn read_snapshot(&self) -> Result<Option<StoredSnapshot>, PersistError> {
         let bytes = match fs::read(self.dir.join(SNAPSHOT_FILE)) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -352,17 +377,37 @@ impl FileStore {
             return Err(bad("checksum mismatch"));
         }
         let (magic, rest) = body.split_at(SNAPSHOT_MAGIC.len());
-        if magic != SNAPSHOT_MAGIC {
-            return Err(bad("unknown format"));
-        }
         let index = u64::from_le_bytes(rest[0..8].try_into().unwrap());
         let term = u64::from_le_bytes(rest[8..16].try_into().unwrap());
-        let data = rest[16..].to_vec();
+        let (membership, data) = if magic == SNAPSHOT_MAGIC_V1 {
+            (None, &rest[16..])
+        } else if magic == SNAPSHOT_MAGIC {
+            let rest = &rest[16..];
+            if rest.len() < 4 {
+                return Err(bad("truncated"));
+            }
+            let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+            if len > MAX_MEMBERSHIP_BYTES || rest.len() < 4 + len {
+                return Err(bad("bad configuration length"));
+            }
+            let membership = if len == 0 {
+                None
+            } else {
+                Some(
+                    codec()
+                        .deserialize::<Membership>(&rest[4..4 + len])
+                        .map_err(|_| bad("damaged configuration"))?,
+                )
+            };
+            (membership, &rest[4 + len..])
+        } else {
+            return Err(bad("unknown format"));
+        };
         check_snapshot_size(data.len())?;
         if index == 0 {
             return Err(bad("covers no entries"));
         }
-        Ok(Some((index, term, data)))
+        Ok(Some((index, term, membership, data.to_vec())))
     }
 
     fn wal(&mut self) -> Result<&mut File, PersistError> {
@@ -449,13 +494,15 @@ impl RaftStore for FileStore {
         self.wal = Some(file);
         self.snapshot_index = snapshot_index;
 
-        let (snapshot_term, snapshot_data) = snapshot.map_or((0, Vec::new()), |s| (s.1, s.2));
+        let (snapshot_term, snapshot_membership, snapshot_data) =
+            snapshot.map_or((0, None, Vec::new()), |s| (s.1, s.2, s.3));
         Ok(PersistedState {
             term,
             voted_for,
             snapshot_index,
             snapshot_term,
             snapshot_data,
+            snapshot_membership,
             entries,
         })
     }
@@ -490,7 +537,13 @@ impl RaftStore for FileStore {
         Ok(())
     }
 
-    fn save_snapshot(&mut self, index: u64, term: u64, data: &[u8]) -> Result<(), PersistError> {
+    fn save_snapshot(
+        &mut self,
+        index: u64,
+        term: u64,
+        membership: Option<&Membership>,
+        data: &[u8],
+    ) -> Result<(), PersistError> {
         self.wal()?; // refuses before `load`
         check_snapshot_size(data.len())?;
         if index == 0 || index < self.snapshot_index {
@@ -499,10 +552,18 @@ impl RaftStore for FileStore {
                 self.snapshot_index
             )));
         }
-        let mut body = Vec::with_capacity(SNAPSHOT_MAGIC.len() + 16 + data.len());
+        let config = match membership {
+            Some(m) => codec()
+                .serialize(m)
+                .map_err(|e| PersistError::Corrupt(e.to_string()))?,
+            None => Vec::new(),
+        };
+        let mut body = Vec::with_capacity(SNAPSHOT_MAGIC.len() + 20 + config.len() + data.len());
         body.extend_from_slice(SNAPSHOT_MAGIC);
         body.extend_from_slice(&index.to_le_bytes());
         body.extend_from_slice(&term.to_le_bytes());
+        body.extend_from_slice(&(config.len() as u32).to_le_bytes());
+        body.extend_from_slice(&config);
         body.extend_from_slice(data);
         let mut bytes = crc32(&body).to_le_bytes().to_vec();
         bytes.extend_from_slice(&body);
@@ -815,7 +876,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 6);
         let term4 = entries(6)[3].term;
-        store.save_snapshot(4, term4, b"image-at-4").unwrap();
+        store.save_snapshot(4, term4, None, b"image-at-4").unwrap();
         store.rewrite_log(&entries(6)[4..]).unwrap();
         // The handle is still usable without reopening.
         store.apply_log_ops(&[LogOp::Append(entry(9, 7))]).unwrap();
@@ -844,7 +905,9 @@ mod tests {
     fn compacting_everything_leaves_an_empty_wal_and_the_log_continues_after_the_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 5);
-        store.save_snapshot(5, entries(5)[4].term, b"all").unwrap();
+        store
+            .save_snapshot(5, entries(5)[4].term, None, b"all")
+            .unwrap();
         store.rewrite_log(&[]).unwrap();
         assert_eq!(fs::metadata(dir.path().join(WAL_FILE)).unwrap().len(), 0);
         let reloaded = FileStore::open(dir.path()).unwrap().load().unwrap();
@@ -869,7 +932,9 @@ mod tests {
     fn truncations_in_a_trimmed_wal_are_relative_to_the_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 8);
-        store.save_snapshot(4, entries(8)[3].term, b"s").unwrap();
+        store
+            .save_snapshot(4, entries(8)[3].term, None, b"s")
+            .unwrap();
         store.rewrite_log(&entries(8)[4..]).unwrap();
         store
             .apply_log_ops(&[LogOp::TruncateFrom(6), LogOp::Append(entry(7, 6))])
@@ -886,7 +951,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 6);
         let term4 = entries(6)[3].term;
-        store.save_snapshot(4, term4, b"s4").unwrap();
+        store.save_snapshot(4, term4, None, b"s4").unwrap();
         drop(store); // crash: rewrite_log never ran
 
         let mut store = FileStore::open(dir.path()).unwrap();
@@ -920,9 +985,13 @@ mod tests {
     fn a_second_snapshot_whose_trim_never_ran_still_loads_over_the_first_trim() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 10);
-        store.save_snapshot(4, entries(10)[3].term, b"s4").unwrap();
+        store
+            .save_snapshot(4, entries(10)[3].term, None, b"s4")
+            .unwrap();
         store.rewrite_log(&entries(10)[4..]).unwrap();
-        store.save_snapshot(8, entries(10)[7].term, b"s8").unwrap();
+        store
+            .save_snapshot(8, entries(10)[7].term, None, b"s8")
+            .unwrap();
         drop(store); // crash before the second trim: the WAL still starts at 5
 
         let loaded = FileStore::open(dir.path()).unwrap().load().unwrap();
@@ -943,7 +1012,9 @@ mod tests {
     fn leftover_temporary_files_from_a_crashed_compaction_are_ignored_and_removed() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 5);
-        store.save_snapshot(3, entries(5)[2].term, b"good").unwrap();
+        store
+            .save_snapshot(3, entries(5)[2].term, None, b"good")
+            .unwrap();
         drop(store);
         // A newer snapshot and a trimmed log that were still being written.
         fs::write(dir.path().join(SNAPSHOT_TMP), b"half a snapshot").unwrap();
@@ -975,7 +1046,7 @@ mod tests {
         capture("snapshot temp file written, not renamed", &|d| {
             fs::write(d.join(SNAPSHOT_TMP), b"partial").unwrap();
         });
-        store.save_snapshot(6, snap_term, b"image-6").unwrap();
+        store.save_snapshot(6, snap_term, None, b"image-6").unwrap();
         capture("snapshot durable, log untouched", &|_| {});
         capture("trimmed log temp file written, not renamed", &|d| {
             fs::write(d.join(WAL_TMP), b"partial log").unwrap();
@@ -1019,7 +1090,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 4);
         store
-            .save_snapshot(3, entries(4)[2].term, b"precious")
+            .save_snapshot(3, entries(4)[2].term, None, b"precious")
             .unwrap();
         store.rewrite_log(&entries(4)[3..]).unwrap();
         drop(store);
@@ -1060,6 +1131,38 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_keeps_its_configuration_and_an_old_format_file_still_loads() {
+        let config = Membership::from_ids([1, 2, 4]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_with_log(dir.path(), 4);
+        store
+            .save_snapshot(3, entries(4)[2].term, Some(&config), b"img")
+            .unwrap();
+        drop(store);
+        let loaded = FileStore::open(dir.path()).unwrap().load().unwrap();
+        assert_eq!(loaded.snapshot_membership, Some(config.clone()));
+        assert_eq!(loaded.snapshot_data, b"img");
+
+        let mut memory = MemoryStore::new();
+        memory.load().unwrap();
+        memory.save_snapshot(2, 1, Some(&config), b"m").unwrap();
+        assert_eq!(memory.load().unwrap().snapshot_membership, Some(config));
+
+        // A file written before configurations were stored (format SNP1).
+        let mut body = SNAPSHOT_MAGIC_V1.to_vec();
+        body.extend_from_slice(&3u64.to_le_bytes());
+        body.extend_from_slice(&entries(4)[2].term.to_le_bytes());
+        body.extend_from_slice(b"old-image");
+        let mut file = crc32(&body).to_le_bytes().to_vec();
+        file.extend_from_slice(&body);
+        fs::write(dir.path().join(SNAPSHOT_FILE), file).unwrap();
+        let loaded = FileStore::open(dir.path()).unwrap().load().unwrap();
+        assert_eq!(loaded.snapshot_index, 3);
+        assert_eq!(loaded.snapshot_membership, None);
+        assert_eq!(loaded.snapshot_data, b"old-image");
+    }
+
+    #[test]
     fn a_snapshot_file_that_cannot_be_read_is_an_error_not_no_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         // A directory where the file should be: reading it fails with an I/O
@@ -1092,7 +1195,7 @@ mod tests {
         let mut store = FileStore::open(dir.path()).unwrap();
         store.load().unwrap();
         assert!(matches!(
-            store.save_snapshot(0, 0, b"nothing"),
+            store.save_snapshot(0, 0, None, b"nothing"),
             Err(PersistError::Corrupt(_))
         ));
         assert!(!dir.path().join(SNAPSHOT_FILE).exists());
@@ -1102,7 +1205,9 @@ mod tests {
     fn a_failed_replacement_of_the_log_is_reported_and_the_old_wal_stays_usable() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 6);
-        store.save_snapshot(4, entries(6)[3].term, b"s").unwrap();
+        store
+            .save_snapshot(4, entries(6)[3].term, None, b"s")
+            .unwrap();
         let wal_before = fs::read(dir.path().join(WAL_FILE)).unwrap();
         // Something is squatting on the temporary file's name.
         fs::create_dir(dir.path().join(WAL_TMP)).unwrap();
@@ -1127,7 +1232,9 @@ mod tests {
         // Snapshot file lost: the WAL starts at 5 and nothing explains the first four.
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 6);
-        store.save_snapshot(4, entries(6)[3].term, b"s").unwrap();
+        store
+            .save_snapshot(4, entries(6)[3].term, None, b"s")
+            .unwrap();
         store.rewrite_log(&entries(6)[4..]).unwrap();
         drop(store);
         fs::remove_file(dir.path().join(SNAPSHOT_FILE)).unwrap();
@@ -1139,7 +1246,9 @@ mod tests {
         // Snapshot older than the log's start: entries 5.. are missing.
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 6);
-        store.save_snapshot(4, entries(6)[3].term, b"s").unwrap();
+        store
+            .save_snapshot(4, entries(6)[3].term, None, b"s")
+            .unwrap();
         store.rewrite_log(&entries(6)[4..]).unwrap();
         drop(store);
         let mut raw = FileStore::open(dir.path()).unwrap();
@@ -1178,26 +1287,33 @@ mod tests {
     fn snapshots_that_are_backwards_oversized_or_early_are_refused_and_change_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut early = FileStore::open(dir.path()).unwrap();
-        assert!(early.save_snapshot(1, 1, b"x").is_err(), "before load");
+        assert!(
+            early.save_snapshot(1, 1, None, b"x").is_err(),
+            "before load"
+        );
         assert!(early.rewrite_log(&[]).is_err(), "before load");
 
         let mut store = open_with_log(dir.path(), 6);
-        store.save_snapshot(5, entries(6)[4].term, b"five").unwrap();
+        store
+            .save_snapshot(5, entries(6)[4].term, None, b"five")
+            .unwrap();
         assert!(matches!(
-            store.save_snapshot(4, 1, b"older"),
+            store.save_snapshot(4, 1, None, b"older"),
             Err(PersistError::Corrupt(_))
         ));
         assert!(matches!(
-            store.save_snapshot(0, 0, b"nothing"),
+            store.save_snapshot(0, 0, None, b"nothing"),
             Err(PersistError::Corrupt(_))
         ));
         let huge = vec![0u8; MAX_SNAPSHOT_BYTES + 1];
         assert!(matches!(
-            store.save_snapshot(6, 1, &huge),
+            store.save_snapshot(6, 1, None, &huge),
             Err(PersistError::SnapshotTooLarge { .. })
         ));
         // The same index again (a retry) is fine.
-        store.save_snapshot(5, entries(6)[4].term, b"five").unwrap();
+        store
+            .save_snapshot(5, entries(6)[4].term, None, b"five")
+            .unwrap();
         drop(store);
         let loaded = FileStore::open(dir.path()).unwrap().load().unwrap();
         assert_eq!(
@@ -1210,7 +1326,9 @@ mod tests {
     fn a_retained_log_that_does_not_follow_the_snapshot_is_refused_and_the_old_wal_survives() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = open_with_log(dir.path(), 6);
-        store.save_snapshot(4, entries(6)[3].term, b"s").unwrap();
+        store
+            .save_snapshot(4, entries(6)[3].term, None, b"s")
+            .unwrap();
         let wal_before = fs::read(dir.path().join(WAL_FILE)).unwrap();
         // Starts too early, starts too late, and has a hole.
         assert!(store.rewrite_log(&entries(6)[3..]).is_err());
@@ -1229,7 +1347,7 @@ mod tests {
         let ops: Vec<LogOp> = entries(6).into_iter().map(LogOp::Append).collect();
         store.apply_log_ops(&ops).unwrap();
 
-        store.save_snapshot(4, 2, b"img").unwrap();
+        store.save_snapshot(4, 2, None, b"img").unwrap();
         let mid = store.snapshot();
         assert_eq!(
             mid.entries,
@@ -1245,10 +1363,10 @@ mod tests {
         store.apply_log_ops(&[LogOp::Append(entry(3, 7))]).unwrap();
         assert_eq!(store.snapshot().entries.len(), 3);
 
-        assert!(store.save_snapshot(3, 1, b"older").is_err());
+        assert!(store.save_snapshot(3, 1, None, b"older").is_err());
         assert!(store.rewrite_log(&[entry(1, 9)]).is_err());
         assert!(matches!(
-            store.save_snapshot(9, 1, &vec![0u8; MAX_SNAPSHOT_BYTES + 1]),
+            store.save_snapshot(9, 1, None, &vec![0u8; MAX_SNAPSHOT_BYTES + 1]),
             Err(PersistError::SnapshotTooLarge { .. })
         ));
         assert_eq!(store.snapshot().snapshot_index, 4);
@@ -1256,7 +1374,7 @@ mod tests {
         store.set_fail_writes(true);
         let before = store.snapshot();
         assert!(matches!(
-            store.save_snapshot(8, 3, b"x"),
+            store.save_snapshot(8, 3, None, b"x"),
             Err(PersistError::Injected)
         ));
         assert!(matches!(
@@ -1275,16 +1393,16 @@ mod tests {
         let exactly = vec![7u8; MAX_SNAPSHOT_BYTES];
         let mut mem = MemoryStore::new();
         mem.load().unwrap();
-        mem.save_snapshot(1, 1, &exactly).unwrap();
+        mem.save_snapshot(1, 1, None, &exactly).unwrap();
         assert!(
-            mem.save_snapshot(2, 1, &vec![7u8; MAX_SNAPSHOT_BYTES + 1])
+            mem.save_snapshot(2, 1, None, &vec![7u8; MAX_SNAPSHOT_BYTES + 1])
                 .is_err()
         );
 
         let dir = tempfile::tempdir().unwrap();
         let mut file = FileStore::open(dir.path()).unwrap();
         file.load().unwrap();
-        file.save_snapshot(1, 1, &exactly).unwrap();
+        file.save_snapshot(1, 1, None, &exactly).unwrap();
         drop(file);
         let loaded = FileStore::open(dir.path()).unwrap().load().unwrap();
         assert_eq!(loaded.snapshot_data.len(), MAX_SNAPSHOT_BYTES);

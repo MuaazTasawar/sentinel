@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ConsensusError;
 use crate::log::{LogEntry, LogError, ReplicatedLog};
+use crate::membership::{Member, Membership, is_config_command};
 use crate::persist::PersistedState;
 use crate::rpc::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -71,6 +72,23 @@ pub struct RaftState {
     next_index: HashMap<u64, u64>,
     /// Leader-only: the highest index known to be replicated on each peer.
     match_index: HashMap<u64, u64>,
+    /// The configuration in force: the latest configuration entry in the log,
+    /// committed or not, or `base_membership` if the log holds none.
+    membership: Membership,
+    /// Index and term of the entry `membership` came from; `(0, 0)` when it
+    /// is `base_membership`.
+    membership_at: (u64, u64),
+    /// The configuration as of the snapshot, or the one the node was started
+    /// with if it has never had a snapshot.
+    base_membership: Membership,
+    /// Whether `base_membership` came from a snapshot (and so must not be
+    /// replaced by the configuration the node is started with).
+    base_from_snapshot: bool,
+    /// Leader-only: nodes the latest change removed that have not yet
+    /// received the entry that removed them. The leader keeps replicating to
+    /// them until they have, so that they learn they are out and stop
+    /// standing for election.
+    retiring: BTreeSet<u64>,
 }
 
 impl RaftState {
@@ -86,6 +104,19 @@ impl RaftState {
             votes_received: HashSet::new(),
             next_index: HashMap::new(),
             match_index: HashMap::new(),
+            membership: Self::solo(node_id),
+            membership_at: (0, 0),
+            base_membership: Self::solo(node_id),
+            base_from_snapshot: false,
+            retiring: BTreeSet::new(),
+        }
+    }
+
+    /// A one-node configuration. Not checked (node id 0 is allowed in tests).
+    fn solo(node_id: u64) -> Membership {
+        Membership {
+            voters: vec![Member::new(node_id, "")],
+            joint_old: None,
         }
     }
 
@@ -105,7 +136,213 @@ impl RaftState {
         // restored to it, so everything up to there counts as applied.
         state.commit_index = state.log.snapshot_index();
         state.last_applied = state.log.snapshot_index();
+        if let Some(m) = persisted.snapshot_membership {
+            state.base_membership = m;
+            state.base_from_snapshot = true;
+        }
+        state.refresh_membership();
         Ok(state)
+    }
+
+    // -----------------------------------------------------------------
+    // Membership
+    // -----------------------------------------------------------------
+
+    /// The configuration in force (see [`crate::membership`]).
+    pub fn membership(&self) -> &Membership {
+        &self.membership
+    }
+
+    /// Index of the log entry the configuration in force came from (0 if it
+    /// comes from the snapshot or from how the node was started).
+    pub fn membership_index(&self) -> u64 {
+        self.membership_at.0
+    }
+
+    /// The configuration as of this node's snapshot: what a snapshot taken
+    /// or sent now must carry.
+    pub fn snapshot_membership(&self) -> &Membership {
+        &self.base_membership
+    }
+
+    /// Sets the configuration a node starts from when neither its snapshot
+    /// nor its log says otherwise: the fixed peer list of a cluster that has
+    /// never changed its membership. Ignored if a snapshot carried one.
+    pub fn set_bootstrap_membership(&mut self, membership: Membership) {
+        if !self.base_from_snapshot {
+            self.base_membership = membership;
+            self.refresh_membership();
+        }
+    }
+
+    /// Whether this node may stand for election: only voters may. A node
+    /// that was removed, or that is joining and has not yet received the
+    /// configuration that adds it, waits.
+    pub fn can_campaign(&self) -> bool {
+        self.membership.is_voter(self.node_id)
+    }
+
+    /// Whether to ignore a vote request from `candidate` altogether (no vote,
+    /// and no adopting its term): it is not a voter in this node's
+    /// configuration. This is how a removed node that never learned of its
+    /// removal is kept from disrupting the cluster with ever higher terms.
+    /// Ignoring a request never endangers safety; a candidate that can win
+    /// is always a voter of the configurations its voters hold.
+    pub fn ignores_candidate(&self, candidate: u64) -> bool {
+        !self.membership.is_voter(candidate)
+    }
+
+    /// The other nodes this one talks to: every voter of the configuration
+    /// in force and, on a leader, nodes that are being told they were removed.
+    pub fn peers(&self) -> Vec<u64> {
+        let mut ids = self.membership.all_ids();
+        if self.role == Role::Leader {
+            ids.extend(self.retiring.iter().copied());
+        }
+        ids.remove(&self.node_id);
+        ids.into_iter().collect()
+    }
+
+    /// Recomputes the configuration in force from the log, from scratch.
+    fn refresh_membership(&mut self) {
+        let floor = self.log.snapshot_index();
+        let mut i = self.log.last_index();
+        while i > floor {
+            if let Some(entry) = self.log.get(i)
+                && is_config_command(&entry.command)
+            {
+                match Membership::decode(&entry.command) {
+                    Ok(m) => {
+                        let at = (i, entry.term);
+                        self.set_membership(m, at);
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::error!(index = i, error = %e, "ignoring a damaged configuration entry");
+                    }
+                }
+            }
+            i -= 1;
+        }
+        self.set_membership(self.base_membership.clone(), (0, 0));
+    }
+
+    /// Call after the log changed: recomputes the configuration if `appended`
+    /// holds a configuration entry or the entry it came from was overwritten.
+    fn after_log_change(&mut self, appended: &[LogEntry]) {
+        let (index, term) = self.membership_at;
+        let lost = index > 0 && (index > self.log.last_index() || self.log.term_at(index) != term);
+        if lost || appended.iter().any(|e| is_config_command(&e.command)) {
+            self.refresh_membership();
+        }
+    }
+
+    fn set_membership(&mut self, membership: Membership, at: (u64, u64)) {
+        if self.role == Role::Leader {
+            let before = self.membership.all_ids();
+            let after = membership.all_ids();
+            self.retiring.extend(before.difference(&after).copied());
+            let me = self.node_id;
+            self.retiring.retain(|id| !after.contains(id) && *id != me);
+        } else {
+            self.retiring.clear();
+        }
+        self.membership = membership;
+        self.membership_at = at;
+        if self.role == Role::Leader {
+            self.sync_progress();
+        }
+    }
+
+    /// Leader-only: tracks replication for exactly the current peers. A peer
+    /// that is new starts at the end of the log and backs up from there.
+    fn sync_progress(&mut self) {
+        let peers = self.peers();
+        let next = self.log.last_index() + 1;
+        for &p in &peers {
+            self.next_index.entry(p).or_insert(next);
+            self.match_index.entry(p).or_insert(0);
+        }
+        self.next_index.retain(|p, _| peers.contains(p));
+        self.match_index.retain(|p, _| peers.contains(p));
+    }
+
+    /// Leader-only: forgets removed nodes that now hold the entry that
+    /// removed them.
+    fn prune_retiring(&mut self) {
+        if self.retiring.is_empty() || self.membership.is_joint() {
+            return;
+        }
+        let removed_at = self.membership_at.0;
+        let done: Vec<u64> = self
+            .retiring
+            .iter()
+            .copied()
+            .filter(|p| self.match_index.get(p).is_some_and(|&m| m >= removed_at))
+            .collect();
+        if !done.is_empty() {
+            for p in &done {
+                self.retiring.remove(p);
+            }
+            self.sync_progress();
+        }
+    }
+
+    /// Leader-only: starts moving the cluster to `voters` by appending the
+    /// joint configuration. Returns its index. The leader appends the final
+    /// configuration by itself once the joint one commits.
+    ///
+    /// Refused while a change is under way (or the last one has not
+    /// committed), and before this leader has committed an entry of its own
+    /// term, which guarantees it knows the latest committed configuration.
+    /// Asking for the configuration already in force changes nothing and
+    /// returns the index of the entry it came from.
+    pub fn propose_membership(&mut self, voters: Vec<Member>) -> Result<u64, ConsensusError> {
+        if self.role != Role::Leader {
+            return Err(ConsensusError::NotLeader);
+        }
+        if self.membership.is_joint()
+            || self.membership_at.0 > self.commit_index
+            || self.log.term_at(self.commit_index) != self.current_term
+        {
+            return Err(ConsensusError::MembershipChangeInProgress);
+        }
+        let joint = self
+            .membership
+            .joint_to(voters)
+            .map_err(|e| ConsensusError::InvalidMembership(e.to_string()))?;
+        if joint.voters == self.membership.voters {
+            return Ok(self.membership_at.0);
+        }
+        let index = self.log.append_new(self.current_term, joint.encode());
+        self.refresh_membership();
+        self.advance_commit_index();
+        Ok(index)
+    }
+
+    /// Leader-only, after the commit index moved: takes the next step of a
+    /// membership change. Returns whether it appended an entry.
+    fn after_commit(&mut self) -> bool {
+        if self.role != Role::Leader || self.commit_index < self.membership_at.0 {
+            return false;
+        }
+        if self.membership.is_joint() {
+            // C_old,new is committed: now C_new on its own.
+            let settled = self.membership.settled();
+            self.log.append_new(self.current_term, settled.encode());
+            self.refresh_membership();
+            return true;
+        }
+        if !self.membership.is_voter(self.node_id) {
+            // C_new is committed and does not include this node.
+            tracing::info!(
+                term = self.current_term,
+                "removed from the cluster: stepping down"
+            );
+            self.role = Role::Follower;
+            self.retiring.clear();
+        }
+        false
     }
 
     fn step_down_if_stale(&mut self, term: u64) {
@@ -171,6 +408,7 @@ impl RaftState {
             .append_entries(req.prev_log_index, req.prev_log_term, &req.entries)
         {
             Ok(()) => {
+                self.after_log_change(&req.entries);
                 let new_last_index = req.prev_log_index + req.entries.len() as u64;
                 if req.leader_commit > self.commit_index {
                     self.commit_index = req.leader_commit.min(new_last_index);
@@ -195,6 +433,7 @@ impl RaftState {
         self.voted_for = Some(self.node_id);
         self.votes_received.clear();
         self.votes_received.insert(self.node_id);
+        self.retiring.clear();
 
         RequestVoteRequest {
             term: self.current_term,
@@ -204,12 +443,9 @@ impl RaftState {
         }
     }
 
-    pub fn record_vote(
-        &mut self,
-        resp: RequestVoteResponse,
-        voter_id: u64,
-        cluster_size: usize,
-    ) -> bool {
+    /// Counts a vote. Returns whether this candidate now has a quorum of
+    /// the configuration in force (both halves of a joint one).
+    pub fn record_vote(&mut self, resp: RequestVoteResponse, voter_id: u64) -> bool {
         self.step_down_if_stale(resp.term);
         if self.role != Role::Candidate || resp.term != self.current_term {
             return false;
@@ -217,8 +453,17 @@ impl RaftState {
         if resp.vote_granted {
             self.votes_received.insert(voter_id);
         }
-        let majority = cluster_size / 2 + 1;
-        self.votes_received.len() >= majority
+        self.election_won()
+    }
+
+    /// Whether this candidate already has the votes it needs (true straight
+    /// after [`become_candidate`](Self::become_candidate) when it is the
+    /// only voter).
+    pub fn election_won(&self) -> bool {
+        self.role == Role::Candidate
+            && self
+                .membership
+                .has_quorum(|id| self.votes_received.contains(&id))
     }
 
     pub fn become_leader(&mut self) {
@@ -234,18 +479,14 @@ impl RaftState {
     /// `become_leader`). Resets per-peer replication progress and appends a
     /// no-op entry for the new term, which is what lets entries inherited
     /// from earlier terms become committed.
-    pub fn on_elected(&mut self, peers: &[u64]) {
+    pub fn on_elected(&mut self) {
         debug_assert_eq!(self.role, Role::Leader);
-        let next = self.log.last_index() + 1;
-        self.next_index = peers.iter().map(|&p| (p, next)).collect();
-        self.match_index = peers.iter().map(|&p| (p, 0)).collect();
+        self.retiring.clear();
+        self.next_index.clear();
+        self.match_index.clear();
+        self.sync_progress();
         self.log.append_new(self.current_term, Vec::new());
         self.advance_commit_index();
-    }
-
-    /// Number of nodes in the cluster, as known to a leader (peers + self).
-    pub fn cluster_size(&self) -> usize {
-        self.match_index.len() + 1
     }
 
     /// Leader-only: appends a client command to the local log. Returns its
@@ -257,6 +498,9 @@ impl RaftState {
         }
         if command.is_empty() {
             return Err(ConsensusError::EmptyCommand);
+        }
+        if is_config_command(&command) {
+            return Err(ConsensusError::ReservedCommand);
         }
         let index = self.log.append_new(self.current_term, command);
         self.advance_commit_index();
@@ -328,7 +572,8 @@ impl RaftState {
             }
             let matched_now = *matched;
             outcome.commit_advanced = self.advance_commit_index();
-            outcome.retry_now = self.log.last_index() > matched_now;
+            self.prune_retiring();
+            outcome.retry_now = self.role == Role::Leader && self.log.last_index() > matched_now;
         } else if sent_prev_index + 1 == *next && *next > 1 {
             // The follower's log doesn't contain our prev entry: back up one
             // step and try again. (Only if this reply answers the request we
@@ -367,7 +612,25 @@ impl RaftState {
             });
         }
         let term = self.log.term_at(upto);
+        // The configuration as of `upto` goes with the snapshot.
+        let mut base = None;
+        let mut i = upto;
+        while i > self.log.snapshot_index() && base.is_none() {
+            if let Some(entry) = self.log.get(i)
+                && is_config_command(&entry.command)
+            {
+                base = Membership::decode(&entry.command).ok();
+            }
+            i -= 1;
+        }
         self.log.compact_to(upto, term)?;
+        if let Some(m) = base {
+            self.base_membership = m;
+        }
+        self.base_from_snapshot = true;
+        if self.membership_at.0 <= upto {
+            self.membership_at = (0, 0);
+        }
         Ok(())
     }
 
@@ -399,6 +662,7 @@ impl RaftState {
             leader_id: self.node_id,
             last_included_index: self.log.snapshot_index(),
             last_included_term: self.log.snapshot_term(),
+            membership: Some(self.base_membership.clone()),
             data,
         })
     }
@@ -439,7 +703,8 @@ impl RaftState {
         }
         let matched_now = *matched;
         outcome.commit_advanced = self.advance_commit_index();
-        outcome.retry_now = self.log.last_index() > matched_now;
+        self.prune_retiring();
+        outcome.retry_now = self.role == Role::Leader && self.log.last_index() > matched_now;
         outcome
     }
 
@@ -486,6 +751,11 @@ impl RaftState {
             .install_snapshot_base(index, req.last_included_term);
         self.commit_index = self.commit_index.max(index);
         self.last_applied = index;
+        if let Some(m) = &req.membership {
+            self.base_membership = m.clone();
+        }
+        self.base_from_snapshot = true;
+        self.refresh_membership();
         SnapshotDecision {
             response: InstallSnapshotResponse {
                 term: self.current_term,
@@ -501,16 +771,37 @@ impl RaftState {
     /// replicas of an older-term entry is not safe; the no-op appended by
     /// `on_elected` is what unlocks committing those.) Returns whether the
     /// index advanced.
+    ///
+    /// "A majority" is a quorum of the configuration in force: during a
+    /// membership change, a majority of the old voters and of the new ones.
+    /// A leader that is not itself a voter does not count its own copy.
+    /// Committing a joint configuration makes the leader append the final
+    /// one; committing a final one that leaves the leader out makes it step
+    /// down.
     pub fn advance_commit_index(&mut self) -> bool {
+        let mut advanced = false;
+        while self.try_advance_commit_index() {
+            advanced = true;
+            // Loop again only if it appended something, which a single-voter
+            // leader can commit at once.
+            if !self.after_commit() {
+                break;
+            }
+        }
+        advanced
+    }
+
+    fn try_advance_commit_index(&mut self) -> bool {
         if self.role != Role::Leader {
             return false;
         }
-        let majority = self.cluster_size() / 2 + 1;
         let mut n = self.log.last_index();
         while n > self.commit_index {
             if self.log.term_at(n) == self.current_term {
-                let replicas = 1 + self.match_index.values().filter(|&&m| m >= n).count();
-                if replicas >= majority {
+                let replicated = |id: u64| {
+                    id == self.node_id || self.match_index.get(&id).is_some_and(|&m| m >= n)
+                };
+                if self.membership.has_quorum(replicated) {
                     self.commit_index = n;
                     return true;
                 }
@@ -731,6 +1022,7 @@ mod tests {
     #[test]
     fn three_node_election_reaches_majority_and_becomes_leader() {
         let mut candidate = RaftState::new(1);
+        candidate.set_bootstrap_membership(Membership::from_ids([1, 2, 3]).unwrap());
         let vote_req = candidate.become_candidate();
         assert_eq!(candidate.current_term, 1);
         assert_eq!(candidate.role, Role::Candidate);
@@ -742,7 +1034,7 @@ mod tests {
         let resp_b = follower_b.handle_request_vote(vote_req.clone());
         assert!(resp_a.vote_granted && resp_b.vote_granted);
 
-        let reached_majority = candidate.record_vote(resp_a, 2, 3);
+        let reached_majority = candidate.record_vote(resp_a, 2);
         assert!(reached_majority);
         candidate.become_leader();
         assert_eq!(candidate.role, Role::Leader);
@@ -843,10 +1135,13 @@ mod tests {
 
     fn leader_of(node_id: u64, term: u64, peers: &[u64]) -> RaftState {
         let mut s = RaftState::new(node_id);
+        s.set_bootstrap_membership(
+            Membership::from_ids(peers.iter().copied().chain([node_id])).unwrap(),
+        );
         s.current_term = term - 1;
         s.become_candidate();
         s.become_leader();
-        s.on_elected(peers);
+        s.on_elected();
         s
     }
 
@@ -872,7 +1167,7 @@ mod tests {
         assert!(s.log.get(1).unwrap().is_noop());
         assert_eq!(s.log.get(1).unwrap().term, 1);
         assert_eq!(s.replication_progress(2), Some((1, 0)));
-        assert_eq!(s.cluster_size(), 3);
+        assert_eq!(s.peers(), vec![2, 3]);
         assert_eq!(s.commit_index, 0, "a 3-node leader cannot commit alone");
     }
 
@@ -979,11 +1274,12 @@ mod tests {
         // Raft paper, figure 8: a leader must not treat an old-term entry as
         // committed just because a majority holds it.
         let mut s = RaftState::new(1);
+        s.set_bootstrap_membership(Membership::from_ids([1, 2, 3]).unwrap());
         s.log.append_new(1, b"old".to_vec()); // index 1, term 1
         s.current_term = 1;
         s.become_candidate(); // term 2
         s.become_leader();
-        s.on_elected(&[2, 3]); // appends the term-2 no-op at index 2
+        s.on_elected(); // appends the term-2 no-op at index 2
 
         // A majority acknowledges only the old entry.
         s.handle_append_entries_response(2, 2, 0, 1, ok(1, 2));
@@ -1109,7 +1405,7 @@ mod tests {
         assert_eq!(s.role, Role::Follower);
         s.become_candidate();
         s.become_leader();
-        s.on_elected(&[2, 3]);
+        s.on_elected();
         assert_eq!(
             s.replication_progress(2).unwrap().1,
             0,
@@ -1165,6 +1461,7 @@ mod tests {
             leader_id: 1,
             last_included_index: index,
             last_included_term: last_term,
+            membership: None,
             data: vec![1, 2, 3],
         }
     }
@@ -1525,5 +1822,264 @@ mod tests {
             vec![4, 5, 6],
             "only entries above the snapshot are applied"
         );
+    }
+
+    // ---- Phase 42a: membership changes ----
+
+    fn members(ids: &[u64]) -> Vec<Member> {
+        ids.iter().map(|&id| Member::new(id, "")).collect()
+    }
+
+    /// Records that each of `peers` holds the leader's log up to `index`.
+    fn ack_upto(s: &mut RaftState, peers: &[u64], index: u64) {
+        let term = s.current_term;
+        for &p in peers {
+            s.handle_append_entries_response(p, term, 0, index, ok(index, term));
+        }
+    }
+
+    /// Leader 1 of {1,2,3} in term 2 that has committed its no-op.
+    fn settled_leader() -> RaftState {
+        let mut s = leader_of(1, 2, &[2, 3]);
+        let last = s.log.last_index();
+        ack_upto(&mut s, &[2], last);
+        assert_eq!(s.commit_index, last);
+        s
+    }
+
+    #[test]
+    fn adding_nodes_goes_through_a_joint_configuration_that_needs_both_majorities() {
+        let mut s = settled_leader();
+        let joint_at = s.propose_membership(members(&[1, 2, 3, 4, 5])).unwrap();
+        assert!(s.membership().is_joint());
+        assert_eq!(s.membership_index(), joint_at);
+        assert_eq!(
+            s.peers(),
+            vec![2, 3, 4, 5],
+            "the new nodes get the log at once"
+        );
+
+        // {1,2} is a majority of the old voters but only 2 of the 5 new ones.
+        ack_upto(&mut s, &[2], joint_at);
+        assert!(s.commit_index < joint_at);
+        ack_upto(&mut s, &[4], joint_at);
+        assert_eq!(
+            s.commit_index, joint_at,
+            "{{1,2}} of the old and {{1,2,4}} of the new"
+        );
+
+        // The leader moved on to the final configuration by itself.
+        assert!(!s.membership().is_joint());
+        assert_eq!(s.membership_index(), joint_at + 1);
+        assert!(s.commit_index < joint_at + 1);
+        ack_upto(&mut s, &[2, 4], joint_at + 1);
+        assert_eq!(s.commit_index, joint_at + 1);
+        assert_eq!(
+            s.membership(),
+            &Membership::from_ids([1, 2, 3, 4, 5]).unwrap()
+        );
+        assert_eq!(s.role, Role::Leader);
+    }
+
+    #[test]
+    fn a_leader_that_removes_itself_steps_down_once_the_final_configuration_commits() {
+        let mut s = settled_leader();
+        let joint_at = s.propose_membership(members(&[2, 3])).unwrap();
+        // Old {1,2,3} has {1,2}; new {2,3} has only {2}.
+        ack_upto(&mut s, &[2], joint_at);
+        assert!(s.commit_index < joint_at);
+        ack_upto(&mut s, &[3], joint_at);
+        assert_eq!(s.commit_index, joint_at);
+        assert_eq!(
+            s.role,
+            Role::Leader,
+            "it leads until the final configuration commits"
+        );
+
+        // Its own copy no longer counts: one of {2,3} is not enough.
+        let final_at = joint_at + 1;
+        ack_upto(&mut s, &[2], final_at);
+        assert!(s.commit_index < final_at);
+        assert_eq!(s.role, Role::Leader);
+        ack_upto(&mut s, &[3], final_at);
+        assert_eq!(s.commit_index, final_at);
+        assert_eq!(s.role, Role::Follower);
+        assert!(
+            !s.can_campaign(),
+            "a removed node never stands for election"
+        );
+    }
+
+    #[test]
+    fn a_follower_uses_a_configuration_once_appended_and_drops_it_if_overwritten() {
+        let old = Membership::from_ids([1, 2, 3]).unwrap();
+        let joint = old.joint_to(members(&[1, 2, 3, 4])).unwrap();
+        let mut f = RaftState::new(2);
+        f.set_bootstrap_membership(old.clone());
+        f.handle_append_entries(AppendEntriesRequest {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![LogEntry {
+                term: 1,
+                index: 1,
+                command: joint.encode(),
+            }],
+            leader_commit: 0,
+        });
+        assert_eq!(f.membership(), &joint, "in force before it commits");
+        assert_eq!(f.membership_index(), 1);
+
+        // A leader of term 2 never had that entry and overwrites it.
+        f.handle_append_entries(AppendEntriesRequest {
+            term: 2,
+            leader_id: 3,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![LogEntry {
+                term: 2,
+                index: 1,
+                command: b"x".to_vec(),
+            }],
+            leader_commit: 0,
+        });
+        assert_eq!(f.membership(), &old);
+        assert_eq!(f.membership_index(), 0);
+    }
+
+    #[test]
+    fn membership_changes_are_refused_when_they_would_be_unsafe() {
+        let mut follower = RaftState::new(2);
+        assert!(matches!(
+            follower.propose_membership(members(&[1])),
+            Err(ConsensusError::NotLeader)
+        ));
+        // A brand-new leader has not committed an entry of its own term, so it
+        // may not yet know the latest committed configuration.
+        let mut fresh = leader_of(1, 2, &[2, 3]);
+        assert!(matches!(
+            fresh.propose_membership(members(&[1, 2])),
+            Err(ConsensusError::MembershipChangeInProgress)
+        ));
+
+        let mut s = settled_leader();
+        let last = s.log.last_index();
+        assert!(matches!(
+            s.propose_membership(vec![]),
+            Err(ConsensusError::InvalidMembership(_))
+        ));
+        assert!(matches!(
+            s.propose_membership(members(&[1, 1])),
+            Err(ConsensusError::InvalidMembership(_))
+        ));
+        assert_eq!(
+            s.propose_membership(members(&[3, 2, 1])).unwrap(),
+            0,
+            "the configuration already in force"
+        );
+        assert_eq!(s.log.last_index(), last, "nothing was appended");
+
+        s.propose_membership(members(&[1, 2, 3, 4])).unwrap();
+        assert!(matches!(
+            s.propose_membership(members(&[1, 2])),
+            Err(ConsensusError::MembershipChangeInProgress)
+        ));
+        assert!(matches!(
+            s.append_as_leader(Membership::from_ids([9]).unwrap().encode()),
+            Err(ConsensusError::ReservedCommand)
+        ));
+    }
+
+    #[test]
+    fn an_election_in_a_joint_configuration_needs_both_majorities() {
+        let joint = Membership::from_ids([1, 2, 3])
+            .unwrap()
+            .joint_to(members(&[3, 4, 5]))
+            .unwrap();
+        let mut c = RaftState::new(3);
+        c.set_bootstrap_membership(joint);
+        c.become_candidate();
+        let t = c.current_term;
+        let yes = RequestVoteResponse {
+            term: t,
+            vote_granted: true,
+        };
+        assert!(
+            !c.record_vote(yes.clone(), 1),
+            "{{1,3}}: the old majority only"
+        );
+        assert!(!c.election_won());
+        assert!(
+            c.record_vote(yes, 4),
+            "{{1,3}} of the old and {{3,4}} of the new"
+        );
+    }
+
+    #[test]
+    fn removed_nodes_keep_getting_the_log_until_they_hold_their_removal() {
+        let mut s = settled_leader();
+        let joint_at = s.propose_membership(members(&[1, 2])).unwrap();
+        ack_upto(&mut s, &[2], joint_at);
+        assert_eq!(s.commit_index, joint_at);
+        // The final configuration {1,2} is appended; 3 is out but not yet told.
+        assert_eq!(s.peers(), vec![2, 3]);
+        ack_upto(&mut s, &[2], joint_at + 1);
+        assert_eq!(s.commit_index, joint_at + 1);
+        assert_eq!(s.peers(), vec![2, 3], "3 does not hold its removal yet");
+        ack_upto(&mut s, &[3], joint_at + 1);
+        assert_eq!(s.peers(), vec![2]);
+        assert!(s.replication_progress(3).is_none());
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_configuration_through_install_and_restart() {
+        let mut s = settled_leader();
+        let joint_at = s.propose_membership(members(&[1, 2, 3, 4])).unwrap();
+        ack_upto(&mut s, &[2, 3], joint_at);
+        ack_upto(&mut s, &[2, 3], joint_at + 1);
+        let want = Membership::from_ids([1, 2, 3, 4]).unwrap();
+        assert_eq!(s.membership(), &want);
+        assert_eq!(s.commit_index, joint_at + 1);
+
+        s.take_newly_committed();
+        s.compact(joint_at + 1).unwrap();
+        assert_eq!(s.snapshot_membership(), &want);
+        assert_eq!(
+            s.membership(),
+            &want,
+            "still in force once its entry is compacted"
+        );
+        assert_eq!(s.membership_index(), 0);
+
+        // Node 4 never acknowledged anything, so it is sent the snapshot.
+        let req = s
+            .build_install_snapshot(4, b"img".to_vec())
+            .expect("node 4 is behind the snapshot");
+        assert_eq!(req.membership.as_ref(), Some(&want));
+        let mut newcomer = RaftState::new(4);
+        newcomer.set_bootstrap_membership(Membership::from_ids([1, 2, 3]).unwrap());
+        assert!(
+            !newcomer.can_campaign(),
+            "not a voter until it hears otherwise"
+        );
+        assert!(newcomer.handle_install_snapshot(&req).install);
+        assert_eq!(newcomer.membership(), &want);
+        assert!(newcomer.can_campaign());
+
+        // A restart keeps the snapshot's configuration, whatever peer list the
+        // node is started with.
+        let persisted = PersistedState {
+            term: s.current_term,
+            voted_for: s.voted_for,
+            snapshot_index: s.snapshot_index(),
+            snapshot_term: s.log.snapshot_term(),
+            snapshot_data: Vec::new(),
+            snapshot_membership: Some(want.clone()),
+            entries: s.log.entries_from(0),
+        };
+        let mut back = RaftState::restore(1, persisted).unwrap();
+        back.set_bootstrap_membership(Membership::from_ids([1, 2, 3]).unwrap());
+        assert_eq!(back.membership(), &want);
     }
 }

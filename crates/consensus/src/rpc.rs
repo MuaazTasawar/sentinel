@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::log::LogEntry;
+use crate::membership::Membership;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestVoteRequest {
@@ -47,6 +48,10 @@ pub struct InstallSnapshotRequest {
     pub last_included_index: u64,
     /// The term of the entry at `last_included_index`.
     pub last_included_term: u64,
+    /// The cluster configuration as of `last_included_index` (`None` from a
+    /// leader that predates membership changes).
+    #[serde(default)]
+    pub membership: Option<Membership>,
     pub data: Vec<u8>,
 }
 
@@ -84,6 +89,7 @@ mod tests {
             leader_id: 2,
             last_included_index: 100,
             last_included_term: 4,
+            membership: Some(Membership::from_ids([1, 2]).unwrap()),
             data: vec![0, 1, 2, 255],
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -91,6 +97,7 @@ mod tests {
         assert_eq!(back.last_included_index, 100);
         assert_eq!(back.last_included_term, 4);
         assert_eq!(back.data, vec![0, 1, 2, 255]);
+        assert_eq!(back.membership, req.membership);
         let resp = InstallSnapshotResponse {
             term: 5,
             success: true,
