@@ -9,7 +9,7 @@
 | `sentinel-crypto` | `crates/crypto` | Cryptographic primitives | `envelope::{encrypt, decrypt, EnvelopeCiphertext}`, `shamir::{split_secret, combine_shares, ShamirShare}`, `canary::{create, verify}`, `kdf::{derive_kek_argon2, derive_key_hkdf, random_salt}`, `SecretBytes` |
 | `sentinel-storage` | `crates/storage` | Pluggable ciphertext store | `trait Storage { get, put, delete, list }`, `RedbStorage`, `open` (with the one-time sled migration), `SledStorage` (read by the migration only) |
 | `sentinel-audit` | `crates/audit` | Tamper-evident, **durable** log | `AuditChain::{append, verify, tip_hash, is_healthy}`, `open_persistent`, `parse_log`, `AuditSink`, `FileSink` |
-| `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` |
+| `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent,_joining}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, read_index, change_membership, membership, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `Membership`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` |
 | `sentinel-hardware` | `crates/hardware` | Quorum + YubiKey (**hardware path unverified**; the `yubikey` feature, on by default, is off for the server) | `QuorumUnseal`, `UnsealFragment`, `YubiKeyUnsealer` |
 | `sentinel-anomaly` | `crates/anomaly` | Access-rate detection | `AnomalyDetector::{record_access, snapshot}`, `AnomalyReport`, `SealCommand` |
 | `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` |
@@ -50,7 +50,7 @@ sentinel/
     ├── crypto/       src/{envelope,shamir,kdf,canary,secret}.rs   tests/ (property)   fuzz/ (own workspace)
     ├── storage/      src/{lib,redb_backend,migrate,sled_backend}.rs
     ├── audit/        src/{chain,persist}.rs
-    ├── consensus/    src/{state,log,actor,persist,rpc}.rs
+    ├── consensus/    src/{state,log,actor,persist,rpc,membership}.rs
     ├── hardware/     src/{quorum,yubikey_piv}.rs                   (hardware path unverified)
     ├── anomaly/      src/{detector,seal}.rs
     ├── sim/          src/{world,mock_clock,mock_network}.rs   tests/{raft_safety,log_matching}_test.rs

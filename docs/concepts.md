@@ -128,6 +128,7 @@ Raft gets a cluster to agree on an ordered log despite crashes and partitions: o
 |---|---|
 | `log.rs` | `ReplicatedLog` — 1-based indices, `append_new` (leader), `append_entries` (follower consistency check §5.3 + delete-conflicting-suffix), `entries_from`, `term_at` |
 | `rpc.rs` | `RequestVote{Request,Response}`, `AppendEntries{Request,Response}` — all `serde`-serializable (JSON on the wire) |
+| `membership.rs` | `Membership` (voters, and the old voters during a change), `Member`, quorum rules, the encoding of configuration entries |
 | `state.rs` | `RaftState` — synchronous, no `async`, no timers, no I/O: vote granting, step-down, `become_candidate`, `record_vote`, `handle_append_entries` |
 | `actor.rs` | Tokio actor owning one `RaftState`, driven by a mailbox; election timer, heartbeat ticker, `Transport` trait |
 
@@ -144,7 +145,20 @@ Raft gets a cluster to agree on an ordered log despite crashes and partitions: o
 
 > **Scope:** the simulator checks all four Raft properties above, plus snapshot consistency, under partitions, crashes with restart, message loss, duplication and reordering (see [§5.11](#511-deterministic-simulation-testing) and [§11.2](testing.md#112-the-simulator)). One protection is covered by a unit test rather than the simulator: the "commit only entries of the current term" rule (Raft's Figure 8) cannot be reached from outside, because every leader appends a no-op and so an old entry always travels with a current-term one.
 
-**Linearizable reads (phase 36).** By default a read is served from the node's own storage, so a follower a moment behind, or an old leader cut off from the majority that still believes it leads, can return a value older than a write the cluster has already acknowledged. A **consistent** read (`?consistent=true`, or every read with `linearizable_reads = true`) first gets a **read index** (Raft §6.4):
+**Membership changes (phase 42a, library only).** The set of voters can change while the cluster runs, by **joint consensus** (Raft paper §6):
+
+1. The leader appends a *joint* configuration `C_old,new` to its log. Every node uses the newest configuration in its log from the moment it has it, committed or not. Under the joint configuration an election and a commit each need a majority of the old voters **and** a majority of the new ones, so neither group can decide alone, and two leaders in one term remain impossible at every step.
+2. Once `C_old,new` commits, the leader appends `C_new` by itself. When that commits the change is done. A leader that is not in `C_new` steps down; it does not count its own copy toward a commit while it finishes the change.
+
+Details that matter:
+
+- A configuration entry is a log entry whose command starts with a reserved marker; the leader refuses client commands that start with it, and configuration entries are never handed to the state machine. The write-ahead log format is unchanged.
+- A snapshot carries the configuration as of its last entry (snapshot file format `SNP2`; `SNP1` files still load, and an `InstallSnapshot` carries it too), so compacting the entry away loses nothing.
+- One change at a time: a change is refused while another is under way, and before a new leader has committed an entry of its own term (until then it may not know the latest committed configuration).
+- A node that joins is started with no voters (`spawn_raft_actor_joining`): it never stands for election, only follows, and becomes a voter when the configuration that adds it reaches it. A removed node stops standing for election once it has the entry that removes it; the leader keeps replicating to removed nodes until they hold it. Voters ignore vote requests from candidates outside their configuration, so a removed node that never learned of it cannot keep forcing elections. Without PreVote, a removed node that was cut off for a while can still cost one election when it comes back, as any node returning from a partition can (see the roadmap).
+- `RaftHandle::change_membership(voters, timeout)` returns once the final configuration has committed; `RaftHandle::membership()` reports the configuration in force. The node does not use these yet: its HTTP route and CLI command are phase 42b.
+
+**Linearizable reads (phase 36). By default a read is served from the node's own storage, so a follower a moment behind, or an old leader cut off from the majority that still believes it leads, can return a value older than a write the cluster has already acknowledged. A **consistent** read (`?consistent=true`, or every read with `linearizable_reads = true`) first gets a **read index** (Raft §6.4):
 
 1. Only the leader can do this; a follower answers `421`.
 2. The leader starts a fresh heartbeat round and waits until a majority (itself included) has answered a message of that round or a later one in its current term. That proves no newer leader existed when the read arrived. A leader cut off from the majority never gets there, and the read fails with `504`.
@@ -289,7 +303,16 @@ flowchart LR
 | Every node restarts after compaction | No committed command lost |
 | **200 random fault schedules** with snapshots at random moments, random retained tails, nodes dying mid-compaction and mid-install | All five properties after every step; the cluster recovers, commits a fresh command, and every node converges. The test also requires that snapshots were really taken, followers really installed them and nodes really died mid-install, so a run that never exercised the feature cannot pass |
 
-*Not modelled:* disk corruption (the Raft storage layer has its own tests), Byzantine behaviour, membership changes, and snapshots larger than one message.
+**Membership scenarios** (phase 42a, in `crates/sim/tests/membership_test.rs`):
+
+| Test | Asserts |
+|---|---|
+| The whole cluster is replaced one change at a time (3 → 5 → 2 → 3, the original leader removed) | Every write survives; the new nodes converge on the full history; the original nodes know they were removed |
+| The leader crashes in the middle of a change | The change either completes under the next leader or never happened; never halfway |
+| A node is cut off, removed, and comes back unaware | After at most one election the cluster settles and stays settled; the leader is a member |
+| **100 random histories** with writes, partitions, loss, crashes and membership changes (adding fresh nodes, removing any node, the leader included) | All five properties after every step; the cluster recovers, commits a fresh write, and every voter of the final configuration agrees on it and on the history. The test requires that at least 200 changes were started across the runs |
+
+*Not modelled:* disk corruption (the Raft storage layer has its own tests), Byzantine behaviour, and snapshots larger than one message.
 
 ### 5.12 Property-based testing and fuzzing
 

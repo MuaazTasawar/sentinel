@@ -563,6 +563,7 @@ mod tests {
             leader_id: 2,
             last_included_index: 99,
             last_included_term: 2,
+            membership: None,
             data: data.clone(),
         };
         let body = encode_request(&req).unwrap();

@@ -6,9 +6,11 @@ use rand::{Rng, SeedableRng};
 
 use sentinel_consensus::{
     AppendEntriesRequest, AppendEntriesResponse, ConsensusError, InstallSnapshotRequest,
-    InstallSnapshotResponse, LogEntry, PersistedState, RaftState, RequestVoteRequest,
-    RequestVoteResponse, Role,
+    InstallSnapshotResponse, LogEntry, Member, Membership, PersistedState, RaftState,
+    RequestVoteRequest, RequestVoteResponse, Role,
 };
+
+use sentinel_consensus::membership::is_config_command;
 
 use crate::mock_clock::SimTime;
 use crate::mock_network::NetworkConditions;
@@ -70,6 +72,8 @@ pub struct SnapshotImage {
     pub index: u64,
     pub term: u64,
     pub entries: Vec<LogEntry>,
+    /// The cluster configuration as of `index`, stored with the snapshot.
+    pub membership: Option<Membership>,
 }
 
 /// A tiny explicit encoding for the snapshot payload that travels in
@@ -162,7 +166,10 @@ pub struct SimWorld {
     up: HashSet<u64>,
     /// What a crashed node had "on disk" when it went down.
     persisted: HashMap<u64, PersistedState>,
-    peers_of: HashMap<u64, Vec<u64>>,
+    /// The configuration each node was started with (it holds until the
+    /// node's log or snapshot says otherwise), reapplied on restart exactly
+    /// as the real node gets its peer list again.
+    bootstrap: HashMap<u64, Membership>,
     election_timer_gen: HashMap<u64, u64>,
     now: SimTime,
     queue: BinaryHeap<Scheduled>,
@@ -171,7 +178,6 @@ pub struct SimWorld {
     pub network: NetworkConditions,
     election_timeout_range: (u64, u64),
     heartbeat_interval_ms: u64,
-    cluster_size: usize,
     /// Every (time, node, term) a node became leader, in order.
     pub leadership_log: Vec<(SimTime, u64, u64)>,
     pub events_processed: u64,
@@ -200,18 +206,22 @@ impl SimWorld {
         heartbeat_interval_ms: u64,
         base_latency_ms: u64,
     ) -> Self {
+        let initial = Membership::from_ids(node_ids.iter().copied())
+            .expect("the simulated cluster's node ids are valid");
         let mut nodes = BTreeMap::new();
-        let mut peers_of = HashMap::new();
+        let mut bootstrap = HashMap::new();
         for &id in node_ids {
-            nodes.insert(id, RaftState::new(id));
-            peers_of.insert(id, node_ids.iter().copied().filter(|&p| p != id).collect());
+            let mut state = RaftState::new(id);
+            state.set_bootstrap_membership(initial.clone());
+            nodes.insert(id, state);
+            bootstrap.insert(id, initial.clone());
         }
 
         let mut world = Self {
             nodes,
             up: node_ids.iter().copied().collect(),
             persisted: HashMap::new(),
-            peers_of,
+            bootstrap,
             election_timer_gen: HashMap::new(),
             now: SimTime::ZERO,
             queue: BinaryHeap::new(),
@@ -220,7 +230,6 @@ impl SimWorld {
             network: NetworkConditions::new(base_latency_ms),
             election_timeout_range,
             heartbeat_interval_ms,
-            cluster_size: node_ids.len(),
             leadership_log: Vec::new(),
             events_processed: 0,
             applied: node_ids.iter().map(|&id| (id, Vec::new())).collect(),
@@ -364,6 +373,7 @@ impl SimWorld {
             snapshot_index,
             snapshot_term,
             snapshot_data: Vec::new(),
+            snapshot_membership: self.snapshots.get(&node).and_then(|i| i.membership.clone()),
             entries: state.log.entries_from(0),
         }
     }
@@ -379,8 +389,9 @@ impl SimWorld {
             .persisted
             .remove(&node)
             .expect("a crashed node always has persisted state");
-        let state = RaftState::restore(node, persisted)
+        let mut state = RaftState::restore(node, persisted)
             .expect("what a node persisted is always a valid log");
+        state.set_bootstrap_membership(self.bootstrap[&node].clone());
         self.nodes.insert(node, state);
         // The state machine comes back from its snapshot, then replays the
         // log entries it learns are committed.
@@ -406,11 +417,72 @@ impl SimWorld {
             .get_mut(&node)
             .unwrap()
             .append_as_leader(command)?;
-        for peer in self.peers_of[&node].clone() {
+        for peer in self.nodes[&node].peers() {
             self.replicate_to(node, peer);
         }
         self.drain_applied(node);
         Ok(index)
+    }
+
+    /// Starts a new, empty node. Like a real joining node it is started
+    /// with the cluster's current configuration, which does not include it,
+    /// so it never stands for election until a change adds it. It does
+    /// nothing until a leader contacts it.
+    pub fn add_node(&mut self, node: u64) {
+        assert!(
+            !self.nodes.contains_key(&node),
+            "node {node} already exists"
+        );
+        let current = self
+            .nodes
+            .values()
+            .max_by_key(|s| (s.commit_index, s.current_term))
+            .map(|s| s.membership().settled())
+            .expect("the cluster has at least one node");
+        let mut state = RaftState::new(node);
+        state.set_bootstrap_membership(current.clone());
+        self.nodes.insert(node, state);
+        self.bootstrap.insert(node, current);
+        self.applied.insert(node, Vec::new());
+        self.up.insert(node);
+        self.reset_election_timer(node);
+    }
+
+    /// Asks `node` (which must be the leader) to move the cluster to
+    /// `voters`. Returns the index of the joint configuration entry; the
+    /// leader appends the final one by itself once that commits.
+    pub fn change_membership(&mut self, node: u64, voters: &[u64]) -> Result<u64, ConsensusError> {
+        if !self.up.contains(&node) {
+            return Err(ConsensusError::Stopped);
+        }
+        let members = voters.iter().map(|&id| Member::new(id, "")).collect();
+        let index = self
+            .nodes
+            .get_mut(&node)
+            .unwrap()
+            .propose_membership(members)?;
+        for peer in self.nodes[&node].peers() {
+            self.replicate_to(node, peer);
+        }
+        self.drain_applied(node);
+        Ok(index)
+    }
+
+    /// Sends a membership change to the current leader, if there is one.
+    pub fn change_membership_via_leader(&mut self, voters: &[u64]) -> Result<u64, ConsensusError> {
+        let leader = self
+            .nodes
+            .iter()
+            .filter(|(id, s)| self.up.contains(id) && s.role == Role::Leader)
+            .max_by_key(|(_, s)| s.current_term)
+            .map(|(&id, _)| id)
+            .ok_or(ConsensusError::NotLeader)?;
+        self.change_membership(leader, voters)
+    }
+
+    /// Every node the simulation knows about, up or down.
+    pub fn node_ids(&self) -> Vec<u64> {
+        self.nodes.keys().copied().collect()
     }
 
     /// Sends a command to whichever up node currently has the highest-term
@@ -449,10 +521,19 @@ impl SimWorld {
         if (applied.len() as u64) < upto {
             return Err(format!("node {node}: state machine model is behind {upto}"));
         }
+        let entries = applied[..upto as usize].to_vec();
+        // The configuration as of `upto`: the last configuration entry in the
+        // image, or (if it holds none) the one the node started with.
+        let membership = entries
+            .iter()
+            .rev()
+            .find_map(|e| Membership::decode(&e.command).ok())
+            .unwrap_or_else(|| state.snapshot_membership().clone());
         Ok(SnapshotImage {
             index: upto,
             term: state.log.term_at(upto),
-            entries: applied[..upto as usize].to_vec(),
+            entries,
+            membership: Some(membership),
         })
     }
 
@@ -553,6 +634,7 @@ impl SimWorld {
             index: req.last_included_index,
             term: req.last_included_term,
             entries,
+            membership: req.membership.clone(),
         })
     }
 
@@ -665,11 +747,11 @@ impl SimWorld {
     }
 
     fn win_election(&mut self, node: u64) {
-        let peers = self.peers_of[&node].clone();
         self.check_leader_completeness(node);
         let state = self.nodes.get_mut(&node).unwrap();
         state.become_leader();
-        state.on_elected(&peers);
+        state.on_elected();
+        let peers = state.peers();
         self.record_leadership(node);
         self.drain_applied(node);
         for peer in peers {
@@ -689,14 +771,19 @@ impl SimWorld {
                 if self.nodes[&node].role == Role::Leader {
                     return;
                 }
+                if !self.nodes[&node].can_campaign() {
+                    // Not a voter: waits, exactly like the real actor.
+                    self.reset_election_timer(node);
+                    return;
+                }
                 let vote_req = self.nodes.get_mut(&node).unwrap().become_candidate();
                 self.reset_election_timer(node);
 
-                let peers = self.peers_of[&node].clone();
-                if peers.is_empty() {
+                if self.nodes[&node].election_won() {
                     self.win_election(node);
                     return;
                 }
+                let peers = self.nodes[&node].peers();
                 for peer in peers {
                     let req = vote_req.clone();
                     self.send(
@@ -713,6 +800,10 @@ impl SimWorld {
 
             Event::RequestVote { to, from, req } => {
                 if !self.up.contains(&to) {
+                    return;
+                }
+                if self.nodes[&to].ignores_candidate(req.candidate_id) {
+                    // Not a voter here: ignored, exactly like the real actor.
                     return;
                 }
                 let term_current_or_newer = req.term >= self.nodes[&to].current_term;
@@ -735,13 +826,7 @@ impl SimWorld {
                 if !self.up.contains(&to) {
                     return;
                 }
-                let cluster_size = self.cluster_size;
-                if self
-                    .nodes
-                    .get_mut(&to)
-                    .unwrap()
-                    .record_vote(resp, from, cluster_size)
-                {
+                if self.nodes.get_mut(&to).unwrap().record_vote(resp, from) {
                     self.win_election(to);
                 }
             }
@@ -831,6 +916,7 @@ impl SimWorld {
                         persisted.voted_for = state.voted_for;
                         persisted.snapshot_index = image.index;
                         persisted.snapshot_term = image.term;
+                        persisted.snapshot_membership = image.membership.clone();
                         self.snapshots.insert(to, image);
                         self.up.remove(&to);
                         self.persisted.insert(to, persisted);
@@ -886,7 +972,7 @@ impl SimWorld {
                 if !self.up.contains(&node) || self.nodes[&node].role != Role::Leader {
                     return;
                 }
-                for peer in self.peers_of[&node].clone() {
+                for peer in self.nodes[&node].peers() {
                     self.replicate_to(node, peer);
                 }
                 self.schedule_heartbeat(node);
@@ -912,16 +998,17 @@ impl SimWorld {
     pub fn applied_commands(&self, node: u64) -> Vec<Vec<u8>> {
         self.applied[&node]
             .iter()
-            .filter(|e| !e.is_noop())
+            .filter(|e| !e.is_noop() && !is_config_command(&e.command))
             .map(|e| e.command.clone())
             .collect()
     }
 
-    /// Every command any node has applied, in log order (no-ops excluded).
+    /// Every command any node has applied, in log order (no-ops and
+    /// configuration entries excluded).
     pub fn committed_commands(&self) -> Vec<Vec<u8>> {
         self.committed
             .values()
-            .filter(|e| !e.is_noop())
+            .filter(|e| !e.is_noop() && !is_config_command(&e.command))
             .map(|e| e.command.clone())
             .collect()
     }
@@ -1418,6 +1505,8 @@ mod tests {
             leader_id: 1,
             last_included_index: 3,
             last_included_term: last_term,
+
+            membership: None,
             data: encode_snapshot(&entries),
         };
         assert!(w.check_incoming_snapshot(2, &req).is_none());
@@ -1439,6 +1528,8 @@ mod tests {
             leader_id: 1,
             last_included_index: 3,
             last_included_term: 1,
+
+            membership: None,
             data: vec![1, 2, 3],
         };
         assert!(w.check_incoming_snapshot(2, &garbage).is_none());
@@ -1448,6 +1539,8 @@ mod tests {
         let lying = InstallSnapshotRequest {
             last_included_index: 5,
             last_included_term: entries.last().unwrap().term,
+
+            membership: None,
             data: encode_snapshot(&entries),
             ..garbage
         };

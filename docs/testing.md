@@ -13,6 +13,7 @@
 | Key canary | Only the right key verifies; wrong lengths and tampering do not panic |
 | Key changes | A rotation adds a term, new writes use it, older values still read; a full rekey keeps every value readable and the leader on the new key; wrong current shares, new shares that do not match the new canary, and a rekey to the same key change nothing; refused while v1/v2 values remain; the `Rekey` command applies only when keyring and canary both match, seals the node, and finishes when replayed after a crash between its two writes |
 | Raft state machine | Vote rules, log rules, commit only by current-term replicas (Figure 8), one-step back-off per rejection, reordered/duplicated/stale replies |
+| Raft membership | Joint configurations need both majorities for votes and commits; a follower uses a configuration as soon as it has it and drops it if the entry is overwritten; a leader that removes itself steps down only when the final configuration commits; unsafe or invalid changes are refused; removed nodes keep getting the log until they hold their removal; the configuration survives compaction, `InstallSnapshot`, restarts and the old snapshot file format; an actor cluster adds a joining node and then removes its leader without losing a write |
 | Raft actor | Real multi-node clusters over a network that can be cut: ordering, catch-up, a deposed leader's write never applied, a leader cut off from the majority gets no read index, fail-stop on disk failure, restart of the **whole cluster** loses nothing, a restarted node cannot vote twice |
 | Persistence | CRC-checked WAL, torn-tail recovery, a damaged vote file is refused rather than read as zero |
 | Authorization | Every role against every route group; an identity with no role; denials audited once; the original `/raft/*` hole |
@@ -29,19 +30,19 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-crypto` | 36 + 8 property |
 | `sentinel-storage` | 14 |
 | `sentinel-audit` | 27 + 5 |
-| `sentinel-consensus` | 147 |
+| `sentinel-consensus` | 162 |
 | `sentinel-hardware` | 5 |
 | `sentinel-anomaly` | 18 |
 | `sentinel-node` | 188 |
-| `sentinel-sim` | 26 + 8 + 7 + 8 |
+| `sentinel-sim` | 26 + 8 + 4 + 7 + 8 |
 | `sentinel-cli` | 49 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 548 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 567 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
-`sentinel-sim` drives the **same `RaftState`** as the production actor on a discrete-event scheduler with virtual time. It adds replication, node **crashes with restart from persisted state**, message **loss, duplication and reordering**, and checks four Raft properties after every step: election safety, log matching, state machine safety, and leader completeness. 200 random fault schedules run in the suite, each followed by a recovery phase that must converge and commit a fresh command; identical seeds reproduce identical histories.
+`sentinel-sim` drives the **same `RaftState`** as the production actor on a discrete-event scheduler with virtual time. It adds replication, node **crashes with restart from persisted state**, message **loss, duplication and reordering**, and checks four Raft properties after every step: election safety, log matching, state machine safety, and leader completeness. 200 random fault schedules run in the suite, each followed by a recovery phase that must converge and commit a fresh command; identical seeds reproduce identical histories. Since phase 42a the cluster's membership can change during a run too: 100 more random histories add and remove nodes (the leader included) while the faults go on ([§5.11](concepts.md#511-deterministic-simulation-testing)).
 
 The checkers are themselves tested: each has a test that deliberately corrupts a node and requires the checker to fail.
 
