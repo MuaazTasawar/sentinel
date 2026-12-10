@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::handlers::unseal::UnsealState;
 use crate::middleware::authz::Policy;
-use crate::transport::SealForwarder;
+use crate::transport::{PeerDirectory, SealForwarder};
 
 /// Everything a request handler needs. Cloning this is cheap: every
 /// field is already an `Arc` or a handle backed by a channel, so
@@ -49,6 +49,9 @@ pub struct AppState {
     pub metrics: Arc<crate::metrics::Metrics>,
     /// How this node asks the leader to seal the cluster when it cannot do so itself.
     pub seal_forwarder: Arc<dyn SealForwarder>,
+    /// Where this node can reach the others; `POST /sys/members` records a
+    /// new node's address here.
+    pub peers: Arc<dyn PeerDirectory>,
     /// Development only: let the first unseal of an empty vault define the key
     /// canary (trust on first use). Production nodes are provisioned instead.
     pub allow_canary_bootstrap: bool,
@@ -197,6 +200,7 @@ pub mod test_support {
             policy: Arc::new(Policy::allow_any()),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             seal_forwarder: Arc::new(crate::transport::NoForwarder),
+            peers: Arc::new(crate::transport::NoForwarder),
             allow_canary_bootstrap: true,
             allow_legacy_envelopes: true,
             linearizable_reads: false,

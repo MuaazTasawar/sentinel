@@ -87,6 +87,10 @@ impl From<sentinel_consensus::ConsensusError> for AppError {
             C::CommitTimeout => AppError::CommitTimeout,
             C::LeadershipLost => AppError::LeadershipLost,
             C::ReadTimeout => AppError::ReadTimeout,
+            C::MembershipChangeInProgress => AppError::Conflict(
+                "a membership change is already in progress; retry once it completes".into(),
+            ),
+            C::InvalidMembership(why) => AppError::BadRequest(why),
             other => AppError::Internal(other.into()),
         }
     }

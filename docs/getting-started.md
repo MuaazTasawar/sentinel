@@ -106,6 +106,16 @@ peer_cns = ["node1", "node2", "node3"]
 
 Start all three; they elect a leader. **Unseal every node** (the key lives only in memory), write through the leader, read from any node. A write sent to a follower returns `421`.
 
+**Adding or removing a node later** ([§5.6](concepts.md#56-raft-consensus)): give the new node `join = true`, the existing nodes in `peers`, and a certificate the others already accept (`peer_cns`). Start it, then on the leader:
+
+```bash
+$CLI members add --id 4 --addr https://host4:8443 --node https://host1:8443 --cert pki/admin.crt --key pki/admin.key --ca pki/ca.crt
+$CLI members list   --node https://host1:8443 ...   # voters 1, 2, 3, 4
+$CLI members remove --id 1 --node https://host1:8443 ...   # the leader may remove itself; another takes over
+```
+
+Unseal the new node too. The other nodes learn its address from the cluster configuration; nothing else needs a restart.
+
 **Or in containers:** `deploy/docker/` holds a Dockerfile for the node and the CLI and a Compose file for three nodes on one Docker network. `scripts/docker-cluster-test.sh --keep` builds the image, provisions a vault inside Docker, starts and unseals the nodes, runs the fault scenarios ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)) and leaves the cluster running (`docker compose -f deploy/docker/compose.yml down -v` removes it). The image includes `tc` and `iptables` for those tests; a production image would leave them out.
 
 ### 10.7 Check the audit log

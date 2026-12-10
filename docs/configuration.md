@@ -23,6 +23,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `writer_cns`, `reader_cns` | `[]` | Identities allowed to write/delete+read, or read only (at least one of the two required) |
 | `monitor_cns` | `[]` | Monitoring identities: `/healthz`, `/readyz` and `/metrics` only. They cannot read secrets or the dashboard (which shows audit events). A node certificate cannot also be a monitor |
 | `revoked_serials` | `[]` | Certificate serial numbers (hex) refused after the handshake |
+| `join` | `false` | Start as a node joining a running cluster: no vote, no election, until an admin adds it with `sentinel-cli members add` on the leader ([§5.6](concepts.md#56-raft-consensus)). List the existing nodes in `peers`. Once the configuration has reached the node it no longer matters |
 | `linearizable_reads` | `false` | Make every secret read and listing linearizable ([§5.6](concepts.md#56-raft-consensus)): served by the leader only, after a heartbeat round to a majority. A request can still choose with `?consistent=true\|false` |
 | `allow_cn_identities` | `true` | Whether role entries may match by Common Name (`name`, `cn:name`). Off: every entry must be `uri:` or `sha256:` ([§5.8](concepts.md#58-mutual-tls-mtls)) |
 | `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |

@@ -89,6 +89,11 @@ pub struct RaftState {
     /// them until they have, so that they learn they are out and stop
     /// standing for election.
     retiring: BTreeSet<u64>,
+    /// Leader-only: nodes that are not in the configuration but get the log
+    /// anyway, so that a node about to be added is caught up before it
+    /// votes (Raft paper, section 6). Not replicated: a new leader starts
+    /// with none.
+    learners: BTreeSet<u64>,
 }
 
 impl RaftState {
@@ -109,6 +114,7 @@ impl RaftState {
             base_membership: Self::solo(node_id),
             base_from_snapshot: false,
             retiring: BTreeSet::new(),
+            learners: BTreeSet::new(),
         }
     }
 
@@ -198,6 +204,7 @@ impl RaftState {
         let mut ids = self.membership.all_ids();
         if self.role == Role::Leader {
             ids.extend(self.retiring.iter().copied());
+            ids.extend(self.learners.iter().copied());
         }
         ids.remove(&self.node_id);
         ids.into_iter().collect()
@@ -244,8 +251,10 @@ impl RaftState {
             self.retiring.extend(before.difference(&after).copied());
             let me = self.node_id;
             self.retiring.retain(|id| !after.contains(id) && *id != me);
+            self.learners.retain(|id| !after.contains(id));
         } else {
             self.retiring.clear();
+            self.learners.clear();
         }
         self.membership = membership;
         self.membership_at = at;
@@ -284,6 +293,34 @@ impl RaftState {
             for p in &done {
                 self.retiring.remove(p);
             }
+            self.sync_progress();
+        }
+    }
+
+    /// Leader-only: starts replicating the log to `node`, which is not a
+    /// voter, so it can catch up before a membership change adds it. Its
+    /// progress is then visible through
+    /// [`replication_progress`](Self::replication_progress). A node that
+    /// already votes needs nothing and is accepted as is.
+    pub fn add_learner(&mut self, node: u64) -> Result<(), ConsensusError> {
+        if self.role != Role::Leader {
+            return Err(ConsensusError::NotLeader);
+        }
+        if node == 0 || node == self.node_id {
+            return Err(ConsensusError::InvalidMembership(format!(
+                "node {node} cannot be added as a learner"
+            )));
+        }
+        if !self.membership.is_voter(node) && self.learners.insert(node) {
+            self.sync_progress();
+        }
+        Ok(())
+    }
+
+    /// Leader-only: stops replicating to a learner (nothing happens for a
+    /// node that is not one).
+    pub fn remove_learner(&mut self, node: u64) {
+        if self.learners.remove(&node) {
             self.sync_progress();
         }
     }
@@ -341,6 +378,7 @@ impl RaftState {
             );
             self.role = Role::Follower;
             self.retiring.clear();
+            self.learners.clear();
         }
         false
     }
@@ -434,6 +472,7 @@ impl RaftState {
         self.votes_received.clear();
         self.votes_received.insert(self.node_id);
         self.retiring.clear();
+        self.learners.clear();
 
         RequestVoteRequest {
             term: self.current_term,
@@ -482,6 +521,7 @@ impl RaftState {
     pub fn on_elected(&mut self) {
         debug_assert_eq!(self.role, Role::Leader);
         self.retiring.clear();
+        self.learners.clear();
         self.next_index.clear();
         self.match_index.clear();
         self.sync_progress();
@@ -2081,5 +2121,44 @@ mod tests {
         let mut back = RaftState::restore(1, persisted).unwrap();
         back.set_bootstrap_membership(Membership::from_ids([1, 2, 3]).unwrap());
         assert_eq!(back.membership(), &want);
+    }
+
+    #[test]
+    fn a_learner_gets_the_log_but_never_counts_toward_a_quorum() {
+        let mut s = settled_leader();
+        assert!(matches!(
+            RaftState::new(9).add_learner(4),
+            Err(ConsensusError::NotLeader)
+        ));
+        assert!(s.add_learner(1).is_err(), "not itself");
+        s.add_learner(2).unwrap();
+        assert_eq!(s.peers(), vec![2, 3], "a voter is not also a learner");
+
+        s.add_learner(4).unwrap();
+        assert_eq!(s.peers(), vec![2, 3, 4]);
+        assert_eq!(s.replication_progress(4), Some((s.log.last_index() + 1, 0)));
+        let i = s.append_as_leader(b"w".to_vec()).unwrap();
+        ack_upto(&mut s, &[4], i);
+        assert!(
+            s.commit_index < i,
+            "a learner's copy does not commit anything"
+        );
+        assert_eq!(s.replication_progress(4).unwrap().1, i);
+        ack_upto(&mut s, &[3], i);
+        assert_eq!(s.commit_index, i);
+
+        // Promoted by a change: it is a voter now, no longer a learner.
+        let joint_at = s.propose_membership(members(&[1, 2, 3, 4])).unwrap();
+        ack_upto(&mut s, &[2, 3, 4], joint_at + 1);
+        assert_eq!(s.membership(), &Membership::from_ids([1, 2, 3, 4]).unwrap());
+        assert_eq!(s.peers(), vec![2, 3, 4]);
+
+        // Learners are leader-local and forgotten by a new term.
+        s.add_learner(7).unwrap();
+        s.remove_learner(7);
+        assert!(!s.peers().contains(&7));
+        s.add_learner(7).unwrap();
+        s.become_candidate();
+        assert!(!s.peers().contains(&7));
     }
 }

@@ -23,6 +23,8 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | `POST /sys/unseal` | admin | Body `{"holder_id": "...", "share": "<hex>"}`; `{"status":"pending",...}` until the threshold, then `{"status":"unsealed"}` |
 | `DELETE /sys/unseal` | admin | Discard a half-finished unseal session |
 | `POST /sys/seal` | admin | Seal this node now |
+| `GET /sys/members` | admin | The configuration in force on this node: `{node_id, role, term, voters: [{id, addr}], joint_old, index, committed}`. `joint_old` is non-null during a change ([§5.6](concepts.md#56-raft-consensus)) |
+| `POST /sys/members` | admin | Body `{"action":"add","id":N,"addr":"https://host:port"}` or `{"action":"remove","id":N}`. An add catches the node up first (up to 60 s), then changes the voters by joint consensus; both answer `{index, voters}` once the final configuration has committed. `409` while another change is under way, for an existing voter, or if the node did not catch up; `404` to remove a node that is not a voter; `400` for an invalid address, id 0 or the only voter; `421` on a follower; `422` for an unknown action |
 | `POST /sys/rotate` | admin | Add a new active term to the keyring ([§5.1](concepts.md#51-envelope-encryption)). Returns `{active_term, terms}`. `409` if the keyring changed meanwhile; leader only |
 | `POST /sys/rekey` | admin | Start a rekey: body `{"canary": "<hex of the new canary.bin>"}`. `201 {"status":"started","threshold":K}`; `409` if one is in progress or v1/v2 values remain; leader only |
 | `POST /sys/rekey/share` | admin | Body `{"holder_id", "share": "<hex>", "key": "current"\|"new"}`. `{"status":"collecting","current":n,"new":m,...}` until both quorums are in, then `{"status":"rekeyed"}` |
