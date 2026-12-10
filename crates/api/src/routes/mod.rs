@@ -3,7 +3,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 
-use crate::handlers::{cluster, dashboard, keys, ops, raft, rewrap, secrets, unseal};
+use crate::handlers::{cluster, dashboard, keys, members, ops, raft, rewrap, secrets, unseal};
 use crate::middleware::authz::{
     require_admin, require_cluster_rpc, require_observe, require_read, require_view, require_write,
 };
@@ -51,6 +51,11 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(keys::cancel_rekey),
         )
         .route("/sys/rekey/share", post(keys::submit_rekey_share))
+        // Cluster membership: list, add a node, remove a node.
+        .route(
+            "/sys/members",
+            get(members::list_members).post(members::change_members),
+        )
         .route_layer(from_fn_with_state(state.clone(), require_admin));
 
     // Health, readiness and metrics: monitors and admins. Deliberately a
@@ -258,6 +263,8 @@ mod tests {
             (Method::GET, "/sys/rekey"),
             (Method::DELETE, "/sys/rekey"),
             (Method::POST, "/sys/rekey/share"),
+            (Method::GET, "/sys/members"),
+            (Method::POST, "/sys/members"),
             (Method::POST, "/raft/vote"),
             (Method::POST, "/raft/append-entries"),
             (Method::POST, "/raft/install-snapshot"),
@@ -588,6 +595,76 @@ mod tests {
             call(&state, Some("root"), Method::POST, "/sys/rotate", "").await,
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn only_admins_may_see_or_change_the_membership() {
+        let (mut state, _dir) = unsealed_state().await;
+        state.policy = Arc::new(real_policy());
+        let remove = r#"{"action":"remove","id":1}"#;
+        for who in ["app-w", "app-r", "node2", "watcher", "stranger"] {
+            for (method, body) in [(Method::GET, ""), (Method::POST, remove)] {
+                assert_eq!(
+                    call(&state, Some(who), method.clone(), "/sys/members", body).await,
+                    StatusCode::FORBIDDEN,
+                    "{who} {method}"
+                );
+            }
+        }
+        let (status, body) = call_body(&state, Some("root"), Method::GET, "/sys/members", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["role"], "leader");
+        assert_eq!(v["voters"][0]["id"], 1);
+        assert_eq!(v["committed"], true);
+        assert!(v["joint_old"].is_null());
+    }
+
+    #[tokio::test]
+    async fn membership_changes_that_cannot_be_right_are_refused_before_anything_happens() {
+        let (state, _dir) = unsealed_state().await;
+        let leader = state.raft.node_id();
+        for (body, want) in [
+            // The only voter cannot be removed; an unknown node is not found.
+            (
+                format!(r#"{{"action":"remove","id":{leader}}}"#),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"action":"remove","id":42}"#.to_string(),
+                StatusCode::NOT_FOUND,
+            ),
+            // Already a voter; reserved id; an address that is not a base https URL.
+            (
+                format!(r#"{{"action":"add","id":{leader},"addr":"https://h:1"}}"#),
+                StatusCode::CONFLICT,
+            ),
+            (
+                r#"{"action":"add","id":0,"addr":"https://h:1"}"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"action":"add","id":4,"addr":"http://h:1"}"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"action":"add","id":4,"addr":"https://h:1/x"}"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            // Not a request at all.
+            (
+                r#"{"action":"promote","id":4}"#.to_string(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            assert_eq!(
+                call(&state, Some("tester"), Method::POST, "/sys/members", &body).await,
+                want,
+                "{body}"
+            );
+        }
+        let status = state.raft.membership().await.unwrap();
+        assert_eq!(status.membership.voters.len(), 1, "nothing changed");
     }
 
     #[tokio::test]

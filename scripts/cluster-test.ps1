@@ -15,6 +15,9 @@
     chaos    timed run of writes with random kills and pauses, then a cold restart of all three nodes and a
              check that every acknowledged write is on every node
     all      all of the above in this order (default)
+    members  not part of 'all': starts a fourth node with join = true, adds it with `sentinel-cli members add`
+             (the leader catches it up by snapshot first), checks it serves every value, then removes the leader
+             with `sentinel-cli members remove` and checks a new leader takes over and the removed node stays out
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
              (-BinDir target\release) for numbers worth quoting.
@@ -27,7 +30,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'restart', 'pause', 'chaos', 'all', 'bench')]
+    [ValidateSet('smoke', 'restart', 'pause', 'chaos', 'all', 'bench', 'members')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -282,7 +285,7 @@ function Initialize-Environment {
     }
     if ($script:OpenSslPath -eq '') { throw 'openssl not found: pass -OpenSsl <path to openssl.exe>' }
 
-    foreach ($i in 1..$script:N) {
+    foreach ($i in 1..$script:AllN) {
         $port = $BasePort + $i - 1
         $l = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $port)
         try { $l.Start(); $l.Stop() } catch { throw "port $port is already in use: pass -BasePort <free port>" }
@@ -295,7 +298,7 @@ function Initialize-Environment {
 
     $r = Invoke-Native $script:Cli @('pki', 'ca', '--out', 'ca') -Cwd $script:Run
     if ($r.Code -ne 0) { throw ('pki ca failed: ' + $r.Out + $r.Err) }
-    foreach ($i in 1..3) {
+    foreach ($i in 1..[math]::Max(3, $script:AllN)) {
         $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', 'ca', '--out', 'pki', '--cn', "node$i", '--kind', 'node', '--san', 'localhost', '--san', '127.0.0.1') -Cwd $script:Run
         if ($r.Code -ne 0) { throw ("pki issue node$i failed: " + $r.Out + $r.Err) }
     }
@@ -318,10 +321,14 @@ function Initialize-Environment {
     $r = Invoke-Native $script:Cli @('init', '--holder', 'alice', '--holder', 'bob', '--holder', 'carol', '--threshold', '2', '--out', 'vault', '--format', 'plain') -Cwd $script:Run
     if ($r.Code -ne 0) { throw ('init failed: ' + $r.Out + $r.Err) }
 
-    foreach ($i in 1..$script:N) {
+    # Every node accepts node1..node4 as peers when a fourth node will join, so none needs a restart for it.
+    $peerCns = @()
+    foreach ($j in 1..[math]::Max(3, $script:AllN)) { $peerCns += "'node$j'" }
+    foreach ($i in 1..$script:AllN) {
         $dir = P $script:Run "node$i"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $peers = @()
+        # A joining node lists the existing nodes; they learn its address when it is added.
         foreach ($j in 1..$script:N) { if ($j -ne $i) { $peers += ("'{0}=https://127.0.0.1:{1}'" -f $j, ($BasePort + $j - 1)) } }
         $toml = @(
             "node_id = $i",
@@ -336,9 +343,10 @@ function Initialize-Environment {
             "writer_cns = ['app-writer']",
             "reader_cns = ['app-reader']",
             ('peers = [' + ($peers -join ', ') + ']'),
-            "peer_cns = ['node1', 'node2', 'node3']",
+            ('peer_cns = [' + ($peerCns -join ', ') + ']'),
             ('snapshot_threshold = {0}' -f $script:SnapshotThreshold),
-            'anomaly_min_burst = 100000'
+            'anomaly_min_burst = 100000',
+            ('join = {0}' -f $(if ($i -gt $script:N) { 'true' } else { 'false' }))
         ) -join "`n"
         Write-Utf8NoBom (P $dir '.env.toml') ($toml + "`n")
         $script:Nodes[$i] = @{
@@ -962,10 +970,107 @@ function Scenario-Bench {
     Log ('numbers saved to ' + (P $script:Run 'bench.json'))
 }
 
+# The configuration as one node reports it: voter ids (sorted), committed, joint, role; $null when it cannot be read.
+function Get-Members([int]$i) {
+    $r = Invoke-Sentinel $i 'GET' '/sys/members' 'alice-admin' $null 'application/json' 3000
+    if ($r.Status -ne 200) { return $null }
+    $b = $r.Body | ConvertFrom-Json
+    $ids = @()
+    foreach ($m in @($b.voters)) { $ids += [int]$m.id }
+    return @{ Ids = (($ids | Sort-Object) -join ','); Committed = [bool]$b.committed; Joint = ($null -ne $b.joint_old); Role = [string]$b.role }
+}
+
+function Invoke-Members([int]$Node, [string[]]$More) {
+    $a = @('members') + $More[0] + @('--node', ('https://127.0.0.1:{0}' -f $script:Nodes[$Node].Port),
+        '--cert', (P $script:PkiDir 'alice-admin.crt'), '--key', (P $script:PkiDir 'alice-admin.key'),
+        '--ca', (P $script:PkiDir 'ca.crt')) + $More[1..($More.Count - 1)]
+    $r = Invoke-Native $script:Cli $a $null '' 180
+    Log ('sentinel-cli members {0} against node {1}: exit {2}: {3}' -f ($More -join ' '), $Node, $r.Code, (($r.Out + ' ' + $r.Err).Trim()))
+    return $r
+}
+
+function Scenario-Members {
+    Section 'members: add a fourth node while the cluster runs, then remove the leader'
+    Ensure-ClusterReady
+    $leader = Wait-ForLeader
+    $exp = @{}
+    foreach ($k in 1..25) {
+        $key = 'mem-{0}' -f $k; $val = 'mem-value-{0}-{1}' -f $k, ([guid]::NewGuid().ToString('N'))
+        if (Put-SecretRetry $key $val) { $exp[$key] = $val }
+    }
+    Check '25 writes before the change acknowledged' ($exp.Count -eq 25)
+    Check 'the log was trimmed, so the new node can only be caught up by a snapshot' (Wait-Until { Test-LogTrimmedPast 1 } 20)
+
+    Start-Node 4
+    if (-not (Wait-Until { $null -ne (Get-NodeStatus 4) } 30)) { throw "node 4 does not answer on port $($script:Nodes[4].Port)" }
+    Start-Sleep -Seconds 2
+    $m4 = Get-Members 4
+    $s4 = Get-NodeStatus 4
+    Check 'a joining node waits without a vote: no voters known, not a leader, term 0' (($null -ne $m4) -and ($m4.Ids -eq '') -and ($null -ne $s4) -and ($s4.role -ne 'Leader') -and ($s4.term -eq 0)) ('members {0}, status {1}' -f ($m4 | ConvertTo-Json -Compress), ($s4 | ConvertTo-Json -Compress))
+
+    $leader = Wait-ForLeader
+    $r = Invoke-Members $leader @('add', '--id', '4', '--addr', ('https://127.0.0.1:{0}' -f $script:Nodes[4].Port))
+    Check '`sentinel-cli members add` on the leader succeeds' ($r.Code -eq 0) (($r.Out + $r.Err).Trim())
+    $leader = Wait-ForLeader
+    $ml = Get-Members $leader
+    Check 'the leader reports voters 1,2,3,4, committed, not joint' (($null -ne $ml) -and ($ml.Ids -eq '1,2,3,4') -and $ml.Committed -and (-not $ml.Joint)) ($ml | ConvertTo-Json -Compress)
+    $all4 = Wait-Until { $ok = $true; foreach ($i in 1..4) { $m = Get-Members $i; if (($null -eq $m) -or ($m.Ids -ne '1,2,3,4')) { $ok = $false } }; $ok } 15
+    Check 'every node, the new one included, has the new configuration' $all4
+
+    if (-not (Unseal-Node 4)) { throw 'could not unseal node 4' }
+    $t = Test-NodeHasKeys 4 $exp
+    Check 'the new node serves every value written before it joined (from the snapshot)' $t.Ok $t.Sample
+    $after = @{}
+    foreach ($k in 1..5) {
+        $key = 'mem-after-{0}' -f $k; $val = 'after-{0}' -f ([guid]::NewGuid().ToString('N'))
+        if (Put-SecretRetry $key $val) { $after[$key] = $val }
+    }
+    $t = Test-NodeHasKeys 4 $after
+    Check 'writes after the change reach the new node' (($after.Count -eq 5) -and $t.Ok) $t.Sample
+
+    $again = Invoke-Members (Wait-ForLeader) @('add', '--id', '4', '--addr', ('https://127.0.0.1:{0}' -f $script:Nodes[4].Port))
+    Check 'adding a node that is already a voter is refused' (($again.Code -ne 0) -and (($again.Out + $again.Err) -match 'already a voter'))
+
+    $old = Wait-ForLeader
+    $r = Invoke-Members $old @('remove', '--id', [string]$old)
+    Check ('`sentinel-cli members remove` of the leader (node {0}) succeeds' -f $old) ($r.Code -eq 0) (($r.Out + $r.Err).Trim())
+    $newLeader = 0
+    $moved = Wait-Until { $l = Find-Leader; $script:nl = $l; (($l -ne 0) -and ($l -ne $old)) } 30
+    if ($moved) { $newLeader = $script:nl }
+    Check 'another node takes over as leader' $moved ('new leader: node {0}' -f $newLeader)
+    $want = ((@(1, 2, 3, 4) | Where-Object { $_ -ne $old }) -join ',')
+    $mn = $null
+    if ($newLeader -ne 0) { $mn = Get-Members $newLeader }
+    Check ('the new leader reports voters {0}, committed' -f $want) (($null -ne $mn) -and ($mn.Ids -eq $want) -and $mn.Committed) ($mn | ConvertTo-Json -Compress)
+
+    $more = @{}
+    foreach ($k in 1..5) {
+        $key = 'mem-three-{0}' -f $k; $val = 'three-{0}' -f ([guid]::NewGuid().ToString('N'))
+        if (Put-SecretRetry $key $val) { $more[$key] = $val }
+    }
+    $ok = ($more.Count -eq 5)
+    foreach ($i in 1..4) {
+        if ($i -eq $old) { continue }
+        $t = Test-NodeHasKeys $i $more
+        if (-not $t.Ok) { $ok = $false }
+    }
+    Check 'the three remaining nodes accept and serve writes' $ok
+    Start-Sleep -Seconds 5
+    $so = Get-NodeStatus $old
+    Check 'the removed node is still running but never leads again' (($null -ne $so) -and ($so.role -ne 'Leader') -and ((Find-Leader) -ne $old)) ($so | ConvertTo-Json -Compress)
+
+    $auditText = ''
+    foreach ($i in 1..4) { if (Test-Path -LiteralPath $script:Nodes[$i].Audit) { $auditText += Read-SharedText $script:Nodes[$i].Audit } }
+    Check 'the audit logs record both changes and who asked for them' (($auditText -match 'membership changed \(add node 4') -and ($auditText -match ('membership changed \(remove node {0}' -f $old)) -and ($auditText -match 'requested by alice-admin'))
+}
+
 # ---------------------------------------------------------------- main
 $script:SeedValue = $Seed
 if (($NodeCount -ne 3) -and ($Scenario -ne 'bench')) { throw '-NodeCount 1 is only for -Scenario bench; the other scenarios need three nodes' }
 $script:N = $NodeCount
+# Nodes with a config: the members scenario prepares a fourth one that starts with join = true.
+$script:AllN = $NodeCount
+if ($Scenario -eq 'members') { $script:AllN = 4 }
 # The other scenarios want snapshots to happen constantly; a benchmark wants the default behaviour of a real node.
 $script:SnapshotThreshold = 10
 if ($Scenario -eq 'bench') { $script:SnapshotThreshold = 10000 }
@@ -1008,6 +1113,7 @@ try {
                 'pause'   { Scenario-Pause }
                 'chaos'   { Scenario-Chaos }
                 'bench'   { Scenario-Bench }
+                'members' { Scenario-Members }
             }
         } catch {
             Check "scenario $s ran to the end" $false $_.Exception.Message
@@ -1015,14 +1121,14 @@ try {
     }
 
     Section 'final checks'
-    foreach ($i in 1..$script:N) {
+    foreach ($i in ($script:Nodes.Keys | Sort-Object)) {
         if (Test-Alive $i) {
             $a = Test-AuditChain $i
             Check "node $i audit hash chain verifies" $a.Ok $a.Note
         }
     }
     $panics = 0
-    foreach ($i in 1..$script:N) { if ((Get-NodeLogText $i) -match 'panicked at') { $panics++ } }
+    foreach ($i in ($script:Nodes.Keys | Sort-Object)) { if ((Get-NodeLogText $i) -match 'panicked at') { $panics++ } }
     Check 'no node logged a panic' ($panics -eq 0)
 } catch {
     Log ('ABORTED: ' + $_.Exception.Message) 'Red'

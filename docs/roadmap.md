@@ -26,7 +26,7 @@
 - [ ] Forward consistent reads (and writes) from a follower to the leader.
 - [ ] Replicate or merge audit logs; periodic external tip anchoring.
 - [x] Dynamic membership in the consensus library: joint consensus, configurations in the log and in snapshots, joining nodes that wait, a leader that removes itself, simulator histories with membership changes under faults (phase 42a, [§5.6](concepts.md#56-raft-consensus)).
-- [ ] Dynamic membership in the node: `POST /sys/members`, `sentinel-cli members`, catching a new node up before it votes, real-process scenarios (phase 42b).
+- [x] Dynamic membership in the node: `POST /sys/members`, `sentinel-cli members`, `join = true`, catching a new node up as a non-voting learner before it votes, peer addresses learned at run time, a real-process scenario (phase 42b, [§5.6](concepts.md#56-raft-consensus)).
 - [ ] CRL/OCSP or short-lived certificates instead of a restart-time deny-list.
 - [ ] Auto-unseal options (KMS) for restarts, with their own threat model.
 - [x] Packaged releases: a tag builds Linux, Windows and macOS binaries with checksums (phase 38).

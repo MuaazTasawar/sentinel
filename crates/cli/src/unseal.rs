@@ -212,6 +212,27 @@ impl NodeClient {
         expect_ok(status, &body, "the cancellation").map(|_| ())
     }
 
+    /// `GET /sys/members`.
+    pub fn members(&self) -> anyhow::Result<Value> {
+        let (status, body) = self.send(reqwest::Method::GET, "/sys/members", None)?;
+        expect_ok(status, &body, "the membership request")
+    }
+
+    /// `POST /sys/members`. Adding a node can take a minute while the leader
+    /// catches it up, so this request gets a longer allowance.
+    pub fn change_members(&self, request: Value) -> anyhow::Result<Value> {
+        let resp = self
+            .http
+            .post(format!("{}/sys/members", self.base))
+            .timeout(Duration::from_secs(120))
+            .json(&request)
+            .send()
+            .context("could not reach the node")?;
+        let status = resp.status().as_u16();
+        let body = resp.json().unwrap_or(Value::Null);
+        expect_ok(status, &body, "the membership change")
+    }
+
     pub fn reset_session(&self) -> anyhow::Result<()> {
         let resp = self
             .http
@@ -242,6 +263,56 @@ pub fn expect_ok(status: u16, body: &Value, what: &str) -> anyhow::Result<Value>
         bail!("this node is not the leader; run this against the leader ({why})")
     }
     bail!("node refused {what}: HTTP {status}: {why}")
+}
+
+/// `1, 2, 4` from a `[{"id": 1, ...}, ...]` list.
+pub fn voter_ids(list: &Value) -> String {
+    list.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m["id"].as_u64())
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+/// The `members list` report.
+pub fn members_text(body: &Value) -> String {
+    let mut out = format!(
+        "node {} ({}, term {}); configuration at log index {}, {}\n",
+        body["node_id"],
+        body["role"].as_str().unwrap_or("?"),
+        body["term"],
+        body["index"],
+        if body["committed"].as_bool() == Some(true) {
+            "committed"
+        } else {
+            "not yet committed"
+        }
+    );
+    let list = |v: &Value, out: &mut String| {
+        for m in v.as_array().into_iter().flatten() {
+            let addr = m["addr"].as_str().unwrap_or("");
+            out.push_str(&format!(
+                "  {:>4}  {}\n",
+                m["id"],
+                if addr.is_empty() {
+                    "(address from config)"
+                } else {
+                    addr
+                }
+            ));
+        }
+    };
+    out.push_str("voters:\n");
+    list(&body["voters"], &mut out);
+    if !body["joint_old"].is_null() {
+        out.push_str("changing from (joint consensus; both sets must agree):\n");
+        list(&body["joint_old"], &mut out);
+    }
+    out
 }
 
 /// One line for the operator about where a rekey stands.
@@ -330,6 +401,30 @@ pub fn run(client: &NodeClient, encrypted_shares: &[(String, Vec<u8>)]) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_members_report_names_every_voter_and_a_change_in_progress() {
+        let body = json!({
+            "node_id": 1, "role": "leader", "term": 3, "index": 9, "committed": true,
+            "voters": [{"id": 1, "addr": ""}, {"id": 4, "addr": "https://n4:8443"}],
+            "joint_old": null
+        });
+        let text = members_text(&body);
+        assert!(text.contains("node 1 (leader, term 3)"), "{text}");
+        assert!(text.contains("committed"));
+        assert!(text.contains("https://n4:8443"));
+        assert!(!text.contains("changing from"));
+        assert_eq!(voter_ids(&body["voters"]), "1, 4");
+
+        let joint = json!({
+            "node_id": 2, "role": "follower", "term": 3, "index": 10, "committed": false,
+            "voters": [{"id": 1, "addr": ""}],
+            "joint_old": [{"id": 1, "addr": ""}, {"id": 2, "addr": ""}]
+        });
+        let text = members_text(&joint);
+        assert!(text.contains("not yet committed"));
+        assert!(text.contains("changing from"));
+    }
 
     #[test]
     fn hex_encoding_is_lowercase_and_padded() {

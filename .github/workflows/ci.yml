@@ -179,6 +179,16 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -WorkDir "$PWD\cluster-out\ps7" -BasePort 18541
           exit $LASTEXITCODE
 
+      # Membership changes with real processes: a fourth node joins, the leader
+      # is removed. Its own cluster and port range, after the others.
+      - name: Membership scenario under PowerShell 7
+        id: members
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario members -WorkDir "$PWD\cluster-out\members" -BasePort 18641
+          exit $LASTEXITCODE
+
       # Only the text logs (harness and node output, audit logs); not the throw-away
       # test keys or the storage data.
       - name: Keep the logs

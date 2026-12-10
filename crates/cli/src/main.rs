@@ -155,6 +155,39 @@ enum Commands {
     /// Create or use a certificate authority for the cluster's mTLS.
     #[command(subcommand)]
     Pki(PkiCommand),
+    /// List the cluster's voters, or add or remove a node. Changes go to
+    /// the leader and wait until the new configuration has committed.
+    #[command(subcommand)]
+    Members(MembersCommand),
+}
+
+#[derive(Subcommand)]
+enum MembersCommand {
+    /// Show the configuration in force on this node.
+    List {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
+    /// Add a node that is already running with `join = true`. The leader
+    /// catches it up first (up to a minute), then makes it a voter.
+    Add {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// The new node's id.
+        #[arg(long)]
+        id: u64,
+        /// Its base URL, as the other nodes reach it (https://host:port).
+        #[arg(long)]
+        addr: String,
+    },
+    /// Remove a node (the leader too: it steps down once the change commits).
+    Remove {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// The id of the node to remove.
+        #[arg(long)]
+        id: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -438,6 +471,31 @@ fn main() -> anyhow::Result<()> {
         Commands::ResetUnseal { node } => {
             NodeClient::connect(&node)?.reset_session()?;
             outln!("unseal session reset");
+            Ok(())
+        }
+        Commands::Members(MembersCommand::List { node }) => {
+            let body = NodeClient::connect(&node)?.members()?;
+            outln!("{}", unseal::members_text(&body).trim_end());
+            Ok(())
+        }
+        Commands::Members(MembersCommand::Add { node, id, addr }) => {
+            let body = NodeClient::connect(&node)?
+                .change_members(serde_json::json!({ "action": "add", "id": id, "addr": addr }))?;
+            outln!(
+                "node {id} added (log index {}); voters: {}",
+                body["index"],
+                unseal::voter_ids(&body["voters"])
+            );
+            Ok(())
+        }
+        Commands::Members(MembersCommand::Remove { node, id }) => {
+            let body = NodeClient::connect(&node)?
+                .change_members(serde_json::json!({ "action": "remove", "id": id }))?;
+            outln!(
+                "node {id} removed (log index {}); voters: {}",
+                body["index"],
+                unseal::voter_ids(&body["voters"])
+            );
             Ok(())
         }
         Commands::Verify {

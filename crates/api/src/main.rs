@@ -151,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
     // node asks the leader to seal the cluster when it is not the leader.
     let peer_transport = Arc::new(HttpTransport::new(http_client, peer_addrs));
     let raft_transport: Arc<dyn sentinel_consensus::Transport> = peer_transport.clone();
+    let peer_directory: Arc<dyn transport::PeerDirectory> = peer_transport.clone();
     let seal_forwarder: Arc<dyn transport::SealForwarder> = peer_transport;
 
     // Raft's term, vote and log live on disk and are fsync'd before this node
@@ -164,15 +165,29 @@ async fn main() -> anyhow::Result<()> {
         election_timeout_ms = format!("{}-{}", election_timeout.min_ms, election_timeout.max_ms),
         "raft timing"
     );
-    let (raft, committed) = sentinel_consensus::spawn_raft_actor_persistent(
-        cfg.node_id,
-        peer_ids,
-        raft_transport,
-        heartbeat,
-        election_timeout,
-        Box::new(raft_store),
-    )?;
+    let (raft, committed) = if cfg.join {
+        tracing::info!(
+            "join = true: starting without a vote; add this node with `sentinel-cli members add` on the leader"
+        );
+        sentinel_consensus::spawn_raft_actor_joining(
+            cfg.node_id,
+            raft_transport,
+            heartbeat,
+            election_timeout,
+            Box::new(raft_store),
+        )?
+    } else {
+        sentinel_consensus::spawn_raft_actor_persistent(
+            cfg.node_id,
+            peer_ids,
+            raft_transport,
+            heartbeat,
+            election_timeout,
+            Box::new(raft_store),
+        )?
+    };
     tracing::info!(dir = %raft_dir.display(), "raft state loaded");
+    handlers::members::spawn_address_sync(raft.clone(), peer_directory.clone(), cfg.node_id);
 
     // The only code path that changes the secret store: committed log entries.
     let snapshot_policy = (cfg.snapshot_threshold > 0)
@@ -221,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
         policy: policy.clone(),
         metrics: Arc::new(metrics::Metrics::default()),
         seal_forwarder,
+        peers: peer_directory,
         allow_canary_bootstrap: cfg.allow_canary_bootstrap,
         allow_legacy_envelopes: cfg.allow_legacy_envelopes,
         linearizable_reads: cfg.linearizable_reads,

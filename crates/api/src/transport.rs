@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use sentinel_consensus::{
@@ -8,26 +8,75 @@ use sentinel_consensus::{
 };
 
 /// Sends Raft RPCs to peers over mTLS using the same client identity
-/// this node presents for everything else. Peer addresses are resolved
-/// once at construction from config (`node_id -> base URL`), not looked
-/// up dynamically, so a config error surfaces at startup rather than as
-/// a mysterious runtime failure the first time an election happens.
+/// this node presents for everything else. Peer addresses start from config
+/// (`node_id -> base URL`), checked at startup so a typo fails loudly. Since
+/// membership can change (phase 42b), more are learned while the node runs:
+/// from the cluster configuration, whose members carry their address, and
+/// from `POST /sys/members` on the leader (see [`PeerDirectory`]).
 pub struct HttpTransport {
     client: reqwest::Client,
-    peer_addrs: HashMap<u64, String>,
+    peer_addrs: RwLock<HashMap<u64, String>>,
 }
 
 impl HttpTransport {
     pub fn new(client: reqwest::Client, peer_addrs: HashMap<u64, String>) -> Self {
-        Self { client, peer_addrs }
+        Self {
+            client,
+            peer_addrs: RwLock::new(peer_addrs),
+        }
     }
 
-    fn base_url(&self, peer_id: u64) -> Result<&str, TransportError> {
+    fn base_url(&self, peer_id: u64) -> Result<String, TransportError> {
         self.peer_addrs
+            .read()
+            .unwrap()
             .get(&peer_id)
-            .map(|s| s.as_str())
+            .cloned()
             .ok_or(TransportError::Unreachable(peer_id))
     }
+}
+
+/// Where this node can reach other nodes, as far as it knows.
+pub trait PeerDirectory: Send + Sync {
+    /// Records (or replaces) the base URL of node `id`.
+    fn set_peer_addr(&self, id: u64, url: &str);
+    /// The base URL known for node `id`, if any.
+    fn peer_addr(&self, id: u64) -> Option<String>;
+}
+
+impl PeerDirectory for HttpTransport {
+    fn set_peer_addr(&self, id: u64, url: &str) {
+        let mut map = self.peer_addrs.write().unwrap();
+        if map.get(&id).map(String::as_str) != Some(url) {
+            tracing::info!(peer = id, url, "peer address recorded");
+            map.insert(id, url.to_string());
+        }
+    }
+
+    fn peer_addr(&self, id: u64) -> Option<String> {
+        self.peer_addrs.read().unwrap().get(&id).cloned()
+    }
+}
+
+/// Checks an address given for a node: an `https://` base URL with a host,
+/// no path, query, credentials or whitespace. Returns it without a trailing
+/// slash.
+pub fn check_peer_url(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("{url:?} must start with https://"))?;
+    if rest.is_empty()
+        || url.len() > 256
+        || rest
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return Err(format!(
+            "{url:?} must be a base URL such as https://10.0.0.4:8443 (no path, query or credentials)"
+        ));
+    }
+    Ok(url.to_string())
 }
 
 /// Asks the rest of the cluster to seal. Used when this node detects an
@@ -39,7 +88,7 @@ pub trait SealForwarder: Send + Sync {
     async fn forward_seal(&self, reason: &str) -> usize;
 }
 
-/// Test fixtures only: there is nobody to forward to. (A real single-node
+/// Test fixtures only: there is nobody to forward to, and no address book. (A real single-node
 /// deployment uses `HttpTransport` with no peers, which also forwards to nobody.)
 #[cfg(test)]
 pub struct NoForwarder;
@@ -52,11 +101,26 @@ impl SealForwarder for NoForwarder {
     }
 }
 
+#[cfg(test)]
+impl PeerDirectory for NoForwarder {
+    fn set_peer_addr(&self, _id: u64, _url: &str) {}
+    fn peer_addr(&self, _id: u64) -> Option<String> {
+        None
+    }
+}
+
 #[async_trait::async_trait]
 impl SealForwarder for HttpTransport {
     async fn forward_seal(&self, reason: &str) -> usize {
         let mut tasks = Vec::new();
-        for (&peer_id, base) in &self.peer_addrs {
+        let peers: Vec<(u64, String)> = self
+            .peer_addrs
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(&id, url)| (id, url.clone()))
+            .collect();
+        for (peer_id, base) in peers {
             let client = self.client.clone();
             let url = format!("{base}/raft/seal-request");
             let body = serde_json::json!({ "reason": reason });
@@ -223,6 +287,32 @@ mod tests {
             "both reachable peers were asked"
         );
         assert_eq!(&*reason.lock().unwrap(), "anomaly on node 1");
+    }
+
+    #[test]
+    fn addresses_can_be_learned_and_replaced_and_bad_ones_are_refused() {
+        let t = HttpTransport::new(reqwest::Client::new(), HashMap::new());
+        assert!(t.base_url(4).is_err());
+        t.set_peer_addr(4, "https://10.0.0.4:8443");
+        assert_eq!(t.base_url(4).unwrap(), "https://10.0.0.4:8443");
+        t.set_peer_addr(4, "https://node4:9000");
+        assert_eq!(t.peer_addr(4).as_deref(), Some("https://node4:9000"));
+
+        assert_eq!(
+            check_peer_url(" https://10.0.0.4:8443/ ").unwrap(),
+            "https://10.0.0.4:8443"
+        );
+        for bad in [
+            "http://10.0.0.4:8443",
+            "https://",
+            "10.0.0.4:8443",
+            "https://h/raft",
+            "https://user@h",
+            "https://h?x=1",
+            "https://h x",
+        ] {
+            assert!(check_peer_url(bad).is_err(), "{bad} must be refused");
+        }
     }
 
     #[tokio::test]

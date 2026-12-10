@@ -199,7 +199,44 @@ enum RaftMessage {
     /// has committed.
     ChangeMembership(Vec<Member>, CommitWaiter),
     MembershipStatus(oneshot::Sender<MembershipStatus>),
+    /// Replicate to this node as a learner; reply once it holds the log up
+    /// to the leader's last index as of now.
+    CatchUp(u64, CommitWaiter),
+    /// Stop replicating to a learner.
+    DropLearner(u64),
     Shutdown,
+}
+
+/// A `catch_up` caller waiting for a learner to reach `target`.
+struct CatchUpWaiter {
+    node: u64,
+    target: u64,
+    term: u64,
+    reply: CommitWaiter,
+}
+
+/// Answers `catch_up` callers: with the learner's match index once it has
+/// reached the target, or with `LeadershipLost` once this node stops leading
+/// the term the catch-up started in.
+fn settle_catch_ups(state: &RaftState, waiters: &mut Vec<CatchUpWaiter>) {
+    if waiters.is_empty() {
+        return;
+    }
+    let mut keep = Vec::new();
+    for w in waiters.drain(..) {
+        if state.current_term != w.term || state.role != Role::Leader {
+            let _ = w.reply.send(Err(ConsensusError::LeadershipLost));
+            continue;
+        }
+        match state.replication_progress(w.node) {
+            Some((_, matched)) if matched >= w.target => {
+                let _ = w.reply.send(Ok(matched));
+            }
+            _ if w.reply.is_closed() => {}
+            _ => keep.push(w),
+        }
+    }
+    *waiters = keep;
 }
 
 /// What a node knows about the cluster's configuration.
@@ -246,6 +283,7 @@ fn settle_membership_waiters(state: &RaftState, waiters: &mut Vec<MembershipWait
 #[derive(Clone)]
 pub struct RaftHandle {
     sender: mpsc::Sender<RaftMessage>,
+    node_id: u64,
 }
 
 impl RaftHandle {
@@ -400,6 +438,36 @@ impl RaftHandle {
         }
     }
 
+    /// Leader-only: replicates the log to `node`, which need not be in the
+    /// configuration, as a non-voting **learner**, and returns once it holds
+    /// every entry the leader had when this was called (its match index).
+    /// Call it before [`change_membership`](Self::change_membership) adds
+    /// the node, so a far-behind node does not join the quorum before it can
+    /// help it. The node must be reachable through the transport. A learner
+    /// is leader-local: a new leader forgets it.
+    ///
+    /// Errors: `NotLeader`, `InvalidMembership` (this node's own id, or 0),
+    /// `LeadershipLost`, `CommitTimeout` (not caught up in time; it stays a
+    /// learner until [`drop_learner`](Self::drop_learner)), `Stopped`.
+    pub async fn catch_up(&self, node: u64, timeout: Duration) -> Result<u64, ConsensusError> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(RaftMessage::CatchUp(node, tx))
+            .await
+            .map_err(|_| ConsensusError::Stopped)?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ConsensusError::Stopped),
+            Err(_) => Err(ConsensusError::CommitTimeout),
+        }
+    }
+
+    /// Stops replicating to a learner added by [`catch_up`](Self::catch_up)
+    /// (for example after it timed out). Does nothing for other nodes.
+    pub async fn drop_learner(&self, node: u64) {
+        let _ = self.sender.send(RaftMessage::DropLearner(node)).await;
+    }
+
     /// The configuration in force on this node.
     pub async fn membership(&self) -> Result<MembershipStatus, ConsensusError> {
         let (tx, rx) = oneshot::channel();
@@ -408,6 +476,11 @@ impl RaftHandle {
             .await
             .map_err(|_| ConsensusError::Stopped)?;
         rx.await.map_err(|_| ConsensusError::Stopped)
+    }
+
+    /// The id of the node this actor runs.
+    pub fn node_id(&self) -> u64 {
+        self.node_id
     }
 
     pub async fn inspect(&self) -> (Role, u64, u64) {
@@ -786,6 +859,7 @@ fn spawn_inner(
         Some(d) => (Some(d.store), d.initial_snapshot),
         None => (None, None),
     };
+    let node_id = initial_state.node_id;
     let (tx, mut rx) = mpsc::channel(256);
     let self_tx = tx.clone();
 
@@ -803,6 +877,7 @@ fn spawn_inner(
         let mut read_acks = ReadAcks::default();
         let mut reads: Vec<PendingRead> = Vec::new();
         let mut membership_waiters: Vec<MembershipWaiter> = Vec::new();
+        let mut catch_ups: Vec<CatchUpWaiter> = Vec::new();
         // The configuration the node was started with holds until its log or
         // snapshot says otherwise.
         state.set_bootstrap_membership(bootstrap);
@@ -849,6 +924,7 @@ fn spawn_inner(
         loop {
             serve_reads(&state, &read_acks, &mut reads);
             settle_membership_waiters(&state, &mut membership_waiters);
+            settle_catch_ups(&state, &mut catch_ups);
             tokio::select! {
                 maybe_msg = rx.recv() => {
                     let Some(msg) = maybe_msg else { break; };
@@ -1096,6 +1172,21 @@ fn spawn_inner(
                                 }
                             }
                         }
+                        RaftMessage::CatchUp(node, reply) => match state.add_learner(node) {
+                            Ok(()) => {
+                                catch_ups.push(CatchUpWaiter {
+                                    node,
+                                    target: state.log.last_index(),
+                                    term: state.current_term,
+                                    reply,
+                                });
+                                replicate!(node);
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        },
+                        RaftMessage::DropLearner(node) => state.remove_learner(node),
                         RaftMessage::MembershipStatus(reply) => {
                             let index = state.membership_index();
                             let _ = reply.send(MembershipStatus {
@@ -1158,7 +1249,10 @@ fn spawn_inner(
         }
     });
 
-    RaftHandle { sender: tx }
+    RaftHandle {
+        sender: tx,
+        node_id,
+    }
 }
 
 #[cfg(test)]
@@ -1499,6 +1593,41 @@ mod tests {
             (role, term_after),
             (Role::Leader, term_before),
             "the removed node does not disrupt the cluster"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_joining_node_is_caught_up_as_a_learner_before_it_is_added() {
+        let mut c = spawn_cluster(&[1, 2, 3], Duration::from_millis(20), FAST).await;
+        for i in 0..20 {
+            c.propose_ok(&[1, 2, 3], format!("w{i}").as_bytes()).await;
+        }
+        c.join(4).await;
+        let leader = c.wait_for_leader(&[1, 2, 3]).await;
+        let matched = c.handles[&leader]
+            .catch_up(4, Duration::from_secs(5))
+            .await
+            .expect("the learner catches up");
+        assert!(
+            matched >= 21,
+            "20 writes and the leader's no-op, got {matched}"
+        );
+        // Still not a voter: it has the data but no say.
+        c.wait_until_everyone_applied(&[4], 20).await;
+        let status = c.handles[&4].membership().await.unwrap();
+        assert!(!status.membership.is_voter(4));
+
+        c.change_ok(&[1, 2, 3], &[1, 2, 3, 4]).await;
+        c.propose_ok(&[1, 2, 3, 4], b"after").await;
+        c.wait_until_everyone_applied(&[1, 2, 3, 4], 21).await;
+        c.handles[&leader].drop_learner(4).await; // a voter now: nothing to drop
+        assert!(
+            c.handles[&4]
+                .membership()
+                .await
+                .unwrap()
+                .membership
+                .is_voter(4)
         );
     }
 

@@ -130,6 +130,13 @@ pub struct NodeConfig {
     /// choose with `?consistent=true|false`.
     #[serde(default)]
     pub linearizable_reads: bool,
+    /// Start as a node joining an existing cluster: it has no vote and never
+    /// stands for election until an admin adds it with `POST /sys/members`
+    /// (`sentinel-cli members add`) on the leader. `peers` should list the
+    /// existing nodes. Once the cluster's configuration has reached it, the
+    /// setting no longer matters: its log or snapshot decides.
+    #[serde(default)]
+    pub join: bool,
 }
 
 fn default_unseal_threshold() -> u8 {
@@ -515,6 +522,14 @@ mod tests {
                 .unwrap()
                 .allow_legacy_envelopes
         );
+    }
+
+    #[test]
+    fn join_is_off_by_default_and_can_be_turned_on() {
+        assert!(!NodeConfig::build(None, Some(base_env())).unwrap().join);
+        let mut env = base_env();
+        env.insert("SENTINEL__JOIN".into(), "true".into());
+        assert!(NodeConfig::build(None, Some(env)).unwrap().join);
     }
 
     #[test]
