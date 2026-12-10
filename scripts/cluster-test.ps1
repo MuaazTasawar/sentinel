@@ -17,8 +17,7 @@
     all      all of the above in this order (default)
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
-             (-BinDir target
-elease) for numbers worth quoting.
+             (-BinDir target\release) for numbers worth quoting.
 
   Needs: target\debug\sentinel-node.exe and sentinel-cli.exe (cargo build -p sentinel-node -p sentinel-cli) and
   an openssl.exe (the one that ships with Git for Windows is found automatically). The client certificates made
@@ -382,14 +381,20 @@ function Stop-NodeHard([int]$i) {
 
 function Suspend-Node([int]$i) {
     $n = $script:Nodes[$i]
-    if ($script:IsWin) { [void][SentinelProc]::NtSuspendProcess($n.Proc.Handle) }
+    if ($script:IsWin) {
+        $st = [SentinelProc]::NtSuspendProcess($n.Proc.Handle)
+        if ($st -ne 0) { throw ('NtSuspendProcess failed for node {0}: NTSTATUS 0x{1:X8}' -f $i, $st) }
+    }
     else { [void](Invoke-Native '/bin/kill' @('-STOP', [string]$n.Proc.Id)) }
     $n.Paused = $true
 }
 
 function Resume-Node([int]$i) {
     $n = $script:Nodes[$i]
-    if ($script:IsWin) { [void][SentinelProc]::NtResumeProcess($n.Proc.Handle) }
+    if ($script:IsWin) {
+        $st = [SentinelProc]::NtResumeProcess($n.Proc.Handle)
+        if ($st -ne 0) { throw ('NtResumeProcess failed for node {0}: NTSTATUS 0x{1:X8}' -f $i, $st) }
+    }
     else { [void](Invoke-Native '/bin/kill' @('-CONT', [string]$n.Proc.Id)) }
     $n.Paused = $false
 }
@@ -814,11 +819,22 @@ function Scenario-Pause {
     $installedAfter = Get-Metric $f 'sentinel_raft_snapshots_installed_total'
     Check 'it was caught up by a snapshot' (($null -ne $installedAfter) -and ($installedAfter -gt $installedBefore)) "installed $installedBefore -> $installedAfter"
     $selfSealed = Get-Sealed $f
-    Check 'it SEALED ITSELF although it never saw the seal command (sentinel_sealed 1)' ($selfSealed -eq 1) ('sentinel_sealed=' + $selfSealed + '; ' + (Get-ReadyDetail $f))
+    Check 'it is SEALED after catching up, although it was paused through the seal (sentinel_sealed 1)' ($selfSealed -eq 1) ('sentinel_sealed=' + $selfSealed + '; ' + (Get-ReadyDetail $f))
     # The node drops its key first and appends the audit entry just after (sealing must never wait on the disk), so
     # `sealed` can be seen a moment before the entry is in the file: wait for it rather than read once (failed once in CI).
-    $explained = Wait-Until { (Read-SharedText $script:Nodes[$f].Audit) -match 'covers a cluster-wide seal' } 10
-    Check 'its audit log explains it: the snapshot covers a cluster-wide seal' $explained
+    # Two explanations are both correct. Usually the snapshot covers the seal. But AppendEntries the leader sent while
+    # the node was paused wait unread in its socket buffers, and on resume it handles them first: if one of them
+    # carried the seal entry, the node applies the seal from the log before the snapshot arrives (seen in CI on
+    # Windows, both PowerShell versions, after phase 41). Accept either, and say which one happened.
+    $viaSnapshot = 'covers a cluster-wide seal'
+    $viaLog = 'SEALED by a committed cluster-wide seal command'
+    $explained = Wait-Until { (Read-SharedText $script:Nodes[$f].Audit) -match "$viaSnapshot|$viaLog" } 10
+    $how = 'neither entry found'
+    $auditText = Read-SharedText $script:Nodes[$f].Audit
+    if ($auditText -match $viaSnapshot) { $how = 'the snapshot covers the seal' }
+    elseif ($auditText -match $viaLog) { $how = 'the seal entry was delivered late, from before the pause' }
+    Log "the resumed node was sealed because $how"
+    Check 'its audit log explains why it is sealed' $explained $how
     Check 'it can be unsealed again' (Unseal-Node $f)
     $t = Test-NodeHasKeys $f $exp
     Check 'the resumed node serves every right value' $t.Ok $t.Sample
