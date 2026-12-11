@@ -1,34 +1,30 @@
-use sentinel_crypto::shamir::{self, ShamirShare};
+//! Counting an unseal (or rekey) quorum: one Shamir share per key holder,
+//! each holder at most once, and the secret rebuilt once `threshold`
+//! distinct holders have contributed.
+
+use crate::shamir::{self, ShamirShare};
 
 #[derive(thiserror::Error, Debug)]
-pub enum HardwareError {
-    #[error("no compatible hardware key detected")]
-    NoDeviceFound,
-    #[error("PIV touch confirmation timed out")]
-    TouchTimeout,
-    #[error("PIV operation failed: {0}")]
-    PivError(String),
-    #[error("incorrect PIN")]
-    IncorrectPin,
+pub enum QuorumError {
     #[error("share reconstruction failed: {0}")]
     ShamirError(#[from] shamir::ShamirError),
     #[error("this key holder already contributed a fragment this session")]
     DuplicateHolder(String),
 }
 
-/// One quorum member's contribution: a Shamir share that this specific
-/// physical key has decrypted (via `YubiKeyUnsealer::decrypt_share` on
-/// real hardware, or supplied directly in tests). `holder_id` is a
-/// human label ("alice-yubikey", "bob-yubikey") purely for audit-log
-/// context — it plays no role in the cryptography.
+/// One quorum member's contribution: a Shamir share its holder has
+/// decrypted locally (from their passphrase-protected share file) and
+/// submitted. `holder_id` is a label ("alice", "bob") used to refuse a
+/// second contribution from the same holder and for audit-log context; it
+/// plays no role in the cryptography.
 #[derive(Debug, Clone)]
 pub struct UnsealFragment {
     pub holder_id: String,
     pub share: ShamirShare,
 }
 
-/// Accumulates fragments as key holders touch their hardware keys one at
-/// a time, and reconstructs the KEK the moment `threshold` distinct
+/// Accumulates fragments as key holders submit their shares one at a
+/// time, and reconstructs the KEK the moment `threshold` distinct
 /// holders have contributed. This is deliberately holder-order-
 /// independent: it doesn't matter which two of the three key holders
 /// show up, only that some `threshold`-sized subset does.
@@ -47,16 +43,16 @@ impl QuorumUnseal {
     }
 
     /// Records one holder's fragment. Rejects a second contribution from
-    /// the same `holder_id` in the same session — a compromised or
-    /// confused single key holder touching twice must not be able to
-    /// satisfy a quorum meant to require independent physical keys.
-    pub fn contribute(&mut self, fragment: UnsealFragment) -> Result<(), HardwareError> {
+    /// the same `holder_id` in the same session: one holder submitting
+    /// twice must not be able to satisfy a quorum meant to require
+    /// several independent holders.
+    pub fn contribute(&mut self, fragment: UnsealFragment) -> Result<(), QuorumError> {
         if self
             .fragments
             .iter()
             .any(|f| f.holder_id == fragment.holder_id)
         {
-            return Err(HardwareError::DuplicateHolder(fragment.holder_id));
+            return Err(QuorumError::DuplicateHolder(fragment.holder_id));
         }
         self.fragments.push(fragment);
         Ok(())
@@ -71,13 +67,13 @@ impl QuorumUnseal {
     }
 
     /// Attempts reconstruction. Returns the recovered KEK bytes once
-    /// enough distinct holders have contributed; the caller (Phase 7's
-    /// unseal handler) is responsible for verifying the result against
-    /// the audit-log HMAC before trusting it, since Shamir itself gives
-    /// no integrity signal on a wrong or insufficient set.
-    pub fn try_reconstruct(&self) -> Result<Vec<u8>, HardwareError> {
+    /// enough distinct holders have contributed. The caller (the node's
+    /// unseal and rekey handlers) must verify the result against the
+    /// canary before trusting it, since Shamir itself gives no integrity
+    /// signal on a wrong set of shares.
+    pub fn try_reconstruct(&self) -> Result<Vec<u8>, QuorumError> {
         if !self.is_satisfied() {
-            return Err(HardwareError::ShamirError(
+            return Err(QuorumError::ShamirError(
                 shamir::ShamirError::InsufficientSharesToCombine(self.fragments.len()),
             ));
         }
@@ -168,7 +164,7 @@ mod tests {
                 share: shares[1].clone(),
             })
             .unwrap_err();
-        assert!(matches!(err, HardwareError::DuplicateHolder(h) if h == "alice"));
+        assert!(matches!(err, QuorumError::DuplicateHolder(h) if h == "alice"));
         assert!(!quorum.is_satisfied());
     }
 

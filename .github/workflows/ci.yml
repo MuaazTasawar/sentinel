@@ -35,13 +35,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # sentinel-cli links the PC/SC smart-card library for its (unverified)
-      # YubiKey support; GitHub's Ubuntu image does not ship the dev package.
-      # Windows and macOS use the operating system's own smart-card API.
-      - name: Install PC/SC development files (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
-
       # `cargo test` builds test executables, not the sentinel-node / sentinel-cli
       # binaries, so build everything explicitly.
       - name: Build everything
@@ -58,13 +51,13 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/check-test-count.sh test-output.txt
 
-      # Guard: the server must stay buildable on a machine with no smart-card
-      # stack. Only sentinel-cli (feature `yubikey`) may depend on it.
-      - name: The server must not depend on PC/SC or the YubiKey crate
+      # Guard: the hardware-key path was removed in phase 43; nothing may bring
+      # the smart-card stack back without a deliberate decision.
+      - name: No crate may depend on PC/SC or the YubiKey crate
         if: runner.os == 'Linux'
         run: |
-          if cargo tree -p sentinel-node -e normal --prefix none | grep -q -i -E 'pcsc|yubikey'; then
-            echo "sentinel-node must not depend on the smart-card stack"; exit 1
+          if cargo tree --workspace -e normal --prefix none | grep -q -i -E 'pcsc|yubikey'; then
+            echo "the workspace must not depend on the smart-card stack"; exit 1
           fi
 
   # A gate: the tree is formatted with rustfmt, so a diff never mixes real
@@ -123,8 +116,6 @@ jobs:
           rustup show active-toolchain
           rustc --version | grep -q '^rustc 1\.88\.' || { echo "expected rustc 1.88.x"; exit 1; }
       - uses: Swatinem/rust-cache@v2
-      - name: Install PC/SC development files (Linux)
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
       - run: cargo check --workspace --all-targets --locked
 
   # NOT a gate (continue-on-error). Runs scripts/cluster-test.ps1 (three REAL
@@ -235,13 +226,6 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # sentinel-cli links the PC/SC smart-card library for its (unverified)
-      # YubiKey support; GitHub's Ubuntu image does not ship the dev package.
-      # Windows and macOS use the operating system's own smart-card API.
-      - name: Install PC/SC development files (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
-
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # NOT a gate (continue-on-error). Fuzzing needs nightly + libFuzzer and this

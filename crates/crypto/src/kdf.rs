@@ -8,7 +8,7 @@ use crate::{CryptoError, secret::SecretBytes};
 pub const SALT_LEN: usize = 16;
 
 /// Derives a Key Encryption Key from a low-entropy input (e.g. a value
-/// reconstructed from the hardware-unseal quorum) using Argon2id, which
+/// such as a passphrase) using Argon2id, which
 /// is deliberately memory-hard to resist offline brute-forcing if that
 /// input ever has less than full entropy.
 pub fn derive_kek_argon2(input: &[u8], salt: &[u8]) -> Result<SecretBytes, CryptoError> {

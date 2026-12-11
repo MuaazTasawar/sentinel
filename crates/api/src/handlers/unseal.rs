@@ -1,7 +1,8 @@
 //! Unseal / seal endpoints.
 //!
 //! The quorum lives **on the node**: each key holder decrypts their own
-//! Shamir share locally (on their YubiKey, via `sentinel-cli`) and submits
+//! Shamir share locally (from their passphrase-protected share file, with
+//! `sentinel-cli unseal-file`) and submits
 //! just that one share over mTLS. The node accumulates shares in an
 //! in-memory session, reconstructs the key once the threshold is met, and
 //! only accepts it if it opens the vault's stored *canary* (see
@@ -25,8 +26,8 @@ use bincode::Options;
 use sentinel_crypto::SecretBytes;
 use sentinel_crypto::canary;
 use sentinel_crypto::envelope::{EnvelopeCiphertext, KEY_LEN};
+use sentinel_crypto::quorum::{QuorumError, QuorumUnseal, UnsealFragment};
 use sentinel_crypto::shamir::ShamirShare;
-use sentinel_hardware::{HardwareError, QuorumUnseal, UnsealFragment};
 use sentinel_storage::StorageError;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -92,7 +93,7 @@ impl UnsealState {
 
 #[derive(Deserialize)]
 pub struct SubmitShare {
-    /// Human label for the key holder ("alice-yubikey"); used for the
+    /// Label for the key holder ("alice"); used for the
     /// duplicate-holder rule and the audit log only.
     pub holder_id: String,
     /// Hex of the bincode-encoded `ShamirShare` this holder decrypted.
@@ -131,7 +132,7 @@ pub async fn submit_share(
             share,
         })
         .map_err(|e| match e {
-            HardwareError::DuplicateHolder(h) => AppError::Conflict(format!(
+            QuorumError::DuplicateHolder(h) => AppError::Conflict(format!(
                 "holder {h:?} already contributed to this unseal session"
             )),
             other => AppError::BadRequest(other.to_string()),

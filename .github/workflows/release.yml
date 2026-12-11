@@ -12,8 +12,7 @@ name: Release
 # suite runs again on Linux before anything is published.
 #
 # macOS has never been tested by the author (see ci.yml); its archive is built
-# but labelled untested in the release notes. The YubiKey path in sentinel-cli
-# is unverified on hardware whatever the platform.
+# but labelled untested in the release notes.
 
 on:
   push:
@@ -47,8 +46,6 @@ jobs:
           [ "$TAG" = "v$version" ] || { echo "tag must be v$version"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install PC/SC development files
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
       - name: Test
         shell: bash
         run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee test-output.txt
@@ -77,10 +74,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
-      - name: Install PC/SC development files (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libpcsclite-dev
-
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p sentinel-node -p sentinel-cli
 
@@ -134,7 +127,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           notes="Binaries for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon, untested by the author).
-          On Linux, sentinel-cli needs the PC/SC library at run time (libpcsclite1); sentinel-node does not.
           Verify a download with: sha256sum -c SHA256SUMS.txt --ignore-missing"
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber

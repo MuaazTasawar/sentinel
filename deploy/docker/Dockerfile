@@ -9,9 +9,6 @@
 # them out.
 
 FROM rust:1.88-bookworm AS build
-RUN apt-get update \
- && apt-get install -y --no-install-recommends pkg-config libpcsclite-dev \
- && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 # rust-toolchain.toml asks for `stable`, which rustup would download; this
@@ -25,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libpcsclite1 ca-certificates curl iproute2 iptables \
+ && apt-get install -y --no-install-recommends ca-certificates curl iproute2 iptables \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data sentinel \
  && mkdir -p /data && chown sentinel /data

@@ -46,7 +46,7 @@ use sentinel_consensus::Role;
 use sentinel_crypto::SecretBytes;
 use sentinel_crypto::canary;
 use sentinel_crypto::envelope::{EnvelopeCiphertext, KEY_LEN};
-use sentinel_hardware::{HardwareError, QuorumUnseal, UnsealFragment};
+use sentinel_crypto::quorum::{QuorumError, QuorumUnseal, UnsealFragment};
 use sentinel_storage::{Storage, StorageError};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -263,7 +263,7 @@ pub async fn submit_rekey_share(
             share,
         })
         .map_err(|e| match e {
-            HardwareError::DuplicateHolder(h) => AppError::Conflict(format!(
+            QuorumError::DuplicateHolder(h) => AppError::Conflict(format!(
                 "holder {h:?} already contributed a {} share to this rekey",
                 label(req.key)
             )),

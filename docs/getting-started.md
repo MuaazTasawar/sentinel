@@ -6,9 +6,9 @@
 
 ### 10.1 Prerequisites
 
-Rust 1.88 or newer (edition 2024; `rust-toolchain.toml` selects `stable`). A CI job (`msrv`) checks that 1.88 really builds the workspace; it was non-blocking in phases 24 to 26 and has been a gate since phase 27. The minimum was 1.87 until phase 24: the locked dependencies (`time` 0.3.55 and the `icu_*` 2.3 crates, among others) need 1.88, and an earlier version of that CI job did not test what its name said (see the comment above the `msrv` job in `ci.yml`). Until phase 26 no crate inherited the workspace's `rust-version`, so cargo enforced nothing for this workspace; now all nine crates declare 1.88 and an older compiler is refused up front, with a list of the packages that need a newer one. No `openssl` is needed: the CLI creates the PKI.
+Rust 1.88 or newer (edition 2024; `rust-toolchain.toml` selects `stable`). A CI job (`msrv`) checks that 1.88 really builds the workspace; it was non-blocking in phases 24 to 26 and has been a gate since phase 27. The minimum was 1.87 until phase 24: the locked dependencies (`time` 0.3.55 and the `icu_*` 2.3 crates, among others) need 1.88, and an earlier version of that CI job did not test what its name said (see the comment above the `msrv` job in `ci.yml`). Until phase 26 no crate inherited the workspace's `rust-version`, so cargo enforced nothing for this workspace; now every crate (eight since phase 43) declares 1.88 and an older compiler is refused up front, with a list of the packages that need a newer one. No `openssl` is needed: the CLI creates the PKI.
 
-**Linux only, for building and running `sentinel-cli`:** its (unverified) YubiKey support links the PC/SC smart-card library, so install `pkg-config` and `libpcsclite-dev` to build (`sudo apt install pkg-config libpcsclite-dev` on Debian/Ubuntu; `pcsc-lite-devel` on Fedora; `pcsclite` on Arch) and `libpcsclite1` to run it. **`sentinel-node` does not need it**: build it alone with `cargo build -p sentinel-node` on a machine with no smart-card stack. Windows needs nothing extra (it uses the built-in smart-card API). macOS is untested.
+No system libraries are needed on any platform. (Until phase 43 `sentinel-cli` linked the PC/SC smart-card library on Linux for its YubiKey support; that path was removed.) macOS is untested.
 
 #### Or use a prebuilt release
 
@@ -28,7 +28,7 @@ Get-FileHash .\sentinel-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # 
 Expand-Archive .\sentinel-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
 ```
 
-Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux the release `sentinel-cli` needs `libpcsclite1` at run time (`sudo apt install libpcsclite1`); `sentinel-node` needs nothing beyond glibc.
+Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux both need nothing beyond glibc; release archives built before phase 43 still need `libpcsclite1` for `sentinel-cli`.
 
 What has been checked for v0.1.0 (phase 39): the checksums of all three archives; the Windows binaries pass every real-process cluster scenario in `scripts/cluster-test.ps1` (44 of 44 checks, including 60 s of kills and pauses, a cold restart and 1,480 acknowledged writes found on all three nodes) (run with `-BinDir` pointing at the extracted release); on Ubuntu 24.04 (WSL) `sentinel-node` loads with no missing libraries and `sentinel-cli` refuses to start without `libpcsclite1`, as documented. The macOS archive has not been run.
 

@@ -11,10 +11,9 @@ struct FuzzShare {
     y: Vec<u8>,
 }
 
-// `combine_shares` is reachable from Phase 4's hardware-unseal flow with
-// shares that (once PIV decryption exists on real hardware) come from
-// physical devices this process doesn't fully control the input shape
-// of. It must never panic on a malformed, mismatched-length, or
+// `combine_shares` runs on the node with shares that arrive over the
+// network (`POST /sys/unseal`, `POST /sys/rekey/share`), whose shape the
+// node does not control. It must never panic on a malformed, mismatched-length, or
 // duplicate-x share set — only ever return `Err` or an (unverified,
 // possibly garbage) reconstructed secret.
 fuzz_target!(|shares: Vec<FuzzShare>| {
