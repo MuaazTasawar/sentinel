@@ -129,6 +129,32 @@ impl Storage for RedbStorage {
         .await
     }
 
+    async fn apply_batch(&self, ops: Vec<(String, Option<Vec<u8>>)>) -> Result<(), StorageError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        // One write transaction, one commit: all of the batch is durable, or
+        // (after a crash) none of it.
+        self.blocking(move |db| {
+            let txn = db.begin_write().map_err(backend)?;
+            {
+                let mut table = txn.open_table(TABLE).map_err(backend)?;
+                for (key, value) in &ops {
+                    match value {
+                        Some(v) => {
+                            table.insert(key.as_str(), v.as_slice()).map_err(backend)?;
+                        }
+                        None => {
+                            table.remove(key.as_str()).map_err(backend)?;
+                        }
+                    }
+                }
+            }
+            txn.commit().map_err(backend)
+        })
+        .await
+    }
+
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let prefix = prefix.to_owned();
         self.blocking(move |db| {
@@ -168,6 +194,39 @@ mod tests {
         assert_eq!(storage.get("secrets/db").await.unwrap(), b"two");
         storage.put("empty", vec![]).await.unwrap();
         assert_eq!(storage.get("empty").await.unwrap(), Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn a_batch_applies_puts_and_deletes_in_order_and_survives_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        {
+            let storage = RedbStorage::open(&path).unwrap();
+            storage.put("gone", vec![9]).await.unwrap();
+            storage
+                .apply_batch(vec![
+                    ("a".into(), Some(vec![1])),
+                    ("a".into(), Some(vec![2])),
+                    ("b".into(), Some(vec![3])),
+                    ("b".into(), None),
+                    ("gone".into(), None),
+                    ("never-there".into(), None),
+                ])
+                .await
+                .unwrap();
+            storage.apply_batch(vec![]).await.unwrap();
+        }
+        let storage = RedbStorage::open(&path).unwrap();
+        assert_eq!(
+            storage.get("a").await.unwrap(),
+            vec![2],
+            "the later put wins"
+        );
+        assert!(
+            storage.get("b").await.is_err(),
+            "put then delete leaves nothing"
+        );
+        assert!(storage.get("gone").await.is_err());
     }
 
     #[tokio::test]

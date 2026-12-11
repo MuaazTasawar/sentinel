@@ -165,6 +165,7 @@ fn apply_op_to_vec(entries: &mut Vec<LogEntry>, base: u64, op: &LogOp) -> Result
 struct MemInner {
     state: PersistedState,
     fail_writes: bool,
+    log_writes: usize,
 }
 
 /// A `RaftStore` that keeps everything in memory. Clones share the same
@@ -182,6 +183,12 @@ impl MemoryStore {
     /// While set, every write fails (simulating a dead disk).
     pub fn set_fail_writes(&self, fail: bool) {
         self.inner.lock().unwrap().fail_writes = fail;
+    }
+
+    /// How many times log operations were written (each is one fsync in
+    /// the file store).
+    pub fn log_writes(&self) -> usize {
+        self.inner.lock().unwrap().log_writes
     }
 
     pub fn snapshot(&self) -> PersistedState {
@@ -209,6 +216,7 @@ impl RaftStore for MemoryStore {
         if inner.fail_writes {
             return Err(PersistError::Injected);
         }
+        inner.log_writes += 1;
         // Between `save_snapshot` and `rewrite_log` the log may still start
         // at 1, so the base comes from the log itself, as in the WAL.
         let base = match inner.state.entries.first() {

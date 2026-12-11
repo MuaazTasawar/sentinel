@@ -43,6 +43,70 @@ use tokio::sync::{Mutex, mpsc, watch};
 /// never listed as a secret.
 pub const APPLIED_INDEX_KEY: &str = "sys/applied-index";
 
+/// The most committed entries applied together and made durable by one
+/// storage commit.
+pub const MAX_APPLY_BATCH: usize = 256;
+
+/// Storage as a batch of entries sees it while it is being applied: reads
+/// see the batch's own earlier writes (a compare-and-swap later in the batch
+/// must), and writes stay in memory until [`into_ops`](Self::into_ops) hands
+/// them to [`Storage::apply_batch`] as one commit.
+struct Overlay {
+    base: Arc<dyn Storage>,
+    writes: std::sync::Mutex<std::collections::BTreeMap<String, Option<Vec<u8>>>>,
+}
+
+impl Overlay {
+    fn new(base: Arc<dyn Storage>) -> Self {
+        Self {
+            base,
+            writes: Default::default(),
+        }
+    }
+
+    fn record(&self, key: &str, value: Option<Vec<u8>>) {
+        self.writes.lock().unwrap().insert(key.to_string(), value);
+    }
+
+    fn into_ops(self) -> Vec<(String, Option<Vec<u8>>)> {
+        self.writes.into_inner().unwrap().into_iter().collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for Overlay {
+    async fn get(&self, key: &str) -> Result<Vec<u8>, StorageError> {
+        let local = self.writes.lock().unwrap().get(key).cloned();
+        match local {
+            Some(Some(value)) => Ok(value),
+            Some(None) => Err(StorageError::NotFound(key.to_string())),
+            None => self.base.get(key).await,
+        }
+    }
+    async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), StorageError> {
+        self.record(key, Some(value));
+        Ok(())
+    }
+    async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.record(key, None);
+        Ok(())
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+        let mut keys: std::collections::BTreeSet<String> =
+            self.base.list(prefix).await?.into_iter().collect();
+        for (key, value) in self.writes.lock().unwrap().iter() {
+            if key.starts_with(prefix) {
+                if value.is_some() {
+                    keys.insert(key.clone());
+                } else {
+                    keys.remove(key);
+                }
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+}
+
 const WIRE_VERSION: u8 = 1;
 const MAX_COMMAND_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -192,8 +256,17 @@ pub fn spawn_apply_loop_with_snapshots(
         };
         let mut pending: Option<(u64, Vec<u8>)> = None;
 
-        while let Some(item) = committed.recv().await {
-            let entry = match item {
+        // An item read ahead while gathering a batch, to handle next.
+        let mut carry: Option<ApplyItem> = None;
+        loop {
+            let item = match carry.take() {
+                Some(item) => item,
+                None => match committed.recv().await {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
+            let first = match item {
                 ApplyItem::Entry(entry) => entry,
                 ApplyItem::Snapshot { index, .. } if index <= applied => {
                     // Already reflected in storage (replayed after a restart).
@@ -220,24 +293,57 @@ pub fn spawn_apply_loop_with_snapshots(
                     }
                 }
             };
-            if entry.index <= applied {
-                // Already reflected in storage (we are replaying after a restart).
-                advance(&applied_tx, entry.index);
-                continue;
-            }
-            if let Err(e) = apply_entry(&entry, &*storage, &kek, &audit).await {
-                // Fail-stop: carrying on past a failed apply would let this
-                // node silently diverge. Writers will see timeouts instead.
-                tracing::error!(index = entry.index, error = %e, "failed to apply a committed entry; stopping the state machine");
-                break;
-            }
-            applied = entry.index;
-            if let Err(e) = storage
-                .put(APPLIED_INDEX_KEY, applied.to_be_bytes().to_vec())
-                .await
+            // Group commit: every entry already waiting is applied together
+            // and made durable by one storage commit, with the applied index
+            // in the same transaction.
+            // A batch ends where the next snapshot is due, so the image is
+            // still taken exactly every `threshold` entries.
+            let snapshot_due = match &policy {
+                Some(p) if pending.is_none() && p.threshold > 0 => last_snapshot + p.threshold,
+                _ => u64::MAX,
+            };
+            let mut batch = vec![first];
+            while batch.len() < MAX_APPLY_BATCH
+                && batch.last().is_some_and(|e| e.index < snapshot_due)
             {
-                tracing::error!(error = %e, "failed to record the applied index; stopping the state machine");
+                match committed.try_recv() {
+                    Ok(ApplyItem::Entry(entry)) => batch.push(entry),
+                    Ok(other) => {
+                        carry = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let overlay = Overlay::new(storage.clone());
+            let mut last = applied;
+            let mut failed = false;
+            for entry in &batch {
+                if entry.index <= last {
+                    // Already reflected in storage (we are replaying after a restart).
+                    continue;
+                }
+                if let Err(e) = apply_entry(entry, &overlay, &kek, &audit).await {
+                    // Fail-stop: carrying on past a failed apply would let this
+                    // node silently diverge. Writers will see timeouts instead.
+                    // Nothing of this batch is committed; it is replayed from
+                    // the Raft log after a restart.
+                    tracing::error!(index = entry.index, error = %e, "failed to apply a committed entry; stopping the state machine");
+                    failed = true;
+                    break;
+                }
+                last = entry.index;
+            }
+            if failed {
                 break;
+            }
+            if last > applied {
+                overlay.record(APPLIED_INDEX_KEY, Some(last.to_be_bytes().to_vec()));
+                if let Err(e) = storage.apply_batch(overlay.into_ops()).await {
+                    tracing::error!(error = %e, "failed to commit applied entries; stopping the state machine");
+                    break;
+                }
+                applied = last;
             }
             advance(&applied_tx, applied);
             if let Some(policy) = &policy {
@@ -584,6 +690,145 @@ mod tests {
         // The checkpoint is durable and lives outside the secrets namespace.
         assert_eq!(load_applied_index(&*h.storage).await.unwrap(), 3);
         assert!(h.storage.list("secrets/").await.unwrap().is_empty());
+    }
+
+    /// Storage that counts batch commits and can be told to fail them.
+    struct CountingStorage {
+        inner: RedbStorage,
+        batches: std::sync::atomic::AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for CountingStorage {
+        async fn get(&self, key: &str) -> Result<Vec<u8>, StorageError> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), StorageError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), StorageError> {
+            self.inner.delete(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+            self.inner.list(prefix).await
+        }
+        async fn apply_batch(
+            &self,
+            ops: Vec<(String, Option<Vec<u8>>)>,
+        ) -> Result<(), StorageError> {
+            use std::sync::atomic::Ordering;
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StorageError::Backend("injected failure".into()));
+            }
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            self.inner.apply_batch(ops).await
+        }
+    }
+
+    fn counting_loop() -> (
+        mpsc::UnboundedSender<ApplyItem>,
+        Arc<CountingStorage>,
+        watch::Receiver<u64>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(CountingStorage {
+            inner: RedbStorage::open(dir.path().to_str().unwrap()).unwrap(),
+            batches: Default::default(),
+            fail: Default::default(),
+        });
+        let kek = Arc::new(Mutex::new(Some(SecretBytes::new(vec![7u8; 32]))));
+        let audit = Arc::new(Mutex::new(AuditChain::new()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let applied = spawn_apply_loop(rx, storage.clone(), kek, audit);
+        (tx, storage, applied, dir)
+    }
+
+    #[tokio::test]
+    async fn entries_waiting_together_are_applied_with_one_commit_and_see_each_other() {
+        let (tx, storage, mut applied, _dir) = counting_loop();
+        // Sent before the loop runs, so they are all waiting when it does.
+        for i in 1..=50u64 {
+            tx.send(entry(
+                i,
+                &Command::Put {
+                    key: format!("k{i}"),
+                    value: vec![i as u8],
+                },
+            ))
+            .unwrap();
+        }
+        // Later in the same batch: a compare-and-swap that only matches the
+        // value written by entry 1, and a delete of entry 2's key.
+        tx.send(entry(
+            51,
+            &Command::Replace {
+                key: "k1".into(),
+                expected: vec![1],
+                value: vec![100],
+            },
+        ))
+        .unwrap();
+        tx.send(entry(52, &Command::Delete { key: "k2".into() }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), applied.wait_for(|&v| v >= 52))
+            .await
+            .expect("timed out")
+            .unwrap();
+        let batches = storage.batches.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            batches <= 2,
+            "52 waiting entries took {batches} commits; expected one (or two)"
+        );
+        assert_eq!(storage.get("secrets/k1").await.unwrap(), vec![100]);
+        assert!(storage.get("secrets/k2").await.is_err());
+        assert_eq!(storage.get("secrets/k50").await.unwrap(), vec![50]);
+        assert_eq!(load_applied_index(&*storage).await.unwrap(), 52);
+    }
+
+    #[tokio::test]
+    async fn a_batch_whose_commit_fails_leaves_nothing_behind_and_stops_the_loop() {
+        let (tx, storage, applied, _dir) = counting_loop();
+        tx.send(entry(
+            1,
+            &Command::Put {
+                key: "before".into(),
+                value: vec![1],
+            },
+        ))
+        .unwrap();
+        let mut rx = applied.clone();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&v| v >= 1))
+            .await
+            .expect("timed out")
+            .unwrap();
+
+        storage
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for i in 2..=5u64 {
+            tx.send(entry(
+                i,
+                &Command::Put {
+                    key: format!("lost{i}"),
+                    value: vec![i as u8],
+                },
+            ))
+            .unwrap();
+        }
+        // The loop stops (fail-stop), so the channel's receiver is dropped.
+        tokio::time::timeout(Duration::from_secs(5), tx.closed())
+            .await
+            .expect("the loop should stop");
+        assert_eq!(
+            *applied.borrow(),
+            1,
+            "progress must not move past the failure"
+        );
+        assert_eq!(load_applied_index(&*storage).await.unwrap(), 1);
+        assert!(storage.list("secrets/lost").await.unwrap().is_empty());
+        assert_eq!(storage.get("secrets/before").await.unwrap(), vec![1]);
     }
 
     /// The variants that existed before `Replace` must keep their exact

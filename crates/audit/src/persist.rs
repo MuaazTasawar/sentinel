@@ -16,7 +16,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::{AuditChain, AuditEntry, AuditError, AuditSink};
+use std::sync::Arc;
+
+use crate::{AuditChain, AuditEntry, AuditError, AuditSink, GroupSync};
 
 /// A log parsed from text, plus where the trustworthy part ends.
 #[derive(Debug)]
@@ -86,23 +88,45 @@ pub fn parse_log(text: &str) -> Result<ParsedLog, AuditError> {
     })
 }
 
-/// Appends entries to a file, one JSON object per line, syncing each one to disk.
+/// Appends entries to a file, one JSON object per line. [`persist`] syncs
+/// each one to disk; [`write_deferred`] leaves that to a [`GroupSync`] shared
+/// by every caller.
+///
+/// [`persist`]: AuditSink::persist
+/// [`write_deferred`]: AuditSink::write_deferred
 #[derive(Debug)]
 pub struct FileSink {
-    file: File,
+    group: Arc<GroupSync>,
+}
+
+impl FileSink {
+    fn write(&self, entry: &AuditEntry) -> Result<(), AuditError> {
+        let mut line = serde_json::to_string(entry).map_err(|e| AuditError::Io(e.to_string()))?;
+        line.push('\n');
+        // One write per line, under the chain's lock, so lines never
+        // interleave.
+        let mut file: &File = self.group.file();
+        file.write_all(line.as_bytes())
+            .map_err(|e| AuditError::Io(e.to_string()))
+    }
 }
 
 impl AuditSink for FileSink {
     fn persist(&mut self, entry: &AuditEntry) -> Result<(), AuditError> {
-        let mut line = serde_json::to_string(entry).map_err(|e| AuditError::Io(e.to_string()))?;
-        line.push('\n');
-        self.file
-            .write_all(line.as_bytes())
-            .map_err(|e| AuditError::Io(e.to_string()))?;
-        self.file
+        self.write(entry)?;
+        self.group
+            .file()
             .sync_data()
             .map_err(|e| AuditError::Io(e.to_string()))?;
+        // This fsync covered every entry written before it too.
+        self.group.synced_through(entry.index);
         Ok(())
+    }
+
+    fn write_deferred(&mut self, entry: &AuditEntry) -> Result<Option<Arc<GroupSync>>, AuditError> {
+        self.write(entry)?;
+        self.group.wrote(entry.index);
+        Ok(Some(self.group.clone()))
     }
 }
 
@@ -150,7 +174,8 @@ pub fn open_persistent(path: &Path) -> Result<(AuditChain, bool), AuditError> {
     }
     file.seek(SeekFrom::End(0)).map_err(io)?;
 
-    let chain = AuditChain::with_sink(parsed.entries, Box::new(FileSink { file }))?;
+    let group = Arc::new(GroupSync::new(Arc::new(file), parsed.entries.len() as u64));
+    let chain = AuditChain::with_sink(parsed.entries, Box::new(FileSink { group }))?;
     Ok((chain, parsed.torn_tail))
 }
 
@@ -162,6 +187,84 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         (dir, path)
+    }
+
+    #[test]
+    fn deferred_entries_share_one_fsync_and_survive_a_restart() {
+        let (_dir, path) = temp_log();
+        let tip;
+        {
+            let (mut chain, _) = open_persistent(&path).unwrap();
+            chain.append("node started");
+            let deferred: Vec<_> = (0..10)
+                .map(|i| chain.append_deferred(format!("secret read: k{i} (by app)")))
+                .collect();
+            assert!(chain.is_healthy());
+            let group = deferred[0].group().unwrap().clone();
+            assert_eq!(group.sync_count(), 0, "nothing synced before anyone waits");
+            // Waiting for the last one makes all ten durable with one fsync;
+            // the other nine then return without syncing again.
+            let mut deferred = deferred.into_iter().rev();
+            deferred.next().unwrap().wait().unwrap();
+            assert_eq!(group.sync_count(), 1);
+            for d in deferred {
+                d.wait().unwrap();
+            }
+            assert_eq!(group.sync_count(), 1, "one fsync for ten entries");
+            // A durable append also covers deferred entries written before it.
+            let late = chain.append_deferred("secret written: x (by app)");
+            chain.append("node sealed");
+            late.wait().unwrap();
+            assert_eq!(group.sync_count(), 1);
+            tip = chain.tip_hash();
+        }
+        let (chain, torn) = open_persistent(&path).unwrap();
+        assert!(!torn);
+        assert_eq!(chain.entries().len(), 13);
+        assert_eq!(chain.tip_hash(), tip);
+        chain.verify().unwrap();
+    }
+
+    #[test]
+    fn concurrent_deferred_appends_all_become_durable_in_order() {
+        let (_dir, path) = temp_log();
+        {
+            let (chain, _) = open_persistent(&path).unwrap();
+            let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    let chain = chain.clone();
+                    std::thread::spawn(move || {
+                        for i in 0..25 {
+                            let d = chain
+                                .lock()
+                                .unwrap()
+                                .append_deferred(format!("secret read: t{t}-{i} (by app)"));
+                            d.wait().unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert!(chain.lock().unwrap().is_healthy());
+        }
+        let (chain, _) = open_persistent(&path).unwrap();
+        assert_eq!(chain.entries().len(), 200);
+        chain.verify().unwrap();
+    }
+
+    #[test]
+    fn a_chain_in_memory_has_nothing_to_wait_for() {
+        let mut chain = AuditChain::new();
+        let d = chain.append_deferred("secret read: k (by app)");
+        assert!(d.group().is_none());
+        assert_eq!(d.index(), 0);
+        d.wait().unwrap();
+        chain.mark_degraded("disk gone");
+        assert!(!chain.is_healthy());
+        assert_eq!(chain.degradation(), Some("disk gone"));
     }
 
     #[test]

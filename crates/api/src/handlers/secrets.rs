@@ -24,15 +24,42 @@ fn validate_key(key: &str) -> Result<(), AppError> {
 }
 
 /// Secret operations are refused while the audit log cannot be written: no
-/// secret is read, written, deleted or listed without a durable record. (At
-/// most the single operation in flight when the disk first failed can complete
-/// unrecorded; everything after it is refused. Sealing is never blocked.)
+/// secret is read, written, deleted or listed without a durable record. (A
+/// read whose record cannot be made durable is refused too. Writes and
+/// deletes in flight when the disk first failed were already committed, so
+/// they complete, unrecorded; everything after them is refused. Sealing is
+/// never blocked.)
 pub(crate) async fn require_audit_healthy(state: &AppState) -> Result<(), AppError> {
     if state.audit.lock().await.is_healthy() {
         Ok(())
     } else {
         Err(AppError::AuditUnavailable)
     }
+}
+
+/// Records `event` in the audit log and returns once it is durable.
+/// Concurrent requests share one fsync (group commit): each appends under
+/// the chain's lock, then waits outside it, and whichever syncs first makes
+/// the others' entries durable too. If the entry cannot be made durable the
+/// chain is degraded, so later secret operations are refused, and this
+/// returns `AuditUnavailable`.
+pub(crate) async fn record_durably(state: &AppState, event: String) -> Result<(), AppError> {
+    let deferred = {
+        let mut chain = state.audit.lock().await;
+        let deferred = chain.append_deferred(event);
+        if !chain.is_healthy() {
+            return Err(AppError::AuditUnavailable);
+        }
+        deferred
+    };
+    let failure = match tokio::task::spawn_blocking(move || deferred.wait()).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => format!("audit sync task failed: {e}"),
+    };
+    tracing::error!(error = %failure, "cannot make an audit entry durable; refusing secret operations from now on");
+    state.audit.lock().await.mark_degraded(failure);
+    Err(AppError::AuditUnavailable)
 }
 
 /// A write that takes at least this long to commit and apply is logged as slow
@@ -159,11 +186,9 @@ pub async fn put_secret(
     )
     .await?;
 
-    state
-        .audit
-        .lock()
-        .await
-        .append(format!("secret written: {key} (by {})", identity.0));
+    // Committed already, so it is reported as done even if the record fails
+    // (the chain is then degraded and the next operation is refused).
+    let _ = record_durably(&state, format!("secret written: {key} (by {})", identity.0)).await;
     crate::metrics::Metrics::bump(&state.metrics.secret_writes);
 
     Ok(StatusCode::OK)
@@ -293,11 +318,12 @@ pub async fn get_secret(
             " [legacy envelope, not bound to its name]"
         }
     };
-    state
-        .audit
-        .lock()
-        .await
-        .append(format!("secret read: {key} (by {}){note}", identity.0));
+    // No durable record, no secret.
+    record_durably(
+        &state,
+        format!("secret read: {key} (by {}){note}", identity.0),
+    )
+    .await?;
     crate::metrics::Metrics::bump(&state.metrics.secret_reads);
 
     Ok(Bytes::from(plaintext))
@@ -341,11 +367,8 @@ pub async fn delete_secret(
     validate_key(&key)?;
 
     commit(&state, Command::Delete { key: key.clone() }).await?;
-    state
-        .audit
-        .lock()
-        .await
-        .append(format!("secret deleted: {key} (by {})", identity.0));
+    // As for a write: committed, so done, even if the record fails.
+    let _ = record_durably(&state, format!("secret deleted: {key} (by {})", identity.0)).await;
     crate::metrics::Metrics::bump(&state.metrics.secret_deletes);
 
     Ok(StatusCode::NO_CONTENT)
@@ -1337,6 +1360,45 @@ mod tests {
         assert!(
             state.kek.lock().await.is_some(),
             "refusing is not the same as sealing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_whose_audit_record_cannot_be_saved_is_refused() {
+        let (state, _dir) = test_state().await;
+        let router = app(state.clone());
+        let put = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/secrets/k")
+            .body(axum::body::Body::from("v"))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(put).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // The disk fails while the chain still looks healthy: the read gets
+        // past the health check, but its own record cannot be saved.
+        *state.audit.lock().await =
+            sentinel_audit::AuditChain::with_sink(vec![], Box::new(DeadDisk)).unwrap();
+        assert!(state.audit.lock().await.is_healthy());
+        let get = axum::http::Request::builder()
+            .uri("/secrets/k")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(get).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no durable record, no secret"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_ne!(&body[..], b"v", "the value is not returned");
+        assert!(
+            !state.audit.lock().await.is_healthy(),
+            "and the chain is now degraded"
         );
     }
 

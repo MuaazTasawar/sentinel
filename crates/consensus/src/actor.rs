@@ -725,6 +725,11 @@ struct SnapshotSender {
 /// peer is sent what it is missing at once.
 pub const MAX_APPENDS_IN_FLIGHT: usize = 4;
 
+/// The most proposals a leader appends together and makes durable with one
+/// write to its log ("group commit"): every `ProposeAndWait` already waiting
+/// in the actor's inbox when one is handled, up to this many.
+pub const MAX_PROPOSAL_BATCH: usize = 128;
+
 /// Per-peer count of the AppendEntries in flight, and the peers a send was
 /// held back for because they were at the limit.
 #[derive(Default)]
@@ -941,6 +946,9 @@ fn spawn_inner(
         let mut last_leader_contact: Option<Instant> = None;
         let leader_lease = Duration::from_millis(election_timeout_range.min_ms);
         let mut heartbeat_tick = tokio::time::interval(heartbeat_interval);
+        // A message read from the inbox while gathering a batch of proposals,
+        // to be handled next.
+        let mut deferred: Option<RaftMessage> = None;
 
         // Makes all pending state changes durable. On failure the actor stops:
         // dropping every reply channel means callers see an error, never an
@@ -1004,7 +1012,12 @@ fn spawn_inner(
             settle_membership_waiters(&state, &mut membership_waiters);
             settle_catch_ups(&state, &mut catch_ups);
             tokio::select! {
-                maybe_msg = rx.recv() => {
+                maybe_msg = async {
+                    match deferred.take() {
+                        Some(msg) => Some(msg),
+                        None => rx.recv().await,
+                    }
+                } => {
                     let Some(msg) = maybe_msg else { break; };
                     match msg {
                         RaftMessage::RequestVote(req, reply) if state.ignores_candidate(req.candidate_id) => {
@@ -1059,19 +1072,43 @@ fn spawn_inner(
                             let _ = reply.send(result);
                         }
                         RaftMessage::ProposeAndWait(command, waiter) => {
-                            match state.append_as_leader(command) {
-                                Ok(index) => {
-                                    persist!();
-                                    pending.insert(index, (state.current_term, waiter));
-                                    for peer in state.peers() {
-                                        replicate!(peer);
+                            // Group commit: take every proposal already
+                            // waiting, append them all, and make them durable
+                            // with one write. Anything else read on the way is
+                            // handled next.
+                            let mut batch = vec![(command, waiter)];
+                            while batch.len() < MAX_PROPOSAL_BATCH {
+                                match rx.try_recv() {
+                                    Ok(RaftMessage::ProposeAndWait(c, w)) => batch.push((c, w)),
+                                    Ok(other) => {
+                                        deferred = Some(other);
+                                        break;
                                     }
-                                    // A single-node cluster commits instantly.
-                                    drain_committed(&mut state, &apply_tx, &mut pending);
+                                    Err(_) => break,
                                 }
-                                Err(e) => {
-                                    let _ = waiter.send(Err(e));
+                            }
+                            let mut appended = false;
+                            for (command, waiter) in batch {
+                                match state.append_as_leader(command) {
+                                    Ok(index) => {
+                                        pending.insert(index, (state.current_term, waiter));
+                                        appended = true;
+                                    }
+                                    Err(e) => {
+                                        let _ = waiter.send(Err(e));
+                                    }
                                 }
+                            }
+                            if appended {
+                                // Before any peer is sent the entries, and
+                                // before anyone is answered. On failure the
+                                // actor stops and every waiter sees an error.
+                                persist!();
+                                for peer in state.peers() {
+                                    replicate!(peer);
+                                }
+                                // A single-node cluster commits instantly.
+                                drain_committed(&mut state, &apply_tx, &mut pending);
                             }
                         }
                         RaftMessage::PreVoteResult(resp, peer) => {
@@ -2540,6 +2577,46 @@ mod tests {
             Box::new(store.clone()),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn proposals_waiting_together_are_made_durable_with_one_log_write() {
+        let store = MemoryStore::new();
+        let (node, mut applied) = single_node(&store);
+        wait_leader(&node).await;
+        let before = store.log_writes();
+        // Sent together: all but the first are waiting in the inbox when the
+        // actor handles the first.
+        let tasks: Vec<_> = (0..64)
+            .map(|i| {
+                let node = node.clone();
+                tokio::spawn(async move {
+                    node.propose_and_wait(format!("p{i}").into_bytes(), Duration::from_secs(10))
+                        .await
+                })
+            })
+            .collect();
+        let mut indexes = Vec::new();
+        for t in tasks {
+            indexes.push(t.await.unwrap().unwrap());
+        }
+        let writes = store.log_writes() - before;
+        assert!(
+            writes <= 8,
+            "64 proposals took {writes} log writes; they should share a few"
+        );
+        // Each got its own index, and every one was committed and applied.
+        indexes.sort();
+        indexes.dedup();
+        assert_eq!(indexes.len(), 64);
+        // The leader's no-op is in the log but not handed to the state machine.
+        let items = next_items(&mut applied, 64).await;
+        assert_eq!(kinds(&items)[63], "E65:p63");
+        assert_eq!(
+            store.snapshot().entries.len(),
+            65,
+            "the no-op and the 64 proposals"
+        );
     }
 
     #[tokio::test]
