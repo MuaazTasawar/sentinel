@@ -163,6 +163,8 @@ enum RaftMessage {
     /// Append a command and reply only when a majority has committed it.
     ProposeAndWait(Vec<u8>, CommitWaiter),
     VoteResult(RequestVoteResponse, u64),
+    /// A voter's answer to this node's PreVote.
+    PreVoteResult(RequestVoteResponse, u64),
     /// Confirm leadership with a majority and report the index a read must
     /// wait for (see [`RaftHandle::read_index`]).
     ReadIndex(oneshot::Sender<Result<u64, ConsensusError>>),
@@ -174,6 +176,11 @@ enum RaftMessage {
         sent_prev_index: u64,
         sent_len: u64,
         resp: AppendEntriesResponse,
+    },
+    /// An AppendEntries this leader sent got no answer (the peer was
+    /// unreachable or too slow): it no longer counts as in flight.
+    AppendFailed {
+        peer: u64,
     },
     Inspect(oneshot::Sender<(Role, u64, u64)>),
     /// A leader sends this node a snapshot.
@@ -711,6 +718,32 @@ struct SnapshotSender {
     failing: HashSet<u64>,
 }
 
+/// The most AppendEntries a leader has outstanding to one peer at a time.
+/// Each proposal and each heartbeat would otherwise send another one, so a
+/// slow or unreachable peer could pile up any number of identical requests
+/// (and spawned tasks) behind it. Once a reply or a failure frees a slot, the
+/// peer is sent what it is missing at once.
+pub const MAX_APPENDS_IN_FLIGHT: usize = 4;
+
+/// Per-peer count of the AppendEntries in flight, and the peers a send was
+/// held back for because they were at the limit.
+#[derive(Default)]
+struct AppendFlow {
+    in_flight: HashMap<u64, usize>,
+    held_back: HashSet<u64>,
+}
+
+impl AppendFlow {
+    /// An AppendEntries to `peer` finished (answered or failed). Returns
+    /// whether a send was held back meanwhile and should go out now.
+    fn finished(&mut self, peer: u64) -> bool {
+        if let Some(n) = self.in_flight.get_mut(&peer) {
+            *n = n.saturating_sub(1);
+        }
+        self.held_back.remove(&peer)
+    }
+}
+
 /// What a node that persists its state starts from.
 struct Durability {
     store: Box<dyn RaftStore>,
@@ -752,6 +785,7 @@ fn drain_committed(
 /// entries it needs were compacted away, the snapshot (one at a time per
 /// peer, and not again straight after a failure). Replies are routed back
 /// into the actor's mailbox.
+#[allow(clippy::too_many_arguments)]
 fn replicate_to(
     state: &RaftState,
     peer: u64,
@@ -760,29 +794,36 @@ fn replicate_to(
     self_tx: &mpsc::Sender<RaftMessage>,
     held: &HeldSnapshot,
     snapshots: &mut SnapshotSender,
+    flow: &mut AppendFlow,
 ) {
     let Some(req) = state.build_append_entries(peer) else {
         send_snapshot(state, peer, transport, self_tx, held, snapshots);
         return;
     };
+    let in_flight = flow.in_flight.entry(peer).or_insert(0);
+    if *in_flight >= MAX_APPENDS_IN_FLIGHT {
+        flow.held_back.insert(peer);
+        return;
+    }
+    *in_flight += 1;
     let transport = transport.clone();
     let reply_tx = self_tx.clone();
     tokio::spawn(async move {
         let sent_term = req.term;
         let sent_prev_index = req.prev_log_index;
         let sent_len = req.entries.len() as u64;
-        if let Ok(resp) = transport.send_append_entries(peer, req).await {
-            let _ = reply_tx
-                .send(RaftMessage::AppendResult {
-                    peer,
-                    sent_term,
-                    sent_round: round,
-                    sent_prev_index,
-                    sent_len,
-                    resp,
-                })
-                .await;
-        }
+        let msg = match transport.send_append_entries(peer, req).await {
+            Ok(resp) => RaftMessage::AppendResult {
+                peer,
+                sent_term,
+                sent_round: round,
+                sent_prev_index,
+                sent_len,
+                resp,
+            },
+            Err(_) => RaftMessage::AppendFailed { peer },
+        };
+        let _ = reply_tx.send(msg).await;
     });
 }
 
@@ -893,6 +934,12 @@ fn spawn_inner(
         }
         let mut election_deadline =
             Instant::now() + random_election_timeout(election_timeout_range);
+        let mut append_flow = AppendFlow::default();
+        // When this node last heard from a leader of its current term. A
+        // PreVote is refused while that was less than the minimum election
+        // timeout ago: the leader is alive, so there is no reason to elect.
+        let mut last_leader_contact: Option<Instant> = None;
+        let leader_lease = Duration::from_millis(election_timeout_range.min_ms);
         let mut heartbeat_tick = tokio::time::interval(heartbeat_interval);
 
         // Makes all pending state changes durable. On failure the actor stops:
@@ -917,8 +964,39 @@ fn spawn_inner(
                     &self_tx,
                     &held,
                     &mut snapshot_sender,
+                    &mut append_flow,
                 )
             };
+        }
+
+        // Stands for election now (after a PreVote quorum, or as the only
+        // voter): a new term, a vote for itself, vote requests to the others.
+        macro_rules! campaign {
+            () => {{
+                let vote_req = state.become_candidate();
+                tracing::debug!(term = state.current_term, "standing for election");
+                persist!();
+                election_deadline =
+                    Instant::now() + random_election_timeout(election_timeout_range);
+                if state.election_won() {
+                    // The only voter.
+                    state.become_leader();
+                    state.on_elected();
+                    persist!();
+                    drain_committed(&mut state, &apply_tx, &mut pending);
+                } else {
+                    for peer in state.peers() {
+                        let transport = transport.clone();
+                        let vote_req = vote_req.clone();
+                        let reply_tx = self_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(resp) = transport.send_request_vote(peer, vote_req).await {
+                                let _ = reply_tx.send(RaftMessage::VoteResult(resp, peer)).await;
+                            }
+                        });
+                    }
+                }
+            }};
         }
 
         loop {
@@ -935,6 +1013,14 @@ fn spawn_inner(
                                 term: state.current_term,
                                 vote_granted: false,
                             });
+                        }
+                        RaftMessage::RequestVote(req, reply) if req.pre_vote => {
+                            // Answered without changing any state (no term,
+                            // no vote, no election timer reset).
+                            let leader_alive = state.role == Role::Leader
+                                || last_leader_contact.is_some_and(|t| t.elapsed() < leader_lease);
+                            let resp = state.handle_pre_vote(&req, leader_alive);
+                            let _ = reply.send(resp);
                         }
                         RaftMessage::RequestVote(req, reply) => {
                             let candidate_term_is_current_or_newer = req.term >= state.current_term;
@@ -956,6 +1042,7 @@ fn spawn_inner(
                             persist!();
                             if from_live_leader {
                                 election_deadline = Instant::now() + random_election_timeout(election_timeout_range);
+                                last_leader_contact = Some(Instant::now());
                             }
                             drain_committed(&mut state, &apply_tx, &mut pending);
                             let _ = reply.send(resp);
@@ -985,6 +1072,16 @@ fn spawn_inner(
                                 Err(e) => {
                                     let _ = waiter.send(Err(e));
                                 }
+                            }
+                        }
+                        RaftMessage::PreVoteResult(resp, peer) => {
+                            let term_before = state.current_term;
+                            if state.record_pre_vote(resp, peer) {
+                                tracing::debug!(term = state.current_term + 1, "a quorum would vote for this node");
+                                campaign!();
+                            } else if state.current_term != term_before {
+                                // Adopted a newer term from the answer.
+                                persist!();
                             }
                         }
                         RaftMessage::VoteResult(resp, peer) => {
@@ -1037,7 +1134,13 @@ fn spawn_inner(
                             if outcome.commit_advanced {
                                 drain_committed(&mut state, &apply_tx, &mut pending);
                             }
-                            if outcome.retry_now {
+                            let held_back = append_flow.finished(peer);
+                            if outcome.retry_now || (held_back && state.role == Role::Leader) {
+                                replicate!(peer);
+                            }
+                        }
+                        RaftMessage::AppendFailed { peer } => {
+                            if append_flow.finished(peer) && state.role == Role::Leader {
                                 replicate!(peer);
                             }
                         }
@@ -1078,6 +1181,7 @@ fn spawn_inner(
                                 persist!();
                                 if from_live_leader {
                                     election_deadline = Instant::now() + random_election_timeout(election_timeout_range);
+                                    last_leader_contact = Some(Instant::now());
                                 }
                                 drain_committed(&mut state, &apply_tx, &mut pending);
                                 let _ = reply.send(decision.response);
@@ -1209,27 +1313,23 @@ fn spawn_inner(
                         election_deadline = Instant::now() + random_election_timeout(election_timeout_range);
                         continue;
                     }
-                    let vote_req = state.become_candidate();
-                    tracing::debug!(term = state.current_term, "election timeout: standing for election");
-                    persist!();
+                    // PreVote first: ask whether a quorum would vote for this
+                    // node, without raising its term. Only then campaign.
+                    let pre_req = state.start_pre_vote();
+                    tracing::debug!(term = pre_req.term, "election timeout: asking for pre-votes");
                     election_deadline = Instant::now() + random_election_timeout(election_timeout_range);
-
-                    if state.election_won() {
+                    if state.pre_vote_won() {
                         // The only voter.
-                        state.become_leader();
-                        state.on_elected();
-                        persist!();
-                        drain_committed(&mut state, &apply_tx, &mut pending);
+                        campaign!();
                         continue;
                     }
-
                     for peer in state.peers() {
                         let transport = transport.clone();
-                        let vote_req = vote_req.clone();
+                        let pre_req = pre_req.clone();
                         let reply_tx = self_tx.clone();
                         tokio::spawn(async move {
-                            if let Ok(resp) = transport.send_request_vote(peer, vote_req).await {
-                                let _ = reply_tx.send(RaftMessage::VoteResult(resp, peer)).await;
+                            if let Ok(resp) = transport.send_request_vote(peer, pre_req).await {
+                                let _ = reply_tx.send(RaftMessage::PreVoteResult(resp, peer)).await;
                             }
                         });
                     }
@@ -2168,6 +2268,7 @@ mod tests {
                 candidate_id: 1,
                 last_log_index: 0,
                 last_log_term: 0,
+                pre_vote: false,
             })
             .await;
         assert!(first.vote_granted);
@@ -2185,6 +2286,7 @@ mod tests {
                 candidate_id: 3,
                 last_log_index: 0,
                 last_log_term: 0,
+                pre_vote: false,
             })
             .await;
         assert!(
@@ -2197,6 +2299,7 @@ mod tests {
                 candidate_id: 1,
                 last_log_index: 0,
                 last_log_term: 0,
+                pre_vote: false,
             })
             .await;
         assert!(
@@ -2220,6 +2323,7 @@ mod tests {
             candidate_id: 1,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         })
         .await;
         node.shutdown().await;
@@ -2237,6 +2341,7 @@ mod tests {
                 candidate_id: 3,
                 last_log_index: 0,
                 last_log_term: 0,
+                pre_vote: false,
             })
             .await;
         assert!(
@@ -2387,7 +2492,7 @@ mod tests {
     // Snapshots in the actor
     // -----------------------------------------------------------------
 
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn kinds(items: &[ApplyItem]) -> Vec<String> {
         items
@@ -2772,8 +2877,10 @@ mod tests {
             _: u64,
             req: RequestVoteRequest,
         ) -> Result<RequestVoteResponse, TransportError> {
+            // Grants like a real voter: a PreVote is answered from the
+            // voter's own (lower) term, a vote from the candidate's.
             Ok(RequestVoteResponse {
-                term: req.term,
+                term: if req.pre_vote { req.term - 1 } else { req.term },
                 vote_granted: true,
             })
         }
@@ -3058,5 +3165,143 @@ mod tests {
         }
         let (role, term, _) = node.inspect().await;
         assert_eq!((role, term), (Role::Follower, 1), "it started an election");
+    }
+
+    // -----------------------------------------------------------------
+    // PreVote and flow control
+    // -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_follower_cut_off_for_many_election_timeouts_rejoins_without_an_election() {
+        let ids = [1, 2, 3];
+        let mut c = spawn_cluster(&ids, Duration::from_millis(20), FAST).await;
+        let leader = c.wait_for_leader(&ids).await;
+        c.propose_ok(&ids, b"before").await;
+        let (_, term, _) = c.handles[&leader].inspect().await;
+        let cut = ids.into_iter().find(|&i| i != leader).unwrap();
+
+        c.isolate(cut);
+        // Ten or more election timeouts alone: it keeps asking for pre-votes
+        // that never arrive, and never raises its term.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let (role, cut_term, _) = c.handles[&cut].inspect().await;
+        assert_eq!(
+            cut_term, term,
+            "a node that cannot win must not raise its term"
+        );
+        assert_ne!(role, Role::Leader);
+
+        c.heal();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let (role, now_term, _) = c.handles[&leader].inspect().await;
+        assert_eq!(
+            (role, now_term),
+            (Role::Leader, term),
+            "the returning node must not depose the leader"
+        );
+        c.propose_ok(&ids, b"after").await;
+        c.wait_until_everyone_applied(&ids, 2).await;
+    }
+
+    /// Node 2 is a perfect follower; node 3 never answers an AppendEntries
+    /// until released, and after that fails every one at once.
+    struct SlowPeer {
+        calls_to_3: AtomicUsize,
+        open_to_3: AtomicUsize,
+        most_open_to_3: AtomicUsize,
+        release: tokio::sync::Notify,
+        released: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for SlowPeer {
+        async fn send_request_vote(
+            &self,
+            _: u64,
+            req: RequestVoteRequest,
+        ) -> Result<RequestVoteResponse, TransportError> {
+            Ok(RequestVoteResponse {
+                term: if req.pre_vote { req.term - 1 } else { req.term },
+                vote_granted: true,
+            })
+        }
+        async fn send_append_entries(
+            &self,
+            peer: u64,
+            req: AppendEntriesRequest,
+        ) -> Result<AppendEntriesResponse, TransportError> {
+            if peer == 2 {
+                return Ok(AppendEntriesResponse {
+                    term: req.term,
+                    success: true,
+                    match_index: Some(req.prev_log_index + req.entries.len() as u64),
+                });
+            }
+            self.calls_to_3.fetch_add(1, Ordering::SeqCst);
+            if !self.released.load(Ordering::SeqCst) {
+                let open = self.open_to_3.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most_open_to_3.fetch_max(open, Ordering::SeqCst);
+                let notified = self.release.notified();
+                if !self.released.load(Ordering::SeqCst) {
+                    notified.await;
+                }
+                self.open_to_3.fetch_sub(1, Ordering::SeqCst);
+            }
+            Err(TransportError::Unreachable(peer))
+        }
+        async fn send_install_snapshot(
+            &self,
+            peer: u64,
+            _: InstallSnapshotRequest,
+        ) -> Result<InstallSnapshotResponse, TransportError> {
+            Err(TransportError::Unreachable(peer))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_answers_has_at_most_a_few_appends_outstanding() {
+        let net = Arc::new(SlowPeer {
+            calls_to_3: AtomicUsize::new(0),
+            open_to_3: AtomicUsize::new(0),
+            most_open_to_3: AtomicUsize::new(0),
+            release: tokio::sync::Notify::new(),
+            released: AtomicBool::new(false),
+        });
+        let (node, _applied) = spawn_raft_actor_persistent(
+            1,
+            vec![2, 3],
+            net.clone(),
+            Duration::from_millis(20),
+            FAST,
+            Box::new(MemoryStore::new()),
+        )
+        .unwrap();
+        wait_leader(&node).await;
+        // Fifty writes and a dozen heartbeats would each have sent node 3
+        // another request.
+        for i in 0..50 {
+            node.propose_and_wait(format!("w{i}").into_bytes(), Duration::from_secs(5))
+                .await
+                .expect("node 2 alone completes the majority");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            net.most_open_to_3.load(Ordering::SeqCst),
+            MAX_APPENDS_IN_FLIGHT,
+            "never more than the limit outstanding"
+        );
+        assert_eq!(net.calls_to_3.load(Ordering::SeqCst), MAX_APPENDS_IN_FLIGHT);
+
+        // Once they fail, the slots are free again: sending resumes.
+        net.released.store(true, Ordering::SeqCst);
+        net.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            net.calls_to_3.load(Ordering::SeqCst) > 2 * MAX_APPENDS_IN_FLIGHT,
+            "failed requests must free their slots"
+        );
+        node.propose_and_wait(b"still".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
     }
 }

@@ -148,17 +148,25 @@ fn a_removed_node_cut_off_before_it_learns_of_it_cannot_keep_disrupting_the_clus
     advance(&mut w, 2_000);
     w.propose_to_leader(cmd("while-cut-off")).unwrap();
 
-    // It comes back still believing it is a voter, with a term inflated by
-    // the elections it held alone. Without PreVote that may cost the cluster
-    // one election (see docs/roadmap.md); what membership guarantees is that
-    // it cannot go on doing so: the voters ignore its vote requests, and it
-    // is never counted in a quorum.
+    // It comes back still believing it is a voter. With PreVote (phase 44)
+    // it never raised its term while it was alone, so it costs the cluster
+    // nothing: the leader and its term stay the same. The voters ignore its
+    // requests, and it is never counted in a quorum.
+    let l1 = leader(&w);
+    let term_before = w.state_of(l1).current_term;
+    assert_eq!(
+        w.state_of(victim).current_term,
+        w.state_of(victim).current_term.min(term_before),
+        "the removed node must not have run up its term"
+    );
     w.network.heal_all();
     settle(&mut w);
     w.check_all().unwrap();
     let l2 = leader(&w);
     assert!(rest.contains(&l2), "the leader must be a member, got {l2}");
+    assert_eq!(l2, l1, "the returning node must not cause an election");
     let term = w.state_of(l2).current_term;
+    assert_eq!(term, term_before, "no election at all");
     advance(&mut w, 5_000);
     w.check_all().unwrap();
     assert_eq!(leader(&w), l2, "the cluster must stay settled");

@@ -9,6 +9,12 @@ pub struct RequestVoteRequest {
     pub candidate_id: u64,
     pub last_log_index: u64,
     pub last_log_term: u64,
+    /// A PreVote (Raft thesis, section 9.6): "would you vote for me at
+    /// `term`?". The candidate has not raised its term, and the receiver
+    /// changes no state to answer. `false` (the default, also for requests
+    /// from nodes that predate PreVote) is an ordinary vote request.
+    #[serde(default)]
+    pub pre_vote: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,11 +81,19 @@ mod tests {
             candidate_id: 2,
             last_log_index: 5,
             last_log_term: 2,
+            pre_vote: true,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: RequestVoteRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.term, 3);
         assert_eq!(back.candidate_id, 2);
+        assert!(back.pre_vote);
+        // A request from a node that predates PreVote is an ordinary vote.
+        let old: RequestVoteRequest = serde_json::from_str(
+            r#"{"term":3,"candidate_id":2,"last_log_index":5,"last_log_term":2}"#,
+        )
+        .unwrap();
+        assert!(!old.pre_vote);
     }
 
     #[test]

@@ -105,8 +105,10 @@ pub mod test_support {
             req: sentinel_consensus::RequestVoteRequest,
         ) -> Result<sentinel_consensus::RequestVoteResponse, sentinel_consensus::TransportError>
         {
+            // Grants like a real voter: a PreVote is answered from the
+            // voter's own (lower) term, a vote from the candidate's.
             Ok(sentinel_consensus::RequestVoteResponse {
-                term: req.term,
+                term: if req.pre_vote { req.term - 1 } else { req.term },
                 vote_granted: true,
             })
         }

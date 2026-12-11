@@ -33,6 +33,8 @@ enum Event {
         to: u64,
         from: u64,
         resp: RequestVoteResponse,
+        /// The answer to a PreVote rather than a vote.
+        pre_vote: bool,
     },
     AppendEntries {
         to: u64,
@@ -171,6 +173,14 @@ pub struct SimWorld {
     /// as the real node gets its peer list again.
     bootstrap: HashMap<u64, Membership>,
     election_timer_gen: HashMap<u64, u64>,
+    /// When each node last heard from a leader of its current term (an
+    /// AppendEntries or InstallSnapshot). Volatile: lost in a crash. A PreVote
+    /// is refused while it is under the minimum election timeout old,
+    /// exactly as the real actor does.
+    last_leader_contact: HashMap<u64, SimTime>,
+    /// Whether nodes use PreVote before standing for election (on, as in the
+    /// real actor; tests may switch it off to compare).
+    pub pre_vote: bool,
     now: SimTime,
     queue: BinaryHeap<Scheduled>,
     seq: u64,
@@ -223,6 +233,8 @@ impl SimWorld {
             persisted: HashMap::new(),
             bootstrap,
             election_timer_gen: HashMap::new(),
+            last_leader_contact: HashMap::new(),
+            pre_vote: true,
             now: SimTime::ZERO,
             queue: BinaryHeap::new(),
             seq: 0,
@@ -354,6 +366,7 @@ impl SimWorld {
         }
         let persisted = self.persist_of(node);
         self.persisted.insert(node, persisted);
+        self.last_leader_contact.remove(&node);
     }
 
     /// What is durable for `node` right now: hard state, whatever log it still
@@ -746,6 +759,39 @@ impl SimWorld {
         }
     }
 
+    /// Whether `node` has a live leader: it is one, or it heard from one
+    /// within the minimum election timeout.
+    fn leader_alive(&self, node: u64) -> bool {
+        self.nodes[&node].role == Role::Leader
+            || self
+                .last_leader_contact
+                .get(&node)
+                .is_some_and(|t| self.now.0 < t.0 + self.election_timeout_range.0)
+    }
+
+    /// Stands for election: a new term, a vote for itself, vote requests.
+    fn campaign(&mut self, node: u64) {
+        let vote_req = self.nodes.get_mut(&node).unwrap().become_candidate();
+        self.reset_election_timer(node);
+        if self.nodes[&node].election_won() {
+            self.win_election(node);
+            return;
+        }
+        let peers = self.nodes[&node].peers();
+        for peer in peers {
+            let req = vote_req.clone();
+            self.send(
+                node,
+                peer,
+                Event::RequestVote {
+                    to: peer,
+                    from: node,
+                    req,
+                },
+            );
+        }
+    }
+
     fn win_election(&mut self, node: u64) {
         self.check_leader_completeness(node);
         let state = self.nodes.get_mut(&node).unwrap();
@@ -776,16 +822,19 @@ impl SimWorld {
                     self.reset_election_timer(node);
                     return;
                 }
-                let vote_req = self.nodes.get_mut(&node).unwrap().become_candidate();
+                if !self.pre_vote {
+                    self.campaign(node);
+                    return;
+                }
+                let pre_req = self.nodes.get_mut(&node).unwrap().start_pre_vote();
                 self.reset_election_timer(node);
-
-                if self.nodes[&node].election_won() {
-                    self.win_election(node);
+                if self.nodes[&node].pre_vote_won() {
+                    self.campaign(node);
                     return;
                 }
                 let peers = self.nodes[&node].peers();
                 for peer in peers {
-                    let req = vote_req.clone();
+                    let req = pre_req.clone();
                     self.send(
                         node,
                         peer,
@@ -806,11 +855,19 @@ impl SimWorld {
                     // Not a voter here: ignored, exactly like the real actor.
                     return;
                 }
-                let term_current_or_newer = req.term >= self.nodes[&to].current_term;
-                let resp = self.nodes.get_mut(&to).unwrap().handle_request_vote(req);
-                if resp.vote_granted || term_current_or_newer {
-                    self.reset_election_timer(to);
-                }
+                let pre_vote = req.pre_vote;
+                let resp = if pre_vote {
+                    // Answered without changing any state, like the actor.
+                    let alive = self.leader_alive(to);
+                    self.nodes[&to].handle_pre_vote(&req, alive)
+                } else {
+                    let term_current_or_newer = req.term >= self.nodes[&to].current_term;
+                    let resp = self.nodes.get_mut(&to).unwrap().handle_request_vote(req);
+                    if resp.vote_granted || term_current_or_newer {
+                        self.reset_election_timer(to);
+                    }
+                    resp
+                };
                 self.send(
                     to,
                     from,
@@ -818,15 +875,25 @@ impl SimWorld {
                         to: from,
                         from: to,
                         resp,
+                        pre_vote,
                     },
                 );
             }
 
-            Event::RequestVoteResp { to, from, resp } => {
+            Event::RequestVoteResp {
+                to,
+                from,
+                resp,
+                pre_vote,
+            } => {
                 if !self.up.contains(&to) {
                     return;
                 }
-                if self.nodes.get_mut(&to).unwrap().record_vote(resp, from) {
+                if pre_vote {
+                    if self.nodes.get_mut(&to).unwrap().record_pre_vote(resp, from) {
+                        self.campaign(to);
+                    }
+                } else if self.nodes.get_mut(&to).unwrap().record_vote(resp, from) {
                     self.win_election(to);
                 }
             }
@@ -843,6 +910,7 @@ impl SimWorld {
                 let resp = self.nodes.get_mut(&to).unwrap().handle_append_entries(req);
                 if from_live_leader {
                     self.reset_election_timer(to);
+                    self.last_leader_contact.insert(to, self.now);
                 }
                 self.drain_applied(to);
                 self.send(
@@ -902,6 +970,7 @@ impl SimWorld {
                     .handle_install_snapshot(&req);
                 if from_live_leader {
                     self.reset_election_timer(to);
+                    self.last_leader_contact.insert(to, self.now);
                 }
                 if decision.install {
                     let Some(image) = self.check_incoming_snapshot(to, &req) else {

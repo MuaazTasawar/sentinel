@@ -94,6 +94,11 @@ pub struct RaftState {
     /// votes (Raft paper, section 6). Not replicated: a new leader starts
     /// with none.
     learners: BTreeSet<u64>,
+    /// A PreVote round in progress: the term it asks about (always
+    /// `current_term + 1` while it is valid) and who said yes, this node
+    /// included. Not persisted; any change of term or contact with a leader
+    /// ends it.
+    pre_votes: Option<(u64, HashSet<u64>)>,
 }
 
 impl RaftState {
@@ -115,6 +120,7 @@ impl RaftState {
             base_from_snapshot: false,
             retiring: BTreeSet::new(),
             learners: BTreeSet::new(),
+            pre_votes: None,
         }
     }
 
@@ -389,6 +395,76 @@ impl RaftState {
             self.voted_for = None;
             self.role = Role::Follower;
             self.votes_received.clear();
+            self.pre_votes = None;
+        }
+    }
+
+    /// Starts a PreVote round instead of an election: asks the voters whether
+    /// they would vote for this node at `current_term + 1`, without raising
+    /// its own term or voting. Only once a quorum says yes
+    /// ([`record_pre_vote`](Self::record_pre_vote)) does the node call
+    /// [`become_candidate`](Self::become_candidate). A node that cannot win
+    /// (cut off, or with a stale log) therefore never raises its term, and
+    /// cannot depose a working leader when it reconnects.
+    pub fn start_pre_vote(&mut self) -> RequestVoteRequest {
+        let term = self.current_term + 1;
+        self.pre_votes = Some((term, HashSet::from([self.node_id])));
+        RequestVoteRequest {
+            term,
+            candidate_id: self.node_id,
+            last_log_index: self.log.last_index(),
+            last_log_term: self.log.last_term(),
+            pre_vote: true,
+        }
+    }
+
+    /// Answers a PreVote **without changing any state**: yes only if the
+    /// candidate asks about a term above this node's, its log is at least
+    /// as up to date, and this node has no live leader (`leader_alive`: the
+    /// caller heard from a leader of the current term within the minimum
+    /// election timeout; a leader always counts itself as live).
+    pub fn handle_pre_vote(
+        &self,
+        req: &RequestVoteRequest,
+        leader_alive: bool,
+    ) -> RequestVoteResponse {
+        let granted = req.term > self.current_term
+            && !leader_alive
+            && self.role != Role::Leader
+            && self.is_log_up_to_date(req.last_log_term, req.last_log_index);
+        RequestVoteResponse {
+            term: self.current_term,
+            vote_granted: granted,
+        }
+    }
+
+    /// Counts a PreVote answer. Returns whether a quorum of the configuration
+    /// in force (both halves of a joint one) would vote for this node, which
+    /// is the signal to start a real election. An answer with a higher term
+    /// is adopted like any other; answers to a round that has since ended
+    /// are ignored.
+    pub fn record_pre_vote(&mut self, resp: RequestVoteResponse, voter_id: u64) -> bool {
+        self.step_down_if_stale(resp.term);
+        let term = self.current_term;
+        match &mut self.pre_votes {
+            Some((round, yes)) if *round == term + 1 && self.role != Role::Leader => {
+                if resp.vote_granted {
+                    yes.insert(voter_id);
+                }
+            }
+            _ => return false,
+        }
+        self.pre_vote_won()
+    }
+
+    /// Whether the PreVote round in progress has a quorum (true at once when
+    /// this node is the only voter).
+    pub fn pre_vote_won(&self) -> bool {
+        match &self.pre_votes {
+            Some((round, yes)) if *round == self.current_term + 1 && self.role != Role::Leader => {
+                self.membership.has_quorum(|id| yes.contains(&id))
+            }
+            _ => false,
         }
     }
 
@@ -398,7 +474,14 @@ impl RaftState {
             || (candidate_last_term == my_term && candidate_last_index >= my_index)
     }
 
+    /// Answers a vote request. A PreVote is never treated as a vote: it is
+    /// answered by [`handle_pre_vote`](Self::handle_pre_vote), changing
+    /// nothing, with only a leader counting as having a live leader (callers
+    /// that know when they last heard from one call `handle_pre_vote`).
     pub fn handle_request_vote(&mut self, req: RequestVoteRequest) -> RequestVoteResponse {
+        if req.pre_vote {
+            return self.handle_pre_vote(&req, self.role == Role::Leader);
+        }
         self.step_down_if_stale(req.term);
 
         if req.term < self.current_term {
@@ -440,6 +523,8 @@ impl RaftState {
         }
 
         self.role = Role::Follower;
+        // A live leader: no reason to campaign.
+        self.pre_votes = None;
 
         match self
             .log
@@ -473,12 +558,14 @@ impl RaftState {
         self.votes_received.insert(self.node_id);
         self.retiring.clear();
         self.learners.clear();
+        self.pre_votes = None;
 
         RequestVoteRequest {
             term: self.current_term,
             candidate_id: self.node_id,
             last_log_index: self.log.last_index(),
             last_log_term: self.log.last_term(),
+            pre_vote: false,
         }
     }
 
@@ -775,6 +862,7 @@ impl RaftState {
         }
         // A valid leader for this term.
         self.role = Role::Follower;
+        self.pre_votes = None;
 
         if index <= self.last_applied {
             return SnapshotDecision {
@@ -884,6 +972,7 @@ mod tests {
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         };
         let resp = follower.handle_request_vote(req);
         assert!(resp.vote_granted);
@@ -898,12 +987,14 @@ mod tests {
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         let resp = follower.handle_request_vote(RequestVoteRequest {
             term: 1,
             candidate_id: 3,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         assert!(!resp.vote_granted);
     }
@@ -916,12 +1007,14 @@ mod tests {
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         let resp = follower.handle_request_vote(RequestVoteRequest {
             term: 1,
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         assert!(resp.vote_granted);
     }
@@ -935,6 +1028,7 @@ mod tests {
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         assert!(!resp.vote_granted);
         assert_eq!(resp.term, 5);
@@ -950,6 +1044,7 @@ mod tests {
             candidate_id: 2,
             last_log_index: 5,
             last_log_term: 1,
+            pre_vote: false,
         };
         let resp = follower.handle_request_vote(req);
         assert!(!resp.vote_granted);
@@ -963,6 +1058,7 @@ mod tests {
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         assert_eq!(node.voted_for, Some(2));
 
@@ -971,6 +1067,7 @@ mod tests {
             candidate_id: 3,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         assert!(resp.vote_granted);
         assert_eq!(node.current_term, 2);
@@ -1090,6 +1187,7 @@ mod tests {
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         };
         follower_a.handle_request_vote(vote_req_2.clone());
         follower_b.handle_request_vote(vote_req_2);
@@ -1104,6 +1202,7 @@ mod tests {
             candidate_id: 3,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         };
         let resp_a = follower_a.handle_request_vote(vote_req_3.clone());
         let resp_b = follower_b.handle_request_vote(vote_req_3);
@@ -1157,6 +1256,7 @@ mod tests {
             candidate_id: 3,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         assert!(
             !other.vote_granted,
@@ -1167,6 +1267,7 @@ mod tests {
             candidate_id: 2,
             last_log_index: 0,
             last_log_term: 0,
+            pre_vote: false,
         });
         assert!(same.vote_granted);
     }
@@ -1441,6 +1542,7 @@ mod tests {
             candidate_id: 3,
             last_log_index: 9,
             last_log_term: 9,
+            pre_vote: false,
         });
         assert_eq!(s.role, Role::Follower);
         s.become_candidate();
@@ -2160,5 +2262,132 @@ mod tests {
         s.add_learner(7).unwrap();
         s.become_candidate();
         assert!(!s.peers().contains(&7));
+    }
+
+    // ---- PreVote ----
+
+    fn node_of(id: u64, voters: &[u64]) -> RaftState {
+        let mut s = RaftState::new(id);
+        s.set_bootstrap_membership(Membership::from_ids(voters.iter().copied()).unwrap());
+        s
+    }
+
+    /// `node` with a log of one entry per term in `terms`.
+    fn with_log(mut s: RaftState, terms: &[u64]) -> RaftState {
+        for &t in terms {
+            s.log.append_new(t, b"x".to_vec());
+            s.current_term = s.current_term.max(t);
+        }
+        s
+    }
+
+    #[test]
+    fn a_pre_vote_changes_nothing_on_either_side_until_a_quorum_says_yes() {
+        let mut c = node_of(1, &[1, 2, 3]);
+        let req = c.start_pre_vote();
+        assert!(req.pre_vote);
+        assert_eq!(req.term, 1, "asks about the next term");
+        assert_eq!(
+            (c.current_term, c.voted_for, c.role),
+            (0, None, Role::Follower)
+        );
+        assert!(!c.pre_vote_won(), "one of three is not a quorum");
+
+        let mut v = node_of(2, &[1, 2, 3]);
+        let resp = v.handle_request_vote(req.clone());
+        assert!(resp.vote_granted);
+        assert_eq!(resp.term, 0, "answered from the voter's own term");
+        assert_eq!(
+            (v.current_term, v.voted_for),
+            (0, None),
+            "the voter changed nothing"
+        );
+
+        assert!(c.record_pre_vote(resp, 2));
+        assert_eq!(
+            c.current_term, 0,
+            "still no new term: the caller campaigns now"
+        );
+        let vote = c.become_candidate();
+        assert!(!vote.pre_vote);
+        assert_eq!(vote.term, 1);
+        assert!(!c.pre_vote_won(), "becoming a candidate ends the round");
+    }
+
+    #[test]
+    fn a_pre_vote_is_refused_with_a_live_leader_a_stale_log_or_an_old_term() {
+        let v = with_log(node_of(2, &[1, 2, 3]), &[1, 2]);
+        let mut c = with_log(node_of(1, &[1, 2, 3]), &[1, 2]);
+        let req = c.start_pre_vote();
+        assert!(v.handle_pre_vote(&req, false).vote_granted);
+        assert!(!v.handle_pre_vote(&req, true).vote_granted, "a live leader");
+
+        let mut behind = with_log(node_of(3, &[1, 2, 3]), &[1]);
+        behind.current_term = 2;
+        let stale = behind.start_pre_vote();
+        assert!(
+            !v.handle_pre_vote(&stale, false).vote_granted,
+            "a log behind the voter's"
+        );
+
+        let mut ahead = v;
+        ahead.current_term = 5;
+        let resp = ahead.handle_pre_vote(&req, false);
+        assert!(
+            !resp.vote_granted,
+            "the voter is already past the asked-for term"
+        );
+        assert_eq!(resp.term, 5);
+        assert!(!c.record_pre_vote(resp, 2));
+        assert_eq!(
+            (c.current_term, c.role),
+            (5, Role::Follower),
+            "adopts the newer term"
+        );
+        assert!(!c.pre_vote_won(), "and the round is over");
+
+        let mut leader = settled_leader();
+        let probe = node_of(3, &[1, 2, 3]).start_pre_vote();
+        let mut probe = probe;
+        probe.term = leader.current_term + 1;
+        probe.last_log_term = leader.current_term;
+        probe.last_log_index = leader.log.last_index();
+        assert!(
+            !leader.handle_pre_vote(&probe, false).vote_granted,
+            "a leader never grants"
+        );
+        // Even through the ordinary entry point a PreVote is not a vote.
+        let term = leader.current_term;
+        assert!(!leader.handle_request_vote(probe).vote_granted);
+        assert_eq!((leader.role, leader.current_term), (Role::Leader, term));
+    }
+
+    #[test]
+    fn hearing_from_a_leader_ends_a_pre_vote_round_and_late_answers_do_not_count() {
+        let mut c = node_of(1, &[1, 2, 3]);
+        c.start_pre_vote();
+        c.handle_append_entries(AppendEntriesRequest {
+            term: 0,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![],
+            leader_commit: 0,
+        });
+        let yes = RequestVoteResponse {
+            term: 0,
+            vote_granted: true,
+        };
+        assert!(!c.record_pre_vote(yes.clone(), 3), "the round ended");
+
+        // A joint configuration needs a quorum of both halves.
+        let mut j = node_of(1, &[1, 2, 3]);
+        j.membership = Membership::from_ids([1, 2, 3])
+            .unwrap()
+            .joint_to(members(&[1, 4, 5]))
+            .unwrap();
+        j.start_pre_vote();
+        assert!(!j.record_pre_vote(yes.clone(), 2), "old half only");
+        assert!(j.record_pre_vote(yes, 4), "both halves");
     }
 }
