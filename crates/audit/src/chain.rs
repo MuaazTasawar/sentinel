@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -55,6 +59,115 @@ fn compute_hash(index: u64, timestamp: &Timestamp, event: &str, prev_hash: &[u8;
 /// appended entry, before `append` returns.
 pub trait AuditSink: Send + std::fmt::Debug {
     fn persist(&mut self, entry: &AuditEntry) -> Result<(), AuditError>;
+
+    /// Writes the entry without waiting for it to be durable, and returns
+    /// what makes it durable (see [`AuditChain::append_deferred`]). The
+    /// default has nothing to defer: it persists and returns `None`.
+    fn write_deferred(&mut self, entry: &AuditEntry) -> Result<Option<Arc<GroupSync>>, AuditError> {
+        self.persist(entry).map(|()| None)
+    }
+}
+
+/// Group commit for an audit file: entries written with
+/// [`AuditSink::write_deferred`] are made durable by whichever caller syncs
+/// first, so many concurrent appends share one fsync instead of queueing for
+/// one each.
+#[derive(Debug)]
+pub struct GroupSync {
+    file: Arc<File>,
+    /// One fsync at a time; whoever waits here finds most of its work done.
+    lock: Mutex<()>,
+    /// How many entries have been written to the file.
+    written: AtomicU64,
+    /// How many entries are known to be durable.
+    synced: AtomicU64,
+    /// How many fsyncs `sync_through` has done.
+    syncs: AtomicU64,
+}
+
+impl GroupSync {
+    pub(crate) fn new(file: Arc<File>, entries: u64) -> Self {
+        Self {
+            file,
+            lock: Mutex::new(()),
+            written: AtomicU64::new(entries),
+            synced: AtomicU64::new(entries),
+            syncs: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Records that entry `index` has been written (not yet synced).
+    pub(crate) fn wrote(&self, index: u64) {
+        self.written.fetch_max(index + 1, Ordering::SeqCst);
+    }
+
+    /// Records that everything written up to entry `index` is durable.
+    pub(crate) fn synced_through(&self, index: u64) {
+        self.written.fetch_max(index + 1, Ordering::SeqCst);
+        self.synced.fetch_max(index + 1, Ordering::SeqCst);
+    }
+
+    /// Blocks until entry `index` is durable: returns at once if another
+    /// caller's fsync already covered it, otherwise syncs the file, which
+    /// covers every entry written so far. Call it off the async runtime.
+    pub fn sync_through(&self, index: u64) -> Result<(), AuditError> {
+        if self.synced.load(Ordering::SeqCst) > index {
+            return Ok(());
+        }
+        let _one_at_a_time = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.synced.load(Ordering::SeqCst) > index {
+            return Ok(());
+        }
+        // Everything written before this read is in the file already, so
+        // this fsync makes all of it durable, not only `index`.
+        let upto = self.written.load(Ordering::SeqCst);
+        self.file
+            .sync_data()
+            .map_err(|e| AuditError::Io(e.to_string()))?;
+        self.synced.fetch_max(upto, Ordering::SeqCst);
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// How many fsyncs [`sync_through`](Self::sync_through) has done.
+    pub fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::SeqCst)
+    }
+}
+
+/// An entry appended with [`AuditChain::append_deferred`]: in the chain and
+/// written, but durable only once [`wait`](Self::wait) returns `Ok`.
+#[derive(Debug)]
+#[must_use = "the entry is not durable until `wait` returns"]
+pub struct DeferredEntry {
+    index: u64,
+    group: Option<Arc<GroupSync>>,
+}
+
+impl DeferredEntry {
+    /// The entry's index in the chain.
+    pub fn index(&self) -> u64 {
+        self.index
+    }
+
+    /// The group sync this entry waits on (`None` if there is nothing to
+    /// wait for).
+    pub fn group(&self) -> Option<&Arc<GroupSync>> {
+        self.group.as_ref()
+    }
+
+    /// Blocks until the entry is durable (at once for a chain in memory, or
+    /// one whose sink persisted it already). Call it off the async runtime.
+    pub fn wait(self) -> Result<(), AuditError> {
+        match self.group {
+            Some(group) => group.sync_through(self.index),
+            None => Ok(()),
+        }
+    }
 }
 
 /// An append-only, hash-chained audit log. Purely in memory by default; give
@@ -125,15 +238,39 @@ impl AuditChain {
         &self.entries
     }
 
-    /// Appends a new event, computing its hash from the current chain
-    /// tip. Returns the entry that was appended.
-    pub fn append(&mut self, event: impl Into<String>) -> &AuditEntry {
+    /// Appends like [`append`](Self::append), but only writes the entry: the
+    /// caller makes it durable with [`DeferredEntry::wait`], outside the
+    /// chain's lock, where concurrent callers share one fsync. A failed
+    /// write degrades the chain at once, as in `append`; a failed sync is
+    /// reported by `wait`, and the caller should then call
+    /// [`mark_degraded`](Self::mark_degraded).
+    pub fn append_deferred(&mut self, event: impl Into<String>) -> DeferredEntry {
+        let entry = self.push(event.into()).clone();
+        let group = match self.sink.as_mut().map(|s| s.write_deferred(&entry)) {
+            Some(Ok(group)) => group,
+            Some(Err(e)) => {
+                self.degraded.get_or_insert_with(|| e.to_string());
+                None
+            }
+            None => None,
+        };
+        DeferredEntry {
+            index: entry.index,
+            group,
+        }
+    }
+
+    /// Marks the chain degraded (sticky), for a failure found outside it,
+    /// such as a deferred entry that could not be synced.
+    pub fn mark_degraded(&mut self, reason: impl Into<String>) {
+        self.degraded.get_or_insert_with(|| reason.into());
+    }
+
+    fn push(&mut self, event: String) -> &AuditEntry {
         let index = self.entries.len() as u64;
         let prev_hash = self.entries.last().map(|e| e.hash).unwrap_or(GENESIS_HASH);
         let timestamp = Timestamp::now();
-        let event = event.into();
         let hash = compute_hash(index, &timestamp, &event, &prev_hash);
-
         self.entries.push(AuditEntry {
             index,
             timestamp,
@@ -141,6 +278,14 @@ impl AuditChain {
             prev_hash,
             hash,
         });
+        self.entries.last().unwrap()
+    }
+
+    /// Appends a new event, computing its hash from the current chain
+    /// tip, and makes it durable before returning. Returns the entry that
+    /// was appended.
+    pub fn append(&mut self, event: impl Into<String>) -> &AuditEntry {
+        self.push(event.into());
         if let Some(sink) = self.sink.as_mut()
             && let Err(e) = sink.persist(self.entries.last().unwrap())
         {

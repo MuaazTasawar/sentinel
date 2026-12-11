@@ -18,6 +18,24 @@ pub trait Storage: Send + Sync {
     async fn put(&self, key: &str, value: Vec<u8>) -> Result<(), StorageError>;
     async fn delete(&self, key: &str) -> Result<(), StorageError>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError>;
+
+    /// Applies several writes in order: `Some(value)` puts, `None` deletes
+    /// (a missing key is not an error). A backend that can makes them atomic
+    /// and durable together, with one commit, which is how the node applies
+    /// many committed entries with one fsync ("group commit"). The default
+    /// writes them one at a time.
+    async fn apply_batch(&self, ops: Vec<(String, Option<Vec<u8>>)>) -> Result<(), StorageError> {
+        for (key, value) in ops {
+            match value {
+                Some(v) => self.put(&key, v).await?,
+                None => match self.delete(&key).await {
+                    Ok(()) | Err(StorageError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        Ok(())
+    }
 }
 
 mod migrate;

@@ -61,12 +61,12 @@ The node under test needs a large `anomaly_min_burst` (the script sets 100000): 
 - **A read costs about 2.3 ms end to end** with one client, including mTLS, the authorization check and a durable audit append. With 8 clients on a 2-core machine that also runs the client, reads saturate the CPU at 400-500 per second and the median rises to 15-20 ms: that is queueing, not the vault getting slower per request.
 - **A linearizable read costs about 0.25 ms more on loopback** (2.65 ms against 2.41 ms with one client on 3 nodes): one heartbeat round to a majority. On a real network it costs one network round trip more; it is opt-in for that reason.
 - **A write on one node takes about 8.7 ms** with one client: the Raft WAL, the storage commit and the audit log are each made durable (fsync) before the client is answered.
-- **Writes on three nodes do not scale with clients.** One client gets 48 writes/s; eight get 57. Each write is made durable separately on every node (the leader's WAL, each follower's WAL, then storage and audit on all three as the entry is applied), and here all three nodes share one disk, so the fsyncs queue behind each other. The code replicates each proposal at once with no limit on requests in flight (checked in `replicate_to`), so the cause is very likely the one-fsync-per-entry design, not a wait in Raft. This is a likely cause, not a measured one: a profile has not been taken.
+- **Writes on three nodes do not scale with clients** (fixed by group commit in phase 45: [§17.6](#176-group-commit-phase-45)). One client gets 48 writes/s; eight get 57. Each write is made durable separately on every node (the leader's WAL, each follower's WAL, then storage and audit on all three as the entry is applied), and here all three nodes share one disk, so the fsyncs queue behind each other. The code replicates each proposal at once with no limit on requests in flight (checked in `replicate_to`), so the cause is very likely the one-fsync-per-entry design, not a wait in Raft. This is a likely cause, not a measured one: a profile has not been taken.
 
 ### 17.4 What these numbers are not
 
 - **Not a multi-host result.** Every node shared one CPU and one disk with the others and with the client; on separate machines each node has its own disk, which removes the contention above and adds a network round trip per write. Phase 41 measures that.
-- **Not a tuned result.** No batching ("group commit": many proposals or many audit entries made durable by one fsync) exists yet; it is on the [roadmap](roadmap.md) and would be the first thing to change for write throughput.
+- **Not a tuned result.** These are the phase-40 numbers, before group commit (phase 45, [§17.6](#176-group-commit-phase-45)).
 - **Not a comparison.** No other vault was measured on this machine, so nothing here says Sentinel is faster or slower than anything else.
 - **Short runs.** 8-10 s per phase, one run each. Expect a few percent of noise between runs; the shape (reads far cheaper than writes, 3-node writes bound by fsyncs) is what to take away, not the exact figures.
 
@@ -84,3 +84,35 @@ The node under test needs a large `anomaly_min_burst` (the script sets 100000): 
 | +20 ms delay | read-consistent | 48.0, 133 ms | 32.2, 210 ms |
 
 **These are not performance results.** The same request varies by a factor of 2-3 between two runs, and run 2 was faster *with* the added delay than without it. On this machine the virtual machine Docker Desktop runs in (four containers doing TLS on two real cores, and every fsync going through a virtual disk) sets the numbers, not the network or Sentinel. They show only that the cluster serves every request correctly while degraded. The `cluster-docker` CI job records the same numbers on a GitHub runner in its artifact; numbers worth quoting need nodes on separate machines.
+
+### 17.6 Group commit (phase 45)
+
+Same laptop and method as [§17.2](#172-results-phase-40), release builds, 8 s per phase, `cluster-test.ps1 -Scenario bench`. "Before" is `main` at the end of phase 44, built and run in the same session, so the two columns share the machine's state that day. One run each, so expect noise of 10-20 % on a laptop; the second 1-node run is shown because the first one's read figure (256/s) was far off both other runs.
+
+**8 concurrent clients (ops/s, p50)**
+
+| Cluster | Phase | Before | After (phase 45) |
+|---|---|--:|--:|
+| 3 nodes | write | 50, 156 ms | **153, 52 ms** |
+| 3 nodes | read | 416, 17 ms | 520, 14 ms |
+| 3 nodes | read-consistent | 393, 19 ms | 440, 16 ms |
+| 1 node | write | 112, 70 ms | **227-270, 26-29 ms** |
+| 1 node | read | 369, 19 ms | 522, 15 ms |
+| 1 node | read-consistent | 430, 18 ms | 530, 14 ms |
+
+**1 client, 3 nodes (ops/s, p50)**
+
+| Phase | Before | After |
+|---|--:|--:|
+| write | 47, 21 ms | 69, 14 ms |
+| read | 360, 2.5 ms | 370, 2.5 ms |
+| read-consistent | 305, 2.9 ms | 336, 2.8 ms |
+
+**What changed and why:**
+
+- **3-node writes with 8 clients tripled** (50 to 153 per second, median 156 ms to 52 ms). That was the finding of §17.3: one fsync per entry per step, on three nodes sharing one disk. Now proposals that wait together share the leader's WAL fsync, entries applied together share one storage commit, and their audit records share one fsync ([§5.14](concepts.md#514-group-commit-phase-45)). Writes now scale with clients; before, 8 clients were barely faster than 1.
+- **A single client got faster too** (47 to 69 writes per second), which batching cannot explain: one client never has two requests waiting together. The reason is that applying an entry is now one storage commit instead of two, because the applied-index checkpoint goes into the same transaction as the value.
+- **Reads improved by 15-40 %** with 8 clients, from the audit fsync no longer being taken under the chain's lock. Reads remain bound by the CPU of a 2-core machine running the client and every node, so the gain is smaller than for writes.
+- Every run: 0 failed requests, no seal, every audit chain verified afterwards.
+
+**Not measured:** separate machines, where each node has its own disk and a write costs a network round trip; and the multi-container numbers of §17.5 (Docker was not running).

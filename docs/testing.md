@@ -28,16 +28,16 @@ This table is the only place the test counts are written down. CI (the `build an
 | Crate (package) | Tests (unit + integration files) |
 |---|:-:|
 | `sentinel-crypto` | 41 + 8 property |
-| `sentinel-storage` | 14 |
-| `sentinel-audit` | 27 + 5 |
-| `sentinel-consensus` | 169 |
+| `sentinel-storage` | 15 |
+| `sentinel-audit` | 30 + 5 |
+| `sentinel-consensus` | 170 |
 | `sentinel-anomaly` | 18 |
-| `sentinel-node` | 193 |
+| `sentinel-node` | 196 |
 | `sentinel-sim` | 26 + 8 + 4 + 2 + 7 + 8 |
 | `sentinel-cli` | 50 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 582 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 590 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -209,3 +209,5 @@ It also runs in CI as the non-blocking `cluster-docker` job on `ubuntu-latest`, 
 - *One machine.* The containers share one CPU and one disk; separate VMs or hosts have not been tried.
 
 **PreVote and the in-flight limit (phase 44).** Both are in the library, so the simulator, the actor and the node all use them ([§5.6](concepts.md#56-raft-consensus)). Tests: three `RaftState` unit tests (a PreVote changes nothing on either side until a quorum says yes; it is refused with a live leader, a stale log or an old term, and a leader never grants one; contact with a leader ends a round, and a joint configuration needs both halves). Two actor tests: a follower cut off for 1.5 s (about ten election timeouts) keeps its term and rejoins without deposing the leader; and against a peer that never answers, at most four AppendEntries are ever outstanding through 50 writes and a dozen heartbeats, and sending resumes once they fail. Simulator: a follower of five cut off for 10 s (a hundred election timeouts) never raises its term and the leader keeps its term on its return, in 20 seeds. The control, the same history with PreVote switched off (`SimWorld::pre_vote = false`), costs an election in all 20 seeds, which shows the test can fail. The 42a test of a removed node that was cut off now requires no election at all, where before it allowed one. All existing simulator histories (300 random ones with faults and membership changes) pass with PreVote on. Mutation checks: ignoring a live leader, sending without the limit, not reporting failed sends, campaigning without a PreVote round, and keeping a round after hearing from a leader each make a test fail. Removing the round's term check changes nothing, because every change of term already ends the round; that check is defensive. **With real processes** (Windows 10, Windows PowerShell 5.1, debug builds, one run each): `cluster-test.ps1` passed 44 of 44, and its chaos scenario (6 kills, 4 pauses, 1,115 of 1,146 writes acknowledged, every one present on all three nodes) ended at **term 5**. The chaos runs recorded in [§11.6](#116-the-real-process-scenarios-as-a-script-phase-21a), with similar fault counts, ended at terms 18 to 47, because each paused node ran up its term alone. One run is not a measurement, but it is the effect PreVote should have. The `members` scenario passed 20 of 20. The multi-container scenarios with real network partitions were not run locally (Docker was not running); CI runs them.
+
+**Group commit (phase 45).** Eight tests ([§5.14](concepts.md#514-group-commit-phase-45)). Storage: a batch applies puts and deletes in order (a later put wins, put-then-delete leaves nothing) and survives a reopen. Consensus: 64 concurrent proposals on a leader are made durable with at most 8 log writes (in practice one or two), each gets its own index, and all are applied in order. State machine: 52 entries waiting together take one or two storage commits, and a compare-and-swap and a delete later in the batch see the earlier entries' writes; a batch whose commit fails leaves nothing behind (no value, no applied index) and stops the loop. Audit: ten deferred entries are made durable by one fsync, and the other nine waiters return without syncing; a durable append covers deferred entries before it; 200 deferred appends from 8 threads all survive a restart and verify; a chain in memory has nothing to wait for. Node: a read whose audit record cannot be saved is refused with 503, and the chain is degraded. The snapshot tests of phase 37 caught a real change of behaviour: batches made snapshots land at the end of a batch instead of exactly every `threshold` entries, so a batch now ends at the snapshot point. Mutation checks: taking proposals one at a time, applying entries one at a time, an overlay that does not see its own writes, a batch that ignores the snapshot point, every waiter doing its own fsync (both "already covered?" checks removed), and answering a read whose record failed each make a test fail. Removing only the second check, the one made after taking the sync lock, is not caught: it matters only when a waiter queues behind another's fsync, which a deterministic test does not produce. Not tested: an fsync that fails *after* the write succeeded (the write failure is tested, and both take the same path in the handler). With real processes (debug builds, one run each): `cluster-test.ps1` passed 44 of 44, its chaos scenario acknowledging 1,542 of 1,578 writes through 6 kills and 4 pauses (1,115 in phase 44), every one present on all three nodes; `members` passed 20 of 20. Benchmarks are in [§17.6](performance.md#176-group-commit-phase-45).
