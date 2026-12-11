@@ -30,14 +30,14 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-crypto` | 41 + 8 property |
 | `sentinel-storage` | 14 |
 | `sentinel-audit` | 27 + 5 |
-| `sentinel-consensus` | 164 |
+| `sentinel-consensus` | 169 |
 | `sentinel-anomaly` | 18 |
 | `sentinel-node` | 193 |
-| `sentinel-sim` | 26 + 8 + 4 + 7 + 8 |
+| `sentinel-sim` | 26 + 8 + 4 + 2 + 7 + 8 |
 | `sentinel-cli` | 50 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 575 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 582 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -204,8 +204,8 @@ It also runs in CI as the non-blocking `cluster-docker` job on `ubuntu-latest`, 
 
 **What it did not fix, and what is still open:**
 
-- *No PreVote.* The cut-off node keeps standing for election (about 20 candidacies during a 15-second partition), raising its term each time; when it rejoins, its higher term forces the healthy leader to step down and a new election to run. Raft's PreVote extension prevents that: a node first asks whether it could win before raising its term.
-- *No limit on requests in flight to a peer.* The leader starts a new AppendEntries on every heartbeat and every proposal whatever is still outstanding, so a slow or unreachable peer collects a pile of requests, each wanting its own TCP and TLS connection. The node logs showed thousands of failed peer handshakes in bursts. Sending at most one (or a few) AppendEntries per peer at a time would remove the pile-up and also batch entries, which helps the write throughput finding in [§17.3](performance.md#173-what-the-numbers-say).
+- *No PreVote* (**done in phase 44**, see below). The cut-off node keeps standing for election (about 20 candidacies during a 15-second partition), raising its term each time; when it rejoins, its higher term forces the healthy leader to step down and a new election to run. Raft's PreVote extension prevents that: a node first asks whether it could win before raising its term.
+- *No limit on requests in flight to a peer* (**done in phase 44**: at most four). The leader starts a new AppendEntries on every heartbeat and every proposal whatever is still outstanding, so a slow or unreachable peer collects a pile of requests, each wanting its own TCP and TLS connection. The node logs showed thousands of failed peer handshakes in bursts. Sending at most one (or a few) AppendEntries per peer at a time would remove the pile-up and also batch entries, which helps the write throughput finding in [§17.3](performance.md#173-what-the-numbers-say).
 - *One machine.* The containers share one CPU and one disk; separate VMs or hosts have not been tried.
 
-Both protocol changes are on the [roadmap](roadmap.md).
+**PreVote and the in-flight limit (phase 44).** Both are in the library, so the simulator, the actor and the node all use them ([§5.6](concepts.md#56-raft-consensus)). Tests: three `RaftState` unit tests (a PreVote changes nothing on either side until a quorum says yes; it is refused with a live leader, a stale log or an old term, and a leader never grants one; contact with a leader ends a round, and a joint configuration needs both halves). Two actor tests: a follower cut off for 1.5 s (about ten election timeouts) keeps its term and rejoins without deposing the leader; and against a peer that never answers, at most four AppendEntries are ever outstanding through 50 writes and a dozen heartbeats, and sending resumes once they fail. Simulator: a follower of five cut off for 10 s (a hundred election timeouts) never raises its term and the leader keeps its term on its return, in 20 seeds. The control, the same history with PreVote switched off (`SimWorld::pre_vote = false`), costs an election in all 20 seeds, which shows the test can fail. The 42a test of a removed node that was cut off now requires no election at all, where before it allowed one. All existing simulator histories (300 random ones with faults and membership changes) pass with PreVote on. Mutation checks: ignoring a live leader, sending without the limit, not reporting failed sends, campaigning without a PreVote round, and keeping a round after hearing from a leader each make a test fail. Removing the round's term check changes nothing, because every change of term already ends the round; that check is defensive. **With real processes** (Windows 10, Windows PowerShell 5.1, debug builds, one run each): `cluster-test.ps1` passed 44 of 44, and its chaos scenario (6 kills, 4 pauses, 1,115 of 1,146 writes acknowledged, every one present on all three nodes) ended at **term 5**. The chaos runs recorded in [§11.6](#116-the-real-process-scenarios-as-a-script-phase-21a), with similar fault counts, ended at terms 18 to 47, because each paused node ran up its term alone. One run is not a measurement, but it is the effect PreVote should have. The `members` scenario passed 20 of 20. The multi-container scenarios with real network partitions were not run locally (Docker was not running); CI runs them.

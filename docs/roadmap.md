@@ -35,8 +35,8 @@
 - [ ] Signed releases (for example Sigstore or minisign) and a container image.
 - [x] Benchmarks: `sentinel-cli bench` and `cluster-test.ps1 -Scenario bench`; results for 1 and 3 nodes in [§17](performance.md#17-performance) (phase 40).
 - [x] Multi-container cluster scenarios with real network faults (`tc netem`, `iptables`), in CI as a non-blocking job; configurable Raft timing with safer defaults, and election logging (phase 41, [§11.7](testing.md#117-the-multi-container-scenarios-phase-41)).
-- [ ] Raft PreVote, so a node coming back from a partition does not force a new election ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)).
-- [ ] At most one (or a few) AppendEntries in flight per peer, batching what is pending, instead of a new request per heartbeat and per proposal ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)).
+- [x] Raft PreVote, so a node coming back from a partition does not force a new election (phase 44, [§5.6](concepts.md#56-raft-consensus)).
+- [x] At most four AppendEntries in flight per peer; a held-back send goes out as soon as a slot frees, carrying everything pending (phase 44, [§5.6](concepts.md#56-raft-consensus)).
 - [ ] Group commit: make many proposals, applies and audit entries durable with one fsync. On one machine, 3-node writes do not scale with clients ([§17.3](performance.md#173-what-the-numbers-say)).
 
 **Done in phases 12-19:** everything in [§13.1](security.md#131-resolved).
