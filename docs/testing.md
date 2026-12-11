@@ -27,11 +27,10 @@ This table is the only place the test counts are written down. CI (the `build an
 
 | Crate (package) | Tests (unit + integration files) |
 |---|:-:|
-| `sentinel-crypto` | 36 + 8 property |
+| `sentinel-crypto` | 41 + 8 property |
 | `sentinel-storage` | 14 |
 | `sentinel-audit` | 27 + 5 |
 | `sentinel-consensus` | 164 |
-| `sentinel-hardware` | 5 |
 | `sentinel-anomaly` | 18 |
 | `sentinel-node` | 193 |
 | `sentinel-sim` | 26 + 8 + 4 + 7 + 8 |
@@ -107,14 +106,13 @@ Two findings from building it, neither a mutation result: a hang in my own HTTP 
 
 | Item | Why |
 |---|---|
-| YubiKey PIV decryption on hardware | No device; the code is believed to be wrong for ECC keys (see [§13](security.md#13-known-limitations--findings)) |
 | Long `cargo-fuzz` campaigns | Needs nightly. A **non-blocking** CI job (`continue-on-error`) fuzzes each of the three targets for 45 s. In CI run #8 the individual steps were checked and ticked (the fuzz step took 2 min 46 s) and no crash was reported. 45 s per target is a smoke test, not a campaign: it shows the targets build and survive a short run, not that `decrypt` and friends are robust. Since the job is non-blocking, check its steps (not just the overall tick) after any change to the crypto crate |
 | Miri | Needs nightly; the crypto crate calls `mlock`/`VirtualLock`, which Miri cannot execute |
 | Clusters larger than 5 nodes, real multi-host networks, sustained load | Only single-machine, loopback runs |
 | macOS | The **non-blocking** CI job built and tested phase 20a green, checked step by step on the pull request (not just the overall tick). It has been seen on one change only, and nobody has run the node on a Mac |
 | Real power loss and the fsync-before-rename ordering of snapshot and WAL replacement | The crash tests copy the data directory between the steps; they cannot cut power or reorder disk writes. The ordering is correct by construction (and was reviewed), but not something a test here can prove |
 | The weekly 10-minute `fuzz-long` workflow | Has never run |
-| Snapshots between real `sentinel-node` processes across **several hosts** | The real-process runs ([§11.5](#115-a-real-process-run-of-snapshots-phase-20b-step-4) on Linux, [§11.6](#116-the-real-process-scenarios-as-a-script-phase-21a) on Windows) used three nodes on one machine over loopback. Nothing about snapshots has been run with the real binaries over a real network, with real latency or a firewall, or with the YubiKey share format instead of plain shares |
+| Snapshots between real `sentinel-node` processes across **several hosts** | The real-process runs ([§11.5](#115-a-real-process-run-of-snapshots-phase-20b-step-4) on Linux, [§11.6](#116-the-real-process-scenarios-as-a-script-phase-21a) on Windows) used three nodes on one machine over loopback. Nothing about snapshots has been run with the real binaries over a real network, with real latency or a firewall, or with passphrase-protected shares instead of plain ones |
 | A cluster of mixed versions during an upgrade | Not tried; see [§5.13](concepts.md#513-log-compaction-and-snapshots-library-level-not-yet-in-the-node) |
 
 

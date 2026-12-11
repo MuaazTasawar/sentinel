@@ -79,18 +79,16 @@ Split a secret into `N` shares so that any `K` reconstruct it but any `K−1` re
 
 > **A property worth understanding:** Shamir has **no integrity check**. Combining too few or wrong shares does not error — it silently returns garbage that looks like a secret. That is why the node verifies every reconstructed KEK against a **key canary** (`sentinel_crypto::canary`: a known plaintext encrypted under the KEK, created by `sentinel-cli init` and installed at startup) before accepting it. `combine_shares` does not know the threshold and `QuorumUnseal` only guards the count, so the canary is what turns "some bytes came out" into "this is the vault's key".
 
-### 5.3 Hardware-rooted unsealing (YubiKey PIV)
+### 5.3 Holder shares and the unseal quorum
 
-PIV is a smart-card standard; a PIV-enabled YubiKey holds a private key that **never leaves the device**. Each Shamir share is meant to be encrypted to one holder's PIV public key at provisioning time, so recovering it requires that physical key plus its PIN (plus a touch, depending on slot policy).
-
-**Code (deliberately split in two):**
+Each key holder keeps one Shamir share, in a file that `sentinel-cli init` encrypts under a key derived from that holder's passphrase (Argon2id + AES-256-GCM; the holder's name is authenticated with it, so files cannot be swapped). To unseal, each holder runs `sentinel-cli unseal-file` (alias `unseal`) on their own machine: the share is decrypted there and only that one share goes to the node over mTLS. The node counts the quorum:
 
 | File | Role | Verified how |
 |---|---|---|
-| `hardware/src/quorum.rs` | Pure composition logic: collect fragments in any order, reject a repeated `holder_id`, reconstruct at threshold. Touches no `yubikey` types. | 5 unit tests, including "one holder touching twice cannot fake a 2-of-3 quorum" |
-| `hardware/src/yubikey_piv.rs` | `YubiKeyUnsealer::decrypt_share(pin, encrypted_share)` — open device, verify PIN, PIV-decrypt (slot 9d "Key Management"). | **Never run against a physical device.** |
+| `crypto/src/quorum.rs` | `QuorumUnseal`: collect shares in any order, refuse a second share from the same `holder_id`, rebuild the key at the threshold. Used for unseal and for both halves of a rekey. | 5 unit tests, including "one holder submitting twice cannot fake a 2-of-3 quorum" |
+| `api/src/handlers/unseal.rs` | The unseal session on the node; the rebuilt key is accepted only if it opens the canary | Route and handler tests; every real-process scenario unseals this way |
 
-> ⚠️ **Worth double-checking before relying on it:** the code requests `AlgorithmId::EccP256` through `yubikey::piv::decrypt_data`. PIV's *decrypt* operation is defined for RSA keys, whereas ECC keys on PIV perform ECDH key agreement. Confirm against the `yubikey` crate's documentation (or use an RSA slot) when you first test on real hardware. This is not just a doubt: it is the main open finding in [§13](security.md#13-known-limitations--findings). `sentinel-cli init` does **not** use hardware; it protects each share with its holder's passphrase (Argon2id + AES-256-GCM), and no tool in the repo encrypts a share to a YubiKey.
+**Hardware keys (removed in phase 43).** Earlier versions had a YubiKey PIV path in a `sentinel-hardware` crate. It was never run against a device, and it was believed wrong: it asked PIV to *decrypt* with an ECC P-256 key, but ECC keys on a PIV card perform ECDH key agreement, not decryption. `init` never used it, and it pulled the PC/SC smart-card library and two crates with security advisories into the build. It was removed rather than kept as untested code; the quorum logic moved to `sentinel-crypto`. A hardware second factor would be a new design (an RSA slot, or ECDH with a hybrid scheme), built and tested against a real device.
 
 ### 5.4 Memory hygiene: `mlock` and zeroize
 

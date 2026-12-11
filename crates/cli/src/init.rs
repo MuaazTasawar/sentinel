@@ -12,9 +12,6 @@
 //!   the holder's passphrase with Argon2id, using AES-256-GCM. The holder's
 //!   name is authenticated inside the ciphertext, so files cannot be swapped.
 //! * `plain`: the share as hex. For development and automation only.
-//!
-//! Hardware (YubiKey) protection is deliberately not offered here: that code
-//! path has never been run against a device (see `sentinel-hardware`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

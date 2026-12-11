@@ -6,7 +6,7 @@
 
 **Next, in rough priority order:**
 
-- [ ] Resolve the hardware-key design on a real device (see [§13.2-1](security.md#132-remaining)), then re-enable hardware shares in `init`. This also removes the two accepted advisories ([§13.2-13](security.md#132-remaining)).
+- [x] Remove the unverified hardware-key (YubiKey PIV) path, the `sentinel-hardware` crate, the PC/SC dependency and the two advisories it brought in (phase 43, [§13.2-1](security.md#132-remaining)). Hardware-protected shares would be a new design, tested on a real device from the start.
 - [x] Replace the `sled` backend with `redb`, migrating existing data on the first start (phase 37).
 - [ ] Drop the sled migration path (and with it `sled`, `fxhash`, `instant`) once every deployment has started on phase 37 or later.
 - [ ] Plan the `bincode` 1.x format migration ([§13.2-14](security.md#132-remaining)).

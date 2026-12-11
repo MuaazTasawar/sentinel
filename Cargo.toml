@@ -6,7 +6,6 @@ members = [
     "crates/crypto",
     "crates/storage",
     "crates/audit",
-    "crates/hardware",
     "crates/consensus",
     "crates/anomaly",
     "crates/sim",

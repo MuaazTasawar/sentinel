@@ -14,7 +14,7 @@ Commands that talk to a node take `--node <URL> --cert <PEM> --key <PEM> --ca <P
 | `pki issue --ca DIR --out DIR --cn NAME [--kind node\|client] [--san HOST]... [--uri URI]... [--days N]` | Issue `<cn>.crt` / `<cn>.key`. `node` certs (server + client auth) need at least one `--san`; `client` certs are client-auth only. `--uri` adds a URI SAN (for example a SPIFFE ID) that a `uri:` policy entry can name. |
 | `pki fingerprint FILE` | Print `sha256:<hex>` for a certificate: the policy entry that names exactly that certificate. |
 | `init --holder NAME... --threshold K --out DIR [--format passphrase\|plain] [--passphrase-env-prefix P]` | Provision a vault: generate the root key (never written to disk), split it K-of-N, write `canary.bin`, one share file per holder, and `PROVISIONING.txt`. Self-tests by rebuilding the key from the files it wrote. Refuses to write into a non-empty directory. |
-| `unseal-file --file share-<name>.enc [--passphrase-env VAR]` + node flags | A holder decrypts their share locally and submits just that share. |
+| `unseal-file --file share-<name>.enc [--passphrase-env VAR]` + node flags | A holder decrypts their share locally and submits just that share; each holder of a quorum runs it once. Also available as `unseal` (since phase 43; before, `unseal` was the removed YubiKey command). |
 | `submit-share --holder NAME` + node flags | Submit one already-decrypted share (hex on stdin). **Scripting and tests only**: it puts a plaintext share in your shell. |
 | `seal` / `reset-unseal` + node flags | Seal a node now / discard a half-finished unseal session. |
 | `rewrap [--dry-run]` + node flags | Upgrade every secret not yet in the current format (v3, under the keyring's active term) ([§5.1](concepts.md#51-envelope-encryption)). Run against the leader; prints the counts, the names of values that could not be decrypted, and whether `allow_legacy_envelopes` can now be turned off. Waits up to 10 minutes. |
@@ -23,7 +23,6 @@ Commands that talk to a node take `--node <URL> --cert <PEM> --key <PEM> --ca <P
 | `rekey start --canary FILE` / `rekey share --file FILE [--new] [--passphrase-env VAR]` / `rekey status` / `rekey cancel` + node flags | Replace the root key with the one behind a new set of shares from `init` ([§5.1](concepts.md#51-envelope-encryption)). A share is decrypted locally, as with `unseal-file`; `--new` marks one of the new set. |
 | `bench [--workers N] [--seconds S] [--value-bytes B] [--keys K] [--prefix P] [--phases write,read,read-consistent] [--json]` + node flags | Measure throughput and latency: N concurrent clients, each with its own mTLS connection, write and read real secrets for S seconds per phase. Run against the leader with a writer certificate, on a node with a large `anomaly_min_burst` ([§17](performance.md#17-performance)). |
 | `verify [PATH] [--expect-tip HASH] [--expect-entries N] [--allow-torn-tail]` | Verify an audit log (the node's JSON-lines file or a JSON-array export). Exit code is non-zero on any failure. |
-| `unseal [--manifest FILE]` + node flags | Interactive YubiKey unseal. **Unverified on hardware**; see [§13](security.md#13-known-limitations--findings). |
 
 ### `verify`: what it can and cannot prove
 

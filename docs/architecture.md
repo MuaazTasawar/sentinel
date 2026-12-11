@@ -44,7 +44,6 @@ flowchart TB
         SL[("sentinel-storage<br/>redb on disk")]
     end
 
-    HW["sentinel-hardware<br/>QuorumUnseal + YubiKey PIV"]
     SIM["sentinel-sim<br/>virtual clock + network<br/>drives real RaftState"]
 
     OP -->|"HTTPS + client cert"| TLS
@@ -87,15 +86,16 @@ flowchart TB
               ┌─────▼───┐ ┌─▼─────┐ ┌▼──────┐ ┌▼───────┐ ┌▼────────┐
               │ crypto  │ │storage│ │ audit │ │consen- │ │ anomaly │
               │ AES-GCM │ │ redb  │ │ hash  │ │sus Raft│ │ z-score │
-              │ Shamir  │ │       │ │ chain │ │        │ │ + seal  │
+              │ Shamir, │ │       │ │ chain │ │        │ │ + seal  │
+              │ quorum, │ │       │ │       │ │        │ │         │
               │ mlock   │ │       │ │       │ │        │ │         │
               └─────────┘ └───────┘ └───────┘ └───▲────┘ └─────────┘
                                                   │ same RaftState type
-      ┌────────────────────┐              ┌───────┴─────────┐
-      │ sentinel-hardware  │              │  sentinel-sim   │
-      │ Shamir quorum +    │              │ virtual time +  │
-      │ YubiKey PIV (CLI)  │              │ chaos network   │
-      └────────────────────┘              └─────────────────┘
+                                          ┌───────┴─────────┐
+                                          │  sentinel-sim   │
+                                          │ virtual time +  │
+                                          │ chaos network   │
+                                          └─────────────────┘
 ```
 
 ### 3.3 Crate dependency graph
@@ -109,22 +109,18 @@ flowchart LR
     AUDIT["sentinel-audit"]
     CONSENSUS["sentinel-consensus"]
     ANOMALY["sentinel-anomaly"]
-    HARDWARE["sentinel-hardware"]
     SIM["sentinel-sim"]
     NODE["sentinel-node<br/>(crates/api)"]
     CLIB["sentinel-cli"]
 
-    HARDWARE --> CRYPTO
     SIM --> CONSENSUS
     NODE --> CRYPTO
     NODE --> STORAGE
     NODE --> AUDIT
     NODE --> CONSENSUS
     NODE --> ANOMALY
-    NODE --> HARDWARE
     CLIB --> AUDIT
     CLIB --> CRYPTO
-    CLIB --> HARDWARE
 ```
 
 ### 3.4 Network surface

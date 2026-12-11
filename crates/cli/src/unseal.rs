@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Args;
-use sentinel_hardware::{HardwareError, YubiKeyUnsealer};
 use serde_json::{Value, json};
 
 /// Connection details for talking to a running `sentinel-node` over mTLS.
@@ -353,49 +352,6 @@ pub fn parse_submit_response(status: u16, body: &Value) -> anyhow::Result<Submit
 
 pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Interactive unseal: prompts each key holder in turn to plug in their
-/// YubiKey, decrypts *only that holder's share* on the device, and sends it
-/// to the node. The node counts the quorum and verifies the reconstructed
-/// key; this tool never assembles the key itself.
-pub fn run(client: &NodeClient, encrypted_shares: &[(String, Vec<u8>)]) -> anyhow::Result<()> {
-    let unsealer = YubiKeyUnsealer::new(yubikey::piv::SlotId::KeyManagement);
-    outln!(
-        "Sentinel unseal: {} key holders available.",
-        encrypted_shares.len()
-    );
-
-    for (holder_id, encrypted_share) in encrypted_shares {
-        outln!("\nInsert {holder_id}'s YubiKey and press Enter (or Ctrl+C to abort)...");
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf)?;
-
-        let pin = rpassword::prompt_password(format!("PIN for {holder_id}: "))?;
-
-        match unsealer.decrypt_share(pin.as_bytes(), encrypted_share) {
-            Ok(decrypted) => match client.submit_share(holder_id, &to_hex(&decrypted)) {
-                Ok(SubmitOutcome::Unsealed) => {
-                    outln!("  [ok] {holder_id} confirmed. Quorum reached: the node is unsealed.");
-                    return Ok(());
-                }
-                Ok(SubmitOutcome::Pending {
-                    contributed,
-                    threshold,
-                }) => {
-                    outln!("  [ok] {holder_id} confirmed ({contributed}/{threshold} so far)");
-                }
-                Err(e) => outln!("  [x] {holder_id}: {e:#}"),
-            },
-            Err(HardwareError::NoDeviceFound) => outln!("  [x] no YubiKey detected, try again"),
-            Err(HardwareError::IncorrectPin) => outln!("  [x] incorrect PIN for {holder_id}"),
-            Err(e) => outln!("  [x] {holder_id}: {e}"),
-        }
-    }
-
-    bail!(
-        "ran out of key holders before the node reported a quorum; run again, or use `reset-unseal` to start clean"
-    )
 }
 
 #[cfg(test)]

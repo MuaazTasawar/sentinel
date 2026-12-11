@@ -23,19 +23,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Unseal a running node: each key holder touches their YubiKey and the
-    /// node verifies the quorum.
-    Unseal {
-        #[command(flatten)]
-        node: NodeArgs,
-        /// Path to a JSON file listing `[holder id, path to their encrypted
-        /// Shamir share]` pairs (produced at provisioning time).
-        #[arg(long, default_value = "unseal-manifest.json")]
-        manifest: PathBuf,
-    },
-    /// Submit one already-decrypted share (hex, read from stdin) without a
-    /// YubiKey. For scripted setups and testing: it puts a plaintext share
-    /// in your shell, so do not use it where hardware keys are required.
+    /// Submit one already-decrypted share (hex, read from stdin). For
+    /// scripted setups and testing only: it puts a plaintext share in your
+    /// shell. Holders should use `unseal-file` instead.
     SubmitShare {
         #[command(flatten)]
         node: NodeArgs,
@@ -141,7 +131,9 @@ enum Commands {
         passphrase_env_prefix: Option<String>,
     },
     /// Unseal one share: a holder decrypts their passphrase-protected share
-    /// file locally and submits just that share to the node.
+    /// file locally and submits just that share to the node. Each holder of
+    /// a quorum runs it once.
+    #[command(visible_alias = "unseal")]
     UnsealFile {
         #[command(flatten)]
         node: NodeArgs,
@@ -340,24 +332,6 @@ fn passphrase_for(holder: &str, prefix: &Option<String>) -> anyhow::Result<Strin
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Unseal { node, manifest } => {
-            let raw = std::fs::read_to_string(&manifest)
-                .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", manifest.display()))?;
-            let manifest_entries: Vec<(String, String)> = serde_json::from_str(&raw)
-                .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", manifest.display()))?;
-            let encrypted_shares: Vec<(String, Vec<u8>)> = manifest_entries
-                .into_iter()
-                .map(|(holder, path)| -> anyhow::Result<(String, Vec<u8>)> {
-                    let bytes = std::fs::read(&path).map_err(|e| {
-                        anyhow::anyhow!("failed to read share for {holder} at {path}: {e}")
-                    })?;
-                    Ok((holder, bytes))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-
-            let client = NodeClient::connect(&node)?;
-            unseal::run(&client, &encrypted_shares)
-        }
         Commands::SubmitShare { node, holder } => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;

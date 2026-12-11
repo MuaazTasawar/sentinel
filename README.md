@@ -53,7 +53,7 @@ Sentinel is an attempt at a middle ground: a **single static Rust binary** with 
 | Principle | How Sentinel approaches it |
 |---|---|
 | **Secrets are never stored in plaintext** | Every value is envelope-encrypted (AES-256-GCM, fresh DEK per secret) before it touches storage; the storage trait only ever sees ciphertext. |
-| **Unsealing needs a quorum of key holders** | The master key (KEK) is split with Shamir's Secret Sharing; each share is protected for its holder (passphrase-protected today; the YubiKey path is unverified, see [§13](docs/security.md#13-known-limitations--findings)). No single person can unseal, and a wrong or partial quorum is rejected by a key canary. |
+| **Unsealing needs a quorum of key holders** | The master key (KEK) is split with Shamir's Secret Sharing; each share is protected by its holder's passphrase (Argon2id + AES-256-GCM) and decrypted only on the holder's machine. No single person can unseal, and a wrong or partial quorum is rejected by a key canary. |
 | **Every connection is mutually authenticated and authorized** | One mTLS listener serves clients *and* cluster peers; there is no plaintext port anywhere in the code. A default-deny role policy then decides what each certificate identity may do. |
 | **History can't be silently edited** | Every operation is appended to a SHA-256 hash chain, attributed to the caller's certificate CN, written durably, and verified at startup. |
 | **Attacks trigger lockdown, not just alerts** | A rolling z-score detector watches read rate and clears the in-memory KEK the moment access looks like exfiltration. |
@@ -92,14 +92,14 @@ Everything below is implemented, tested, and — for the cluster behaviour — e
 | CI on **Linux and Windows**, with a **rustfmt gate**, clippy `-D warnings` and an **MSRV (1.88) gate** | ✅ | `.github/workflows/ci.yml` |
 | **Dependency audit** (RustSec) on every lockfile change and daily | ✅ | `.github/workflows/audit.yml`; accepted advisories are listed with reasons in `.cargo/audit.toml` |
 | CLI survives a closed pipe (`sentinel-cli ... \| head`) with unchanged exit codes | ✅ | Unit tests + an integration test that runs the real binary with a reader-less stdout |
-| **YubiKey PIV decryption on real hardware** | ⚠️ **Unverified, probably wrong** | Never run on a device; see [§13](docs/security.md#13-known-limitations--findings) |
+| **Hardware-key (YubiKey PIV) shares** | ❌ **Removed in phase 43** | The code was never run on a device and was believed wrong for ECC keys; shares are passphrase-protected ([§13](docs/security.md#13-known-limitations--findings)) |
 | **Raft log compaction and snapshots, library level** (log base offset, local compaction, `InstallSnapshot` decisions, crash-safe reconciliation of a log with its snapshot) | ✅ in `sentinel-consensus`, **not yet in the node** | 35 new unit tests; 6 simulator scenarios and 200 random fault schedules with crashes mid-compaction and mid-install; 12 mutation checks ([§11.2](docs/testing.md#112-the-simulator)) |
 | **Durable snapshots and WAL trimming in the Raft store** (snapshot file, atomic trimmed WAL, crash-safe load) | ✅ in `sentinel-consensus` (`FileStore`, `MemoryStore`) | 18 new unit tests including a restart from every crash point of a compaction; 25 mutation checks ([§11.2](docs/testing.md#112-the-simulator)) |
 | **The Raft actor driving snapshots** (compaction on request, `InstallSnapshot` to far-behind followers, durable-before-reply installs, redelivery after a restart) | ✅ in `sentinel-consensus`, **not yet used by the node** | 16 new actor tests including a 3-node catch-up; 33 mutation checks ([§11.2](docs/testing.md#112-the-simulator)) |
 | **Snapshots in the running node** (the state machine takes and restores images, the `InstallSnapshot` HTTP route and `HttpTransport` method, `snapshot_threshold`, metrics) | ✅ in `sentinel-node`, verified in-process **and** on real processes over mTLS (Linux, [§11.5](docs/testing.md#115-a-real-process-run-of-snapshots-phase-20b-step-4); Windows, [§11.6](docs/testing.md#116-the-real-process-scenarios-as-a-script-phase-21a); one host each) | 24 new node tests including a 3-node catch-up that also carries a missed cluster-wide seal; 28 mutation checks ([§11.2](docs/testing.md#112-the-simulator)); a real 3-node run with kills, pauses and a cold restart ([§11.5](docs/testing.md#115-a-real-process-run-of-snapshots-phase-20b-step-4)), and the same scenarios as a script on Linux and on Windows ([§11.6](docs/testing.md#116-the-real-process-scenarios-as-a-script-phase-21a)). **Not run across several hosts or a real network** |
 | **Dynamic membership** by joint consensus (add and remove voters, the leader included; configurations in the log and in snapshots) | ✅ in `sentinel-consensus` and in the node (`POST /sys/members`, `sentinel-cli members`, `join = true`; a new node is caught up as a non-voting learner before it votes) | Unit and actor tests; 3 simulator scenarios and 100 random histories with membership changes under faults ([§5.6](docs/concepts.md#56-raft-consensus)); route tests; a real-process scenario that adds a fourth node and removes the leader ([§11.6](docs/testing.md#116-the-real-process-scenarios-as-a-script-phase-21a)). **One host only** |
 
-> **Bottom line:** you can provision a vault, run a 3-node mTLS cluster, unseal every node with a quorum of passphrase-protected shares, write secrets that are only acknowledged once a majority holds them, kill every node with `kill -9`, restart, and find the data, the audit chain and the cluster intact. What is *not* proven: the hardware-key path, and anything beyond a handful of nodes on a single machine. See [§13](docs/security.md#13-known-limitations--findings) for the full, honest list.
+> **Bottom line:** you can provision a vault, run a 3-node mTLS cluster, unseal every node with a quorum of passphrase-protected shares, write secrets that are only acknowledged once a majority holds them, kill every node with `kill -9`, restart, and find the data, the audit chain and the cluster intact. What is *not* proven: anything beyond a handful of nodes on a single machine. See [§13](docs/security.md#13-known-limitations--findings) for the full, honest list.
 
 ---
 
@@ -107,7 +107,7 @@ Everything below is implemented, tested, and — for the cluster behaviour — e
 
 ## Quick Start
 
-Rust 1.88 or newer. On Linux, `sentinel-cli` also needs `pkg-config` and `libpcsclite-dev` to build; the server does not.
+Rust 1.88 or newer. Nothing else: no `openssl`, no system libraries.
 
 ```bash
 cargo build --workspace
