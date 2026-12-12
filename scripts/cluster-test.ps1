@@ -759,14 +759,25 @@ function Scenario-Smoke {
     } 30
     Check 'every node holds an audit anchor for every node, and none reports a mismatch' $anchored
 
-    # Cut the newest half of a stopped follower's audit log: the chain still verifies, but the anchor gives it away.
+    # Cut a stopped follower's audit log back below its anchor: the chain still verifies, but the anchor gives it
+    # away. Only entries below the anchor count (those written since the last anchor can be cut unseen, by design),
+    # so first wait until the follower has anchored a few entries, and cut to half of what it anchored.
+    $script:Anchored = 0
+    [void](Wait-Until {
+        $r = Invoke-Sentinel $f 'GET' '/sys/audit-anchors' 'alice-admin' $null 'application/json' 4000
+        if ($r.Status -ne 200) { return $false }
+        $mine = @(($r.Body | ConvertFrom-Json).anchors) | Where-Object { $_.node -eq $f }
+        if ($null -eq $mine) { return $false }
+        $script:Anchored = [int64]$mine.length
+        return ($script:Anchored -ge 4)
+    } 30)
     $af = $script:Nodes[$f].Audit
     Stop-NodeHard $f
     $lines = [IO.File]::ReadAllLines($af)
-    $keep = [math]::Max(1, [math]::Floor($lines.Count / 2))
+    $keep = [math]::Max(1, [math]::Floor($script:Anchored / 2))
     Write-Utf8NoBom $af ((($lines | Select-Object -First $keep) -join "`n") + "`n")
     $cut = Test-AuditChain $f
-    Check ('the cut log of node {0} still verifies on its own ({1} of {2} entries kept)' -f $f, $keep, $lines.Count) $cut.Ok $cut.Note
+    Check ('the cut log of node {0} still verifies on its own ({1} of {2} entries kept; {3} were anchored)' -f $f, $keep, $lines.Count, $script:Anchored) $cut.Ok $cut.Note
     Start-Node $f
     $script:AnchorWhy = ''
     $seen = Wait-Until {
@@ -777,7 +788,8 @@ function Scenario-Smoke {
         $script:AnchorWhy = [string]$m
         return $true
     } 30
-    Check "node $f reports that its audit log is shorter than its anchor" $seen $script:AnchorWhy
+    # Shorter than the anchor, or (once its own start-up entries have refilled it) different at the anchored entry.
+    Check "node $f reports that its audit log does not match its anchor" $seen $script:AnchorWhy
     $gauge = Get-Metric $f 'sentinel_audit_anchor_mismatch'
     Check 'and its metric says so' ($gauge -eq 1) "sentinel_audit_anchor_mismatch=$gauge"
 
