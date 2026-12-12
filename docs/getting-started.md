@@ -104,7 +104,7 @@ peers    = ["2=https://host2:8443", "3=https://host3:8443"]   # the others, "<id
 peer_cns = ["node1", "node2", "node3"]
 ```
 
-Start all three; they elect a leader. **Unseal every node** (the key lives only in memory), write through the leader, read from any node. A write sent to a follower returns `421`.
+Start all three; they elect a leader. **Unseal every node** (the key lives only in memory), write and read through any node. A write sent to a follower is forwarded to the leader, and the follower reads it back at once.
 
 **Adding or removing a node later** ([§5.6](concepts.md#56-raft-consensus)): give the new node `join = true`, the existing nodes in `peers`, and a certificate the others already accept (`peer_cns`). Start it, then on the leader:
 

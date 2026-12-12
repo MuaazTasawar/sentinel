@@ -34,6 +34,8 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | `POST /raft/append-entries` | peer | Raft `AppendEntries` |
 | `POST /raft/install-snapshot` | peer | A leader sends a follower that fell behind its trimmed log a whole snapshot. Body is bincode, not JSON (JSON would spell every byte of the image as a number, about four times the size); the one route with a body limit above axum's 2 MiB default, capped at the snapshot size limit plus 1 MiB |
 | `POST /raft/seal-request` | peer | A follower asks the leader to seal the cluster; `202` from the leader, `421` otherwise |
+| `POST /raft/forward/propose` | peer | A follower hands the leader an encoded command (body: raw bytes, up to 4 MiB) for a client write it has already authorized, encrypted and will audit; the leader proposes it and answers `{"index":N}` once a majority has committed it. `400` for bytes that are not a command, `421` if this node is not the leader (it never forwards again), `504` if the commit timed out ([§5.15](concepts.md#515-forwarding-to-the-leader-phase-46)) |
+| `POST /raft/forward/read-index` | peer | A follower asks the leader for a read index for a consistent read: `{"index":N}`, `421` if not the leader, `504` without a majority |
 
 ### 7.2 Error model
 
@@ -45,7 +47,7 @@ Errors are JSON `{"error": "<message>"}`. Internal errors are logged server-side
 | `403` | Authenticated, but the certificate's identity has no permission for this route (audited once per identity and permission per minute) |
 | `404` | Secret does not exist |
 | `409` | Conflict: already unsealed, duplicate holder in the session, or the vault has no canary and bootstrap is not allowed |
-| `421` | This node is not the Raft leader; write (or read consistently) there instead |
+| `421` | This node is not the Raft leader and cannot forward: it knows no leader (an election is under way; retry shortly), or the operation is leader-only maintenance (`/sys/rotate`, `/sys/rewrap`, `/sys/rekey`, `/sys/members`). Since phase 46 a follower forwards ordinary writes and consistent reads to the leader itself |
 | `503` | Vault sealed, leadership changed before the write committed (retry), or the **audit log is not writable** (secret operations are refused) |
 | `504` | A write was not confirmed by a majority in time. **It may or may not have been applied**: check before retrying. For a consistent read: the leader could not confirm its majority in time, and nothing was returned |
 
@@ -61,7 +63,7 @@ curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key \
   -X PUT -d 'hunter2' https://localhost:8443/secrets/db-password        # 200
 curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key \
   https://localhost:8443/secrets/db-password                             # hunter2
-# The same read, guaranteed not to be stale (on the leader; 421 elsewhere)
+# The same read, guaranteed not to be stale (on any node; a follower asks the leader for a read index)
 curl --cacert pki/ca.crt --cert pki/app-writer.crt --key pki/app-writer.key   "https://localhost:8443/secrets/db-password?consistent=true"           # hunter2
 
 # Role separation: an admin cannot read secrets

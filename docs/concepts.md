@@ -164,7 +164,7 @@ Details that matter:
 3. Each configuration entry carries the members' addresses, and every node copies them into its transport once a second, so the other nodes reach the new one without a restart or a config edit. A node's own entry carries no address when it was in the starting configuration; the others know it from their `peers`.
 4. `members remove --id N` removes any node, the leader included: it steps down when the change commits, and another node takes over. A removed node keeps running but never stands for election again; stop it and delete its data.
 
-Every request and its outcome goes into the audit log of the node that handled it, with the admin's identity. A change is refused with `409` while another is under way, `421` on a follower, `400` for an invalid set (an empty one, the only voter removed, a bad address).
+Every request and its outcome goes into the audit log of the node that handled it, with the admin's identity. A change is refused with `409` while another is under way, `421` on a follower (membership is leader-only; it is not forwarded), `400` for an invalid set (an empty one, the only voter removed, a bad address).
 
 **PreVote (phase 44).** Without it, a node that cannot reach the others (a partition, a dead link) stands for election on every timeout, alone, raising its term each time. When it comes back, its high term makes the healthy leader step down and a new election run, although nothing was wrong (the multi-container scenarios showed this, [§11.7](testing.md#117-the-multi-container-scenarios-phase-41)). With PreVote (Raft thesis §9.6) a node whose election timer fires first asks the voters whether they *would* vote for it at the next term, without raising its own term or voting for itself:
 
@@ -177,7 +177,7 @@ Every request and its outcome goes into the audit log of the node that handled i
 
 **Linearizable reads (phase 36). By default a read is served from the node's own storage, so a follower a moment behind, or an old leader cut off from the majority that still believes it leads, can return a value older than a write the cluster has already acknowledged. A **consistent** read (`?consistent=true`, or every read with `linearizable_reads = true`) first gets a **read index** (Raft §6.4):
 
-1. Only the leader can do this; a follower answers `421`.
+1. Only the leader can do this. Since phase 46 a follower asks the leader for the index ([§5.15](#515-forwarding-to-the-leader-phase-46)) and does the waiting in step 4 itself; before, it answered `421`.
 2. The leader starts a fresh heartbeat round and waits until a majority (itself included) has answered a message of that round or a later one in its current term. That proves no newer leader existed when the read arrived. A leader cut off from the majority never gets there, and the read fails with `504`.
 3. It also waits until it has committed an entry of its own term (the no-op it appends on election); until then its commit index may be behind what the previous leader committed.
 4. Its commit index is the read index; the node waits until its state machine has applied it, then reads.
@@ -395,3 +395,21 @@ Every acknowledged write was made durable several times over, one fsync at a tim
 - **The audit log.** A secret read, write or delete appends its record under the chain's lock but waits for the fsync **outside** it (`AuditChain::append_deferred`, `GroupSync`). One fsync runs at a time, and it covers every entry written before it, so a request whose entry another request's fsync already covered returns without syncing. A read is answered only once its record is durable; if the record cannot be made durable, the read is refused and the chain is marked degraded, so later secret operations are refused too. (Before, the read in flight when the disk failed was still answered.) Other audit events (seal, unseal, rekey, membership) still sync one at a time; they are rare.
 
 No new setting is involved, and a single client sees no difference: its requests never wait together. Measurements are in [§17.6](performance.md#176-group-commit-phase-45).
+
+### 5.15 Forwarding to the leader (phase 46)
+
+Only the leader can append to the Raft log or confirm a read index, so a follower used to answer `421` to a write or a consistent read and leave the client to find the leader. Now the follower does the request itself and forwards only the one Raft step it cannot do:
+
+- **A write.** The follower authorizes the client, encrypts the value under its keyring and encodes the command, exactly as the leader would. It then sends the encoded command to the leader's `POST /raft/forward/propose`, which proposes it, waits for a majority to commit it, and answers with its log index. The follower waits until its own state machine has applied that index, writes the audit record, and answers `200`, so the client reads its own write back from the node it asked.
+- **A consistent read.** The follower gets a read index from the leader's `POST /raft/forward/read-index` and waits until it has applied up to it before reading its own storage (Raft §6.4). It costs one extra hop.
+- **Who the leader is.** Raft now tracks the leader of the current term (`RaftState::leader_id`, `RaftHandle::leader()`): the node itself once elected, or the sender of a valid AppendEntries or InstallSnapshot. Any change of term forgets it until the new leader is heard from; a PreVote changes nothing. With no known leader (an election is under way), the follower answers `421` as before and forwards nothing.
+
+**Why forward the Raft step and not the HTTP request.** Passing the client's request on would mean the leader acting for an identity it did not authenticate: it would have to trust a node to say "this is from `app-writer`". Here the leader never acts for a client. What it receives is a peer's request, authorized like every `/raft/*` route by the peer certificate allow-list. The client's operation is authorized, encrypted and audited on the follower, which holds the same key and the same policy. A peer could already put any entry in the log by winning an election, so accepting commands from peers gives a node no power it did not have. The leader still refuses bytes that are not a command it understands, and the reserved marker of configuration entries.
+
+**No loops, no double hops.** The two forwarding routes call Raft directly and never forward again: a node that has stopped leading answers `421`, and the client gets `421`.
+
+**Outcomes the follower cannot know.** If the leader cannot be reached once the request may have left, or does not answer in time, the write may or may not have committed. The follower answers `504`, as a leader does when a commit times out, and writes no audit record of a completed write. A leader that answers `421` (it lost the leadership in between) gives `421`, and one that answers `503` (the entry was discarded by a new leader) gives `503`.
+
+**What is not forwarded.** Maintenance that reads this node's state and then proposes a compare-and-swap of it: `/sys/rotate`, `/sys/rewrap` (a real run), `/sys/rekey` and `/sys/members`. On a follower a moment behind, the swap would silently not apply, so these still answer `421` off the leader, and `/sys/rotate` now checks this before changing anything. Plain (non-consistent) reads were never forwarded; they are served from the follower's storage, as before.
+
+**Counters.** `sentinel_forwarded_writes_total` and `sentinel_forwarded_reads_total` on the follower.

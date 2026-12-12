@@ -29,7 +29,7 @@
 | Write access to storage without the key (swapping values between names) | Bound values fail to decrypt under another name; turn `allow_legacy_envelopes` off once no legacy values remain |
 | Rogue application with a valid certificate | Role policy limits it to its role; auto-seal on abnormal read rates |
 | A second certificate issued with an existing Common Name | Name roles by `uri:` or `sha256:` and set `allow_cn_identities = false`; a fingerprint entry matches one certificate only |
-| A stolen node certificate | Cannot read secrets or unseal; can still act as a Raft peer (see limits). Revoke the serial |
+| A stolen node certificate | Cannot read secrets or unseal; can still act as a Raft peer (see limits). Since phase 46 that includes handing the leader a command through `/raft/forward/propose` (deleting a value, or overwriting it with one it cannot have encrypted), which it could already do by posing as a leader with a higher term; forwarding makes it simpler, not newly possible. Revoke the serial |
 | One malicious or coerced key holder | Needs K holders |
 | An admin certificate used to take over the root key | A rekey also needs K current holders to submit their shares |
 | Leaked shares, or a holder leaving | Rekey to a new set; the old shares no longer open anything once every node has the new canary |

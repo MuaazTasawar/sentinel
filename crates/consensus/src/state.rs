@@ -99,6 +99,12 @@ pub struct RaftState {
     /// included. Not persisted; any change of term or contact with a leader
     /// ends it.
     pre_votes: Option<(u64, HashSet<u64>)>,
+    /// The leader of `current_term`, as far as this node knows: itself once
+    /// elected, or the sender of a valid AppendEntries or InstallSnapshot.
+    /// `None` after a change of term until it hears from the new leader.
+    /// Not persisted. Used to point clients (and forwarded requests) at the
+    /// leader.
+    leader_id: Option<u64>,
 }
 
 impl RaftState {
@@ -121,7 +127,13 @@ impl RaftState {
             retiring: BTreeSet::new(),
             learners: BTreeSet::new(),
             pre_votes: None,
+            leader_id: None,
         }
+    }
+
+    /// The leader of the current term, if this node knows it.
+    pub fn leader_id(&self) -> Option<u64> {
+        self.leader_id
     }
 
     /// A one-node configuration. Not checked (node id 0 is allowed in tests).
@@ -396,6 +408,7 @@ impl RaftState {
             self.role = Role::Follower;
             self.votes_received.clear();
             self.pre_votes = None;
+            self.leader_id = None;
         }
     }
 
@@ -525,6 +538,7 @@ impl RaftState {
         self.role = Role::Follower;
         // A live leader: no reason to campaign.
         self.pre_votes = None;
+        self.leader_id = Some(req.leader_id);
 
         match self
             .log
@@ -559,6 +573,7 @@ impl RaftState {
         self.retiring.clear();
         self.learners.clear();
         self.pre_votes = None;
+        self.leader_id = None;
 
         RequestVoteRequest {
             term: self.current_term,
@@ -599,6 +614,7 @@ impl RaftState {
             "only a candidate can become leader"
         );
         self.role = Role::Leader;
+        self.leader_id = Some(self.node_id);
     }
 
     /// Called by the actor right after winning an election (after
@@ -863,6 +879,7 @@ impl RaftState {
         // A valid leader for this term.
         self.role = Role::Follower;
         self.pre_votes = None;
+        self.leader_id = Some(req.leader_id);
 
         if index <= self.last_applied {
             return SnapshotDecision {
@@ -2279,6 +2296,51 @@ mod tests {
             s.current_term = s.current_term.max(t);
         }
         s
+    }
+
+    #[test]
+    fn a_node_knows_its_leader_until_the_term_changes() {
+        let beat = |term: u64, leader_id: u64, commit: u64| AppendEntriesRequest {
+            term,
+            leader_id,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![],
+            leader_commit: commit,
+        };
+        let mut f = RaftState::new(1);
+        assert_eq!(f.leader_id(), None, "nobody is known at start");
+        f.handle_append_entries(beat(3, 2, 0));
+        assert_eq!(f.leader_id(), Some(2));
+        // A stale leader does not replace the known one.
+        f.handle_append_entries(beat(2, 3, 0));
+        assert_eq!(f.leader_id(), Some(2));
+        // A newer term: forgotten until the new leader is heard from, even
+        // if the news of the term came from a vote request.
+        f.handle_request_vote(RequestVoteRequest {
+            term: 4,
+            candidate_id: 3,
+            last_log_index: 0,
+            last_log_term: 0,
+            pre_vote: false,
+        });
+        assert_eq!(f.leader_id(), None);
+        f.handle_append_entries(beat(4, 3, 0));
+        assert_eq!(f.leader_id(), Some(3));
+        // A PreVote changes nothing.
+        f.handle_request_vote(RequestVoteRequest {
+            term: 5,
+            candidate_id: 2,
+            last_log_index: 9,
+            last_log_term: 9,
+            pre_vote: true,
+        });
+        assert_eq!(f.leader_id(), Some(3));
+        // Standing for election forgets it; winning makes it this node.
+        f.become_candidate();
+        assert_eq!(f.leader_id(), None);
+        let l = leader_of(7, 2, &[8, 9]);
+        assert_eq!(l.leader_id(), Some(7));
     }
 
     #[test]

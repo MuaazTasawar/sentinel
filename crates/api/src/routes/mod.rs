@@ -77,6 +77,15 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(crate::snapshot::MAX_REQUEST_BODY)),
         )
         .route("/raft/seal-request", post(raft::seal_request))
+        .route(
+            "/raft/forward/propose",
+            post(crate::forward::forwarded_propose)
+                .layer(DefaultBodyLimit::max(crate::forward::MAX_FORWARDED_COMMAND)),
+        )
+        .route(
+            "/raft/forward/read-index",
+            post(crate::forward::forwarded_read_index),
+        )
         .route_layer(from_fn_with_state(state.clone(), require_cluster_rpc));
 
     Router::new()
@@ -269,6 +278,8 @@ mod tests {
             (Method::POST, "/raft/append-entries"),
             (Method::POST, "/raft/install-snapshot"),
             (Method::POST, "/raft/seal-request"),
+            (Method::POST, "/raft/forward/propose"),
+            (Method::POST, "/raft/forward/read-index"),
         ] {
             assert_eq!(
                 call(&state, Some("watcher"), method.clone(), path, "{}").await,
@@ -470,6 +481,14 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{intruder}"
             );
+            // A client cannot hand the leader a command of its own making.
+            for route in ["/raft/forward/propose", "/raft/forward/read-index"] {
+                assert_eq!(
+                    call(&state, Some(intruder), Method::POST, route, "").await,
+                    StatusCode::FORBIDDEN,
+                    "{intruder} {route}"
+                );
+            }
         }
     }
 

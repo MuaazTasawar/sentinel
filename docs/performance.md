@@ -21,7 +21,7 @@ cargo build --release -p sentinel-node -p sentinel-cli
 .\scripts\cluster-test.ps1 -Scenario bench -NodeCount 3 -BenchWorkers 8 -BenchSeconds 10 -BinDir .\target\release
 ```
 
-The numbers are also saved as `bench.json` in the run folder. Against a cluster of your own, run the command directly (point it at the leader; a follower answers writes and consistent reads with 421):
+The numbers are also saved as `bench.json` in the run folder. Against a cluster of your own, run the command directly (point it at the leader; a follower forwards writes and consistent reads to it, which adds a hop):
 
 ```bash
 sentinel-cli bench --node https://leader:8443 --cert app-writer.crt --key app-writer.key --ca ca.crt \

@@ -163,7 +163,8 @@ sequenceDiagram
     actor C as Client (cert CN = app-writer)
     participant G as authz guard
     participant H as put_secret
-    participant R as Raft leader
+    participant R as Raft (this node)
+    participant L as leader, if not this node
     participant F as Followers
     participant SM as apply loop (every node)
     participant A as AuditChain
@@ -174,9 +175,12 @@ sequenceDiagram
     H->>A: is the audit log writable? else 503
     H->>H: sealed? else 503. Encrypt body with the KEK (envelope)
     H->>R: propose_and_wait(Put{key, ciphertext})
-    alt not the leader
+    alt not the leader (phase 46)
         R-->>H: NotLeader
-        H-->>C: 421
+        H->>L: POST /raft/forward/propose (encoded command, peer mTLS)
+        L-->>H: {"index": N} once a majority committed it
+        H->>H: wait until this node has applied N, audit, 200
+        H-->>C: 200 (or 421 if no leader is known)
     else leader
         R->>R: append to log, fsync
         R->>F: AppendEntries (from each follower's next_index)

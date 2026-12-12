@@ -32,7 +32,7 @@ use sentinel_crypto::SecretBytes;
 use sentinel_storage::StorageError;
 
 use crate::errors::AppError;
-use crate::handlers::secrets::{commit, require_audit_healthy};
+use crate::handlers::secrets::{commit_on_leader, require_audit_healthy};
 use crate::keyring::{self, Keyring};
 use crate::middleware::mtls::ClientIdentity;
 use crate::secret_codec::{self, Format};
@@ -172,7 +172,7 @@ async fn run(state: &AppState, report: &mut RewrapReport) -> Result<(), AppError
             }
         };
 
-        commit(
+        commit_on_leader(
             state,
             Command::Replace {
                 key: name.clone(),

@@ -101,6 +101,27 @@ impl SealForwarder for NoForwarder {
     }
 }
 
+/// Test fixtures: nobody to forward to, so a follower still answers 421.
+#[cfg(test)]
+#[async_trait::async_trait]
+impl crate::forward::LeaderForwarder for NoForwarder {
+    async fn propose(
+        &self,
+        leader: u64,
+        _command: Vec<u8>,
+        _timeout: Duration,
+    ) -> Result<u64, crate::errors::AppError> {
+        Err(crate::errors::AppError::NotLeader(Some(leader)))
+    }
+    async fn read_index(
+        &self,
+        leader: u64,
+        _timeout: Duration,
+    ) -> Result<u64, crate::errors::AppError> {
+        Err(crate::errors::AppError::NotLeader(Some(leader)))
+    }
+}
+
 #[cfg(test)]
 impl PeerDirectory for NoForwarder {
     fn set_peer_addr(&self, _id: u64, _url: &str) {}
@@ -152,6 +173,80 @@ impl SealForwarder for HttpTransport {
 impl<T: SealForwarder + ?Sized> SealForwarder for Arc<T> {
     async fn forward_seal(&self, reason: &str) -> usize {
         (**self).forward_seal(reason).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::forward::LeaderForwarder for HttpTransport {
+    async fn propose(
+        &self,
+        leader: u64,
+        command: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<u64, crate::errors::AppError> {
+        use crate::errors::AppError;
+        // Not knowing the leader's address, or not reaching it, leaves the
+        // outcome unknown only once the request may have been sent.
+        let base = self
+            .base_url(leader)
+            .map_err(|_| AppError::NotLeader(Some(leader)))?;
+        let resp = self
+            .client
+            .post(format!("{base}/raft/forward/propose"))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(command)
+            .timeout(crate::forward::http_deadline(timeout))
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(leader, error = %e, "could not forward a write to the leader");
+                AppError::CommitTimeout
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(crate::forward::status_to_error(
+                status,
+                AppError::CommitTimeout,
+                leader,
+            ));
+        }
+        resp.json::<crate::forward::ForwardedIndex>()
+            .await
+            .map(|r| r.index)
+            .map_err(|_| AppError::CommitTimeout)
+    }
+
+    async fn read_index(
+        &self,
+        leader: u64,
+        timeout: Duration,
+    ) -> Result<u64, crate::errors::AppError> {
+        use crate::errors::AppError;
+        let base = self
+            .base_url(leader)
+            .map_err(|_| AppError::NotLeader(Some(leader)))?;
+        let resp = self
+            .client
+            .post(format!("{base}/raft/forward/read-index"))
+            .timeout(crate::forward::http_deadline(timeout))
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(leader, error = %e, "could not ask the leader for a read index");
+                AppError::ReadTimeout
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(crate::forward::status_to_error(
+                status,
+                AppError::ReadTimeout,
+                leader,
+            ));
+        }
+        resp.json::<crate::forward::ForwardedIndex>()
+            .await
+            .map(|r| r.index)
+            .map_err(|_| AppError::ReadTimeout)
     }
 }
 
