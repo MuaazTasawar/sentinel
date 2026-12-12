@@ -260,6 +260,12 @@ function Read-SharedText([string]$Path) {
     } finally { $fs.Dispose() }
 }
 
+# Reads a file a running node holds open for writing (File.ReadAllText would be refused on Windows).
+function Read-SharedText([string]$Path) {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try { return (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+}
+
 function Write-Utf8NoBom([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
 }
@@ -347,6 +353,7 @@ function Initialize-Environment {
             ('peer_cns = [' + ($peerCns -join ', ') + ']'),
             ('snapshot_threshold = {0}' -f $script:SnapshotThreshold),
             'anomaly_min_burst = 100000',
+            'audit_anchor_interval_secs = 2',
             ('join = {0}' -f $(if ($i -gt $script:N) { 'true' } else { 'false' }))
         ) -join "`n"
         Write-Utf8NoBom (P $dir '.env.toml') ($toml + "`n")
@@ -738,6 +745,51 @@ function Scenario-Smoke {
     Check 'a consistent read on a follower is served (read index from the leader)' (($fc.Status -eq 200) -and ([string]$fc.Body -eq $fval)) "http $($fc.Status)"
     $fwd = Get-Metric $f 'sentinel_forwarded_writes_total'
     Check 'the follower counts the forwarded write' (($null -ne $fwd) -and ($fwd -ge 1)) "sentinel_forwarded_writes_total=$fwd"
+
+    # Phase 47: every node's audit tip is anchored on every node (the harness sets a 2-second interval).
+    $anchored = Wait-Until {
+        foreach ($i in 1..3) {
+            $r = Invoke-Sentinel $i 'GET' '/sys/audit-anchors' 'alice-admin' $null 'application/json' 4000
+            if ($r.Status -ne 200) { return $false }
+            $j = $r.Body | ConvertFrom-Json
+            if (@($j.anchors).Count -lt 3) { return $false }
+            if ($null -ne $j.mismatch) { return $false }
+        }
+        return $true
+    } 30
+    Check 'every node holds an audit anchor for every node, and none reports a mismatch' $anchored
+
+    # Cut the newest half of a stopped follower's audit log: the chain still verifies, but the anchor gives it away.
+    $af = $script:Nodes[$f].Audit
+    Stop-NodeHard $f
+    $lines = [IO.File]::ReadAllLines($af)
+    $keep = [math]::Max(1, [math]::Floor($lines.Count / 2))
+    Write-Utf8NoBom $af ((($lines | Select-Object -First $keep) -join "`n") + "`n")
+    $cut = Test-AuditChain $f
+    Check ('the cut log of node {0} still verifies on its own ({1} of {2} entries kept)' -f $f, $keep, $lines.Count) $cut.Ok $cut.Note
+    Start-Node $f
+    $script:AnchorWhy = ''
+    $seen = Wait-Until {
+        $r = Invoke-Sentinel $f 'GET' '/sys/audit-anchors' 'alice-admin' $null 'application/json' 4000
+        if ($r.Status -ne 200) { return $false }
+        $m = ($r.Body | ConvertFrom-Json).mismatch
+        if ($null -eq $m) { return $false }
+        $script:AnchorWhy = [string]$m
+        return $true
+    } 30
+    Check "node $f reports that its audit log is shorter than its anchor" $seen $script:AnchorWhy
+    $gauge = Get-Metric $f 'sentinel_audit_anchor_mismatch'
+    Check 'and its metric says so' ($gauge -eq 1) "sentinel_audit_anchor_mismatch=$gauge"
+
+    # Put the cut log aside: a new log is a new chain, and every node records that it started over.
+    Stop-NodeHard $f
+    Move-Item -Force $af ($af + '.cut')
+    Start-Node $f
+    Ensure-ClusterReady
+    $other = Find-Leader
+    if ($other -eq $f) { $other = Pick-Follower $f }
+    $recorded = Wait-Until { (Read-SharedText $script:Nodes[$other].Audit) -match ('audit log of node {0} started over' -f $f) } 30
+    Check "node $other records that node $f's audit log started over" $recorded
 }
 
 function Scenario-Restart {

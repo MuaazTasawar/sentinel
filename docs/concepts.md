@@ -413,3 +413,16 @@ Only the leader can append to the Raft log or confirm a read index, so a followe
 **What is not forwarded.** Maintenance that reads this node's state and then proposes a compare-and-swap of it: `/sys/rotate`, `/sys/rewrap` (a real run), `/sys/rekey` and `/sys/members`. On a follower a moment behind, the swap would silently not apply, so these still answer `421` off the leader, and `/sys/rotate` now checks this before changing anything. Plain (non-consistent) reads were never forwarded; they are served from the follower's storage, as before.
 
 **Counters.** `sentinel_forwarded_writes_total` and `sentinel_forwarded_reads_total` on the follower.
+
+### 5.16 Audit tip anchoring (phase 47)
+
+The hash chain ([§5.9](#59-hash-chained-audit-log)) shows any change *inside* a node's audit log, but not that its newest entries were cut off: a shorter chain still verifies. What exposes that is a copy of the tip held somewhere the node's custodian cannot rewrite. Each node already has such a place: the other nodes.
+
+- **Anchoring.** Every `audit_anchor_interval_secs` (60 by default), a node whose log has grown since its last anchor proposes `Command::AnchorAudit` with its chain's first hash (which chain it is), its length and the hash of its last entry. A follower forwards it like any write. An idle node proposes nothing, so an idle cluster adds nothing to the log.
+- **Holding.** Every node applies it to `sys/audit-anchor/<node>`, so every node holds every node's latest anchor. Snapshots carry them (image version 3; a version-1 or -2 image leaves them alone). Applying is deterministic: the same chain only moves forward (a shorter anchor of it is kept out and noted in the applying node's audit log), and a different chain replaces the old one, with a note on every node: "audit log of node N started over: its previous log had L entries, tip T".
+- **Checking.** Before anchoring, a node compares its own log with the anchor the cluster holds for it. If its log is shorter than the anchored length, or its entry at that position has another hash (the log was cut and rebuilt, which the chain alone would not show), that is a **mismatch**. The node logs an error, `/readyz` turns not-ready with the reason, `sentinel_audit_anchor_mismatch` is 1, and `GET /sys/audit-anchors` says why. It stops anchoring, so the evidence stays as it is. It keeps serving: detecting is the point, not taking a node out, and an operator decides what to do.
+- **A new log is not a mismatch.** A node started on a new data directory, or whose log was moved aside, has a new first entry: a new chain. Its next anchor replaces the old one, and every node records the restart with the old chain's length and tip. So deleting a log outright is on the record too, on the other nodes.
+
+**What it cannot show:** entries cut off since the last anchor (at most one interval's worth), and the logs of a whole cluster rewritten together. It anchors inside the cluster, not outside it (a transparency log, say), which is still on the roadmap.
+
+**Upgrading:** a node from before phase 47 cannot decode the anchor command and notes each one in its audit log as undecodable, and cannot read a version-3 snapshot. Upgrade every node, or set `audit_anchor_interval_secs = 0` until the last one is upgraded.

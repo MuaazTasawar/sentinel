@@ -137,6 +137,16 @@ pub struct NodeConfig {
     /// setting no longer matters: its log or snapshot decides.
     #[serde(default)]
     pub join: bool,
+    /// How often this node records the tip of its audit log in the cluster
+    /// (only when it has grown), so that cutting entries off the end of it
+    /// can be detected (see `audit_anchor`). 0 turns it off, for instance
+    /// while nodes from before phase 47 are still running.
+    #[serde(default = "default_audit_anchor_interval_secs")]
+    pub audit_anchor_interval_secs: u64,
+}
+
+fn default_audit_anchor_interval_secs() -> u64 {
+    60
 }
 
 fn default_unseal_threshold() -> u8 {

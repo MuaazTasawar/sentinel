@@ -55,6 +55,9 @@ pub struct AppState {
     /// How this node, as a follower, hands a write or a consistent read to
     /// the leader (see `forward`).
     pub leader_forwarder: Arc<dyn crate::forward::LeaderForwarder>,
+    /// Whether this node's audit log matches the anchor the cluster holds
+    /// for it (see `audit_anchor`).
+    pub audit_anchor: Arc<crate::audit_anchor::AnchorStatus>,
     /// Development only: let the first unseal of an empty vault define the key
     /// canary (trust on first use). Production nodes are provisioned instead.
     pub allow_canary_bootstrap: bool,
@@ -220,6 +223,7 @@ pub mod test_support {
             seal_forwarder: Arc::new(crate::transport::NoForwarder),
             peers: Arc::new(crate::transport::NoForwarder),
             leader_forwarder: Arc::new(crate::transport::NoForwarder),
+            audit_anchor: Default::default(),
             allow_canary_bootstrap: true,
             allow_legacy_envelopes: true,
             linearizable_reads: false,

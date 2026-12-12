@@ -84,7 +84,7 @@ Everything below is implemented, tested, and — for the cluster behaviour — e
 | **Certificate revocation** (serial deny-list) | ✅ | Revoked client cannot connect (real run) |
 | Quorum unseal of a **running node** (`/sys/unseal`, node-side quorum) | ✅ | Handler tests; real 3-node unseal with passphrase-protected shares |
 | **Provisioning**: `sentinel-cli init`, `pki ca`, `pki issue` | ✅ | 14 CLI tests; whole vault provisioned with no `openssl` |
-| **Durable, verified audit log** + `sentinel-cli verify` (`--expect-tip`) | ✅ | 19 audit + 8 verify tests; tamper / truncate / torn-tail on real files |
+| **Durable, verified audit log** + `sentinel-cli verify` (`--expect-tip`), tips anchored across the cluster (phase 47) | ✅ | 19 audit + 8 verify tests; tamper / truncate / torn-tail on real files |
 | Audit failure is **fail-closed** (secret operations refused if the log can't be written) | ✅ | Handler test with a failing sink |
 | Rolling z-score anomaly detector (counts **successful reads only**) | ✅ | 18 detector tests, the 404-flood test and a lone-read-after-idle regression test |
 | Web dashboard (`/`, `/api/status`) | ✅ | Router tests; served over mTLS |
@@ -101,6 +101,7 @@ Everything below is implemented, tested, and — for the cluster behaviour — e
 | **PreVote** and **at most four AppendEntries in flight per peer** (a node back from a partition does not force an election; a slow peer does not collect a pile of requests) | ✅ in `sentinel-consensus`, so in the node too | 3 unit, 2 actor and 2 simulator tests, the simulator one with a control run that shows the disruption without PreVote; 5 mutation checks ([§5.6](docs/concepts.md#56-raft-consensus), [§11.7](docs/testing.md#117-the-multi-container-scenarios-phase-41)) |
 | **Group commit**: proposals, applied entries and audit records that arrive together share one fsync; an entry and its applied-index checkpoint are one storage transaction | ✅ in the node | 3-node writes with 8 clients went from 50 to 153 per second on one laptop; 8 tests and 6 mutation checks ([§5.14](docs/concepts.md#514-group-commit-phase-45), [§17.6](docs/performance.md#176-group-commit-phase-45)) |
 | **Followers forward writes and consistent reads** to the leader: the follower authorizes, encrypts and audits, and hands the leader only the Raft step (an encoded command, or a read-index request) | ✅ in the node | 8 tests, 7 mutation checks, and a real three-process run writing through a follower ([§5.15](docs/concepts.md#515-forwarding-to-the-leader-phase-46)) |
+| **Audit tip anchoring**: every node's audit tip is held by every node, so a log cut short (or rewritten, or deleted) shows up in `/readyz`, a metric and `GET /sys/audit-anchors` | ✅ in the node | 5 tests, 8 mutation checks, and a real run that cuts a stopped node's log and sees it reported ([§5.16](docs/concepts.md#516-audit-tip-anchoring-phase-47)) |
 
 > **Bottom line:** you can provision a vault, run a 3-node mTLS cluster, unseal every node with a quorum of passphrase-protected shares, write secrets that are only acknowledged once a majority holds them, kill every node with `kill -9`, restart, and find the data, the audit chain and the cluster intact. What is *not* proven: anything beyond a handful of nodes on a single machine. See [§13](docs/security.md#13-known-limitations--findings) for the full, honest list.
 

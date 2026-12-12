@@ -174,6 +174,16 @@ pub enum Command {
         expected_canary: Vec<u8>,
         canary: Vec<u8>,
     },
+    /// Node `anchor.node` reports the tip of its audit log, so every node
+    /// holds a copy and a node whose log later comes up shorter (its newest
+    /// entries cut off) or different can be told (see `audit_anchor`).
+    ///
+    /// Added in phase 47. A node from before it skips it, and notes each one
+    /// in its audit log as undecodable: upgrade every node, or set
+    /// `audit_anchor_interval_secs = 0` during the upgrade.
+    AnchorAudit {
+        anchor: crate::audit_anchor::Anchor,
+    },
 }
 
 fn codec() -> impl Options {
@@ -531,6 +541,9 @@ async fn apply_entry(
                 "vault REKEYED (log index {}): the root key was replaced and this node sealed; unseal it with the new shares",
                 entry.index
             ));
+        }
+        Some(Command::AnchorAudit { anchor }) => {
+            crate::audit_anchor::apply(storage, audit, &anchor, entry.index).await?;
         }
         Some(Command::Seal { reason }) => {
             *kek.lock().await = None;

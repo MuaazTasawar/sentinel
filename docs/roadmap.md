@@ -24,7 +24,8 @@
 - [x] Stronger client identity: roles named by URI SAN or certificate fingerprint, CN optional (phase 35).
 - [x] Linearizable reads as an option: a read index confirmed by a heartbeat round to a majority (phase 36).
 - [x] Forward consistent reads and writes from a follower to the leader (phase 46, [§5.15](concepts.md#515-forwarding-to-the-leader-phase-46)); maintenance (rotate, rewrap, rekey, membership) stays leader-only.
-- [ ] Replicate or merge audit logs; periodic external tip anchoring.
+- [x] Periodic tip anchoring: every node's audit tip is held by every node (phase 47, [§5.16](concepts.md#516-audit-tip-anchoring-phase-47)).
+- [ ] Replicate or merge the audit logs themselves; anchoring outside the cluster (for example a transparency log).
 - [x] Dynamic membership in the consensus library: joint consensus, configurations in the log and in snapshots, joining nodes that wait, a leader that removes itself, simulator histories with membership changes under faults (phase 42a, [§5.6](concepts.md#56-raft-consensus)).
 - [x] Dynamic membership in the node: `POST /sys/members`, `sentinel-cli members`, `join = true`, catching a new node up as a non-voting learner before it votes, peer addresses learned at run time, a real-process scenario (phase 42b, [§5.6](concepts.md#56-raft-consensus)).
 - [ ] CRL/OCSP or short-lived certificates instead of a restart-time deny-list.
