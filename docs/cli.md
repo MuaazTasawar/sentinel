@@ -26,4 +26,4 @@ Commands that talk to a node take `--node <URL> --cert <PEM> --key <PEM> --ca <P
 
 ### `verify`: what it can and cannot prove
 
-The hash chain makes any edit, insertion, deletion or reordering **inside** the log detectable. It cannot, by itself, show that the **newest** entries were cut off the end. Record the tip hash somewhere the log's custodian cannot edit (the dashboard shows it, `sentinel-cli verify` prints it) and check it later with `--expect-tip`.
+The hash chain makes any edit, insertion, deletion or reordering **inside** the log detectable. It cannot, by itself, show that the **newest** entries were cut off the end. Record the tip hash somewhere the log's custodian cannot edit (the dashboard shows it, `sentinel-cli verify` prints it) and check it later with `--expect-tip`. Since phase 47 the cluster does this too: every node's tip is anchored on every node ([§5.16](concepts.md#516-audit-tip-anchoring-phase-47)); `GET /sys/audit-anchors` lists the anchors, and a node whose log is shorter than its anchor reports it.

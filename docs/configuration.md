@@ -27,6 +27,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `linearizable_reads` | `false` | Make every secret read and listing linearizable ([§5.6](concepts.md#56-raft-consensus)): served by the leader only, after a heartbeat round to a majority. A request can still choose with `?consistent=true\|false` |
 | `allow_cn_identities` | `true` | Whether role entries may match by Common Name (`name`, `cn:name`). Off: every entry must be `uri:` or `sha256:` ([§5.8](concepts.md#58-mutual-tls-mtls)) |
 | `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |
+| `audit_anchor_interval_secs` | `60` | How often a node records its audit tip in the cluster, when its log has grown, so that entries cut off the end show up ([§5.16](concepts.md#516-audit-tip-anchoring-phase-47)). `0` turns it off (do so while nodes from before phase 47 run: they cannot decode the anchor and note each one in their audit log) |
 | `canary_file` | none | The `canary.bin` from `init`, installed into storage at startup |
 | `allow_canary_bootstrap` | `false` | **Dev only**: let the first unseal of an empty vault define the canary |
 | `allow_legacy_envelopes` | `true` | Read secrets stored before values were bound to their names ([§5.1](concepts.md#51-envelope-encryption)). Turn off once `sentinel_secret_legacy_envelope_reads_total` stays at zero; a legacy value is then refused with 500 until rewritten |

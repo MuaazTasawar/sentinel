@@ -1,3 +1,4 @@
+mod audit_anchor;
 mod bootstrap;
 mod config;
 mod errors;
@@ -240,10 +241,21 @@ async fn main() -> anyhow::Result<()> {
         seal_forwarder,
         peers: peer_directory,
         leader_forwarder,
+        audit_anchor: Default::default(),
         allow_canary_bootstrap: cfg.allow_canary_bootstrap,
         allow_legacy_envelopes: cfg.allow_legacy_envelopes,
         linearizable_reads: cfg.linearizable_reads,
     };
+    if cfg.audit_anchor_interval_secs > 0 {
+        audit_anchor::spawn(
+            app_state.clone(),
+            Duration::from_secs(cfg.audit_anchor_interval_secs),
+        );
+    } else {
+        tracing::warn!(
+            "audit_anchor_interval_secs = 0: this node's audit tip is not anchored in the cluster"
+        );
+    }
     let router = routes::build_router(app_state);
 
     let tls_config = mtls::build_server_config(

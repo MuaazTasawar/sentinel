@@ -74,6 +74,9 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
     if !state.audit.lock().await.is_healthy() {
         reasons.push("the audit log cannot be written");
     }
+    if state.audit_anchor.mismatch().is_some() {
+        reasons.push("the audit log does not match the anchor the cluster holds for it");
+    }
     let raft = probe_raft(&state).await;
     if raft.is_none() {
         reasons.push("the Raft actor is not responding");
@@ -106,6 +109,14 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         "# HELP sentinel_build_info The version of this node.\n# TYPE sentinel_build_info gauge\nsentinel_build_info{{version=\"{}\"}} 1\n",
         env!("CARGO_PKG_VERSION")
     ));
+
+    metric(
+        &mut out,
+        "sentinel_audit_anchor_mismatch",
+        "gauge",
+        "1 if this node's audit log is shorter than, or differs from, the anchor the cluster holds for it.",
+        u8::from(state.audit_anchor.mismatch().is_some()),
+    );
 
     let sealed = state.kek.lock().await.is_none();
     metric(

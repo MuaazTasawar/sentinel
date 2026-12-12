@@ -56,6 +56,7 @@ pub fn build_router(state: AppState) -> Router {
             "/sys/members",
             get(members::list_members).post(members::change_members),
         )
+        .route("/sys/audit-anchors", get(crate::audit_anchor::list_anchors))
         .route_layer(from_fn_with_state(state.clone(), require_admin));
 
     // Health, readiness and metrics: monitors and admins. Deliberately a
@@ -274,6 +275,7 @@ mod tests {
             (Method::POST, "/sys/rekey/share"),
             (Method::GET, "/sys/members"),
             (Method::POST, "/sys/members"),
+            (Method::GET, "/sys/audit-anchors"),
             (Method::POST, "/raft/vote"),
             (Method::POST, "/raft/append-entries"),
             (Method::POST, "/raft/install-snapshot"),

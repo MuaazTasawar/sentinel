@@ -48,7 +48,8 @@ use crate::statemachine::SECRETS_PREFIX;
 /// Storage key holding the log index of the last `Seal` this node applied.
 pub const LAST_SEAL_KEY: &str = "sys/last-seal-index";
 
-const IMAGE_VERSION: u8 = 2;
+const IMAGE_VERSION: u8 = 3;
+const IMAGE_VERSION_2: u8 = 2;
 const IMAGE_VERSION_1: u8 = 1;
 /// Room above the size cap for the encoding's own length prefixes.
 const DECODE_SLACK: u64 = 1024 * 1024;
@@ -63,10 +64,25 @@ pub struct Image {
     pub keyring: Option<Vec<u8>>,
     /// The stored key canary, if there is one.
     pub canary: Option<Vec<u8>>,
+    /// `(storage key, value)` of every audit anchor (phase 47, version 3).
+    pub anchors: Vec<(String, Vec<u8>)>,
+    /// Decoded from a version-1 or version-2 image, which says nothing
+    /// about audit anchors. Never encoded.
+    #[serde(skip)]
+    pub anchors_unknown: bool,
     /// Decoded from a version-1 image, which says nothing about the keyring
     /// or the canary (as opposed to saying there are none). Never encoded.
     #[serde(skip)]
     pub from_v1: bool,
+}
+
+/// The version-2 layout, kept only to read images from older leaders.
+#[derive(Deserialize)]
+struct ImageV2 {
+    last_seal_index: u64,
+    secrets: Vec<(String, Vec<u8>)>,
+    keyring: Option<Vec<u8>>,
+    canary: Option<Vec<u8>>,
 }
 
 /// The version-1 layout, kept only to read images from older leaders.
@@ -161,6 +177,17 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
     for extra in [&keyring, &canary].into_iter().flatten() {
         total += extra.len() + 16;
     }
+    let mut anchors = Vec::new();
+    for key in storage.list(crate::audit_anchor::ANCHOR_PREFIX).await? {
+        match storage.get(&key).await {
+            Ok(v) => {
+                total += key.len() + v.len() + 16;
+                anchors.push((key, v));
+            }
+            Err(StorageError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     if total > max_bytes {
         return Err(ImageError::TooLarge {
             size: total,
@@ -172,6 +199,8 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
         secrets,
         keyring,
         canary,
+        anchors,
+        anchors_unknown: false,
         from_v1: false,
     };
     encode_image(&image, max_bytes)
@@ -206,6 +235,20 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
         IMAGE_VERSION => codec
             .deserialize(rest)
             .map_err(|e| ImageError::Malformed(e.to_string()))?,
+        IMAGE_VERSION_2 => {
+            let v2: ImageV2 = codec
+                .deserialize(rest)
+                .map_err(|e| ImageError::Malformed(e.to_string()))?;
+            Image {
+                last_seal_index: v2.last_seal_index,
+                secrets: v2.secrets,
+                keyring: v2.keyring,
+                canary: v2.canary,
+                anchors: Vec::new(),
+                anchors_unknown: true,
+                from_v1: false,
+            }
+        }
         IMAGE_VERSION_1 => {
             let v1: ImageV1 = codec
                 .deserialize(rest)
@@ -215,6 +258,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
                 secrets: v1.secrets,
                 keyring: None,
                 canary: None,
+                anchors: Vec::new(),
+                anchors_unknown: true,
                 from_v1: true,
             }
         }
@@ -231,6 +276,12 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
     {
         return Err(ImageError::Malformed(format!(
             "it names a key outside {SECRETS_PREFIX}: {key:?}"
+        )));
+    }
+    let anchors = crate::audit_anchor::ANCHOR_PREFIX;
+    if let Some((key, _)) = image.anchors.iter().find(|(k, _)| !k.starts_with(anchors)) {
+        return Err(ImageError::Malformed(format!(
+            "it names an anchor key outside {anchors}: {key:?}"
         )));
     }
     Ok(image)
@@ -270,6 +321,20 @@ pub async fn restore_image(storage: &dyn Storage, image: &Image) -> Result<(), S
         }
         if let Some(canary) = &image.canary {
             storage.put(CANARY_KEY, canary.clone()).await?;
+        }
+    }
+    if !image.anchors_unknown {
+        let keep: HashSet<&str> = image.anchors.iter().map(|(k, _)| k.as_str()).collect();
+        for key in storage.list(crate::audit_anchor::ANCHOR_PREFIX).await? {
+            if !keep.contains(key.as_str()) {
+                match storage.delete(&key).await {
+                    Ok(()) | Err(StorageError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        for (key, value) in &image.anchors {
+            storage.put(key, value.clone()).await?;
         }
     }
     storage
