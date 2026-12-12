@@ -52,6 +52,9 @@ pub struct AppState {
     /// Where this node can reach the others; `POST /sys/members` records a
     /// new node's address here.
     pub peers: Arc<dyn PeerDirectory>,
+    /// How this node, as a follower, hands a write or a consistent read to
+    /// the leader (see `forward`).
+    pub leader_forwarder: Arc<dyn crate::forward::LeaderForwarder>,
     /// Development only: let the first unseal of an empty vault define the key
     /// canary (trust on first use). Production nodes are provisioned instead.
     pub allow_canary_bootstrap: bool,
@@ -152,13 +155,26 @@ pub mod test_support {
         transport: Arc<dyn sentinel_consensus::Transport>,
         commit_timeout: Duration,
     ) -> (AppState, tempfile::TempDir) {
+        build_node(1, kek, detector, unseal, peers, transport, commit_timeout).await
+    }
+
+    /// [`build`] for node `node_id` of a cluster.
+    pub async fn build_node(
+        node_id: u64,
+        kek: Option<SecretBytes>,
+        detector: AnomalyDetector,
+        unseal: UnsealState,
+        peers: Vec<u64>,
+        transport: Arc<dyn sentinel_consensus::Transport>,
+        commit_timeout: Duration,
+    ) -> (AppState, tempfile::TempDir) {
         init_test_logging();
         let dir = tempfile::tempdir().unwrap();
         let storage: Arc<dyn Storage> =
             Arc::new(RedbStorage::open(dir.path().to_str().unwrap()).unwrap());
         let peers_is_empty = peers.is_empty();
         let (raft, committed) = sentinel_consensus::spawn_raft_actor_with_apply(
-            1,
+            node_id,
             peers,
             transport,
             std::time::Duration::from_millis(20),
@@ -203,6 +219,7 @@ pub mod test_support {
             metrics: Arc::new(crate::metrics::Metrics::default()),
             seal_forwarder: Arc::new(crate::transport::NoForwarder),
             peers: Arc::new(crate::transport::NoForwarder),
+            leader_forwarder: Arc::new(crate::transport::NoForwarder),
             allow_canary_bootstrap: true,
             allow_legacy_envelopes: true,
             linearizable_reads: false,

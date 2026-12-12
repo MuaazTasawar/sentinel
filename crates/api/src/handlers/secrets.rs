@@ -79,15 +79,32 @@ const SLOW_COMMIT: Duration = Duration::from_secs(1);
 /// apply wait (the entry committed but this node's state machine did not
 /// report it applied in time, or has stopped).
 pub(crate) async fn commit(state: &AppState, command: Command) -> Result<(), AppError> {
+    commit_with(state, command, true).await
+}
+
+/// Like [`commit`], but only on the leader: a follower answers 421. For
+/// maintenance that reads the current state on this node and then proposes
+/// a compare-and-swap of it (rotate, rewrap, rekey): on a follower a moment
+/// behind, the swap would silently not apply.
+pub(crate) async fn commit_on_leader(state: &AppState, command: Command) -> Result<(), AppError> {
+    commit_with(state, command, false).await
+}
+
+async fn commit_with(state: &AppState, command: Command, forward: bool) -> Result<(), AppError> {
     let started = Instant::now();
-    let index = match state
-        .raft
-        .propose_and_wait(command.encode(), state.commit_timeout)
-        .await
-    {
+    let proposed = if forward {
+        crate::forward::propose(state, command.encode(), state.commit_timeout).await
+    } else {
+        state
+            .raft
+            .propose_and_wait(command.encode(), state.commit_timeout)
+            .await
+            .map_err(AppError::from)
+    };
+    let index = match proposed {
         Ok(index) => index,
         Err(e) => {
-            if matches!(e, sentinel_consensus::ConsensusError::CommitTimeout) {
+            if matches!(e, AppError::CommitTimeout) {
                 tracing::error!(
                     stage = "raft",
                     elapsed_ms = started.elapsed().as_millis(),
@@ -95,7 +112,7 @@ pub(crate) async fn commit(state: &AppState, command: Command) -> Result<(), App
                     "a write timed out waiting for the cluster to commit it"
                 );
             }
-            return Err(e.into());
+            return Err(e);
         }
     };
     let raft_took = started.elapsed();
@@ -211,14 +228,15 @@ impl ReadQuery {
 /// Makes the next read of this node's storage **linearizable**: it will see
 /// every write acknowledged before this call, wherever it was taken.
 ///
-/// This node asks Raft for a read index (it confirms with a majority, in a
+/// This node gets a read index (the leader confirms with a majority, in a
 /// fresh heartbeat round, that it is still the leader, and takes its commit
 /// index) and then waits until its own state machine has applied that index.
-/// Only the leader can do this: a follower answers 421, a leader that has
-/// lost its majority 504, and nothing is read in either case. It costs one
-/// round trip to a majority and writes nothing to the log.
+/// A follower asks the leader for the index (phase 46, see `forward`); a
+/// leader that has lost its majority answers 504, a follower that knows no
+/// leader 421, and nothing is read in either case. It costs one round trip
+/// to a majority (two from a follower) and writes nothing to the log.
 pub(crate) async fn read_barrier(state: &AppState) -> Result<(), AppError> {
-    let index = state.raft.read_index(state.commit_timeout).await?;
+    let index = crate::forward::read_index(state, state.commit_timeout).await?;
     let mut applied = state.applied.clone();
     // The guard `wait_for` returns is dropped at once, as in `commit`.
     let caught_up = tokio::time::timeout(state.commit_timeout, applied.wait_for(|&v| v >= index))

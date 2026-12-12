@@ -8,7 +8,8 @@
   restarted. Nothing is mocked. All data lives in a fresh run-<time> folder that is never deleted by this script.
 
   Scenarios:
-    smoke    start-up log, nodes start sealed, unseal, write/read/list/delete across all nodes
+    smoke    start-up log, nodes start sealed, unseal, write/read/list/delete across all nodes, a write and a
+             consistent read sent to a follower (forwarded to the leader)
     restart  kill -9 a follower, write past a snapshot while it is down, restart it: caught up by snapshot
     pause    suspend an unsealed follower, seal the whole cluster, trim the log past the seal, resume it:
              it must seal itself from the snapshot
@@ -716,6 +717,27 @@ function Scenario-Smoke {
     $wl = Wait-ForLeader
     $w = Invoke-Sentinel $wl 'PUT' '/secrets/smoke-denied' 'app-reader' 'x' 'application/octet-stream' 4000
     Check 'a reader certificate cannot write (authorization is enforced)' ($w.Status -eq 403) "http $($w.Status)"
+
+    # Phase 46: a follower takes a write and a consistent read itself, forwarding only the Raft step to the leader.
+    $fl = Wait-ForLeader
+    $f = Pick-Follower $fl
+    $fval = 'via-follower-{0}' -f ([guid]::NewGuid().ToString('N'))
+    $fw = $null
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt 20) {
+        $fw = Invoke-Sentinel $f 'PUT' '/secrets/smoke-follower' 'app-writer' $fval 'application/octet-stream' 8000
+        if ($fw.Status -eq 200) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    Check "a write sent to follower node $f is accepted (forwarded to the leader)" ($fw.Status -eq 200) "http $($fw.Status)"
+    $fr = Invoke-Sentinel $f 'GET' '/secrets/smoke-follower' 'app-reader' $null 'application/octet-stream' 4000
+    Check 'the follower reads its own write back at once' (($fr.Status -eq 200) -and ([string]$fr.Body -eq $fval)) "http $($fr.Status)"
+    $t = Test-NodeHasKeys $fl @{ 'smoke-follower' = $fval }
+    Check 'the leader has the follower''s write' $t.Ok $t.Sample
+    $fc = Invoke-Sentinel $f 'GET' '/secrets/smoke-follower?consistent=true' 'app-reader' $null 'application/octet-stream' 8000
+    Check 'a consistent read on a follower is served (read index from the leader)' (($fc.Status -eq 200) -and ([string]$fc.Body -eq $fval)) "http $($fc.Status)"
+    $fwd = Get-Metric $f 'sentinel_forwarded_writes_total'
+    Check 'the follower counts the forwarded write' (($null -ne $fwd) -and ($fwd -ge 1)) "sentinel_forwarded_writes_total=$fwd"
 }
 
 function Scenario-Restart {

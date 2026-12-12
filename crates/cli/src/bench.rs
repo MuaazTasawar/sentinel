@@ -14,8 +14,9 @@
 //!
 //! Every key is written once before the first phase, so reads never miss.
 //!
-//! Point it at the LEADER: a follower answers writes and consistent reads
-//! with 421. Reads at benchmark rates also look like exfiltration to the
+//! Point it at the LEADER for numbers about the cluster itself: a follower
+//! forwards writes and consistent reads to the leader, which adds a hop.
+//! A 421 means the node knows no leader (an election is under way). Reads at benchmark rates also look like exfiltration to the
 //! auto-seal detector, so the node needs a large `anomaly_min_burst` (the
 //! benchmark script sets one); a sealed node answers 503 and the run says so.
 
@@ -176,7 +177,9 @@ impl PhaseResult {
 /// Tells the operator what an error count most likely means.
 pub fn error_hint(cause: &str) -> Option<&'static str> {
     match cause {
-        "HTTP 421" => Some("this node is not the leader: point --node at the leader"),
+        "HTTP 421" => Some(
+            "this node knows no leader (an election under way?): wait, or point --node at the leader",
+        ),
         "HTTP 503" => Some(
             "the node is sealed or unhealthy; reads at benchmark rates trip the auto-seal unless anomaly_min_burst is large",
         ),

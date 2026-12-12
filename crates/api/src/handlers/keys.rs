@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::errors::AppError;
-use crate::handlers::secrets::{commit, require_audit_healthy};
+use crate::handlers::secrets::{commit_on_leader, require_audit_healthy};
 use crate::handlers::unseal::{CANARY_KEY, decode_share, validate_holder_id};
 use crate::keyring::{self, Keyring};
 use crate::middleware::mtls::ClientIdentity;
@@ -102,6 +102,11 @@ pub async fn rotate(
     if state.kek.lock().await.is_none() {
         return Err(AppError::Sealed);
     }
+    // Leader only (it swaps the keyring this node holds): checked first, so
+    // a follower changes nothing at all.
+    if state.raft.inspect().await.0 != Role::Leader {
+        return Err(AppError::NotLeader(None));
+    }
     // Creates the keyring if the vault has none yet, so a rotation always
     // has something to rotate.
     keyring::ensure(&state).await?;
@@ -114,7 +119,7 @@ pub async fn rotate(
         let root = guard.as_ref().ok_or(AppError::Sealed)?;
         ring.seal(root)?
     };
-    commit(
+    commit_on_leader(
         &state,
         Command::SetKeyring {
             expected: Some(expected),
@@ -352,7 +357,7 @@ async fn finish(state: &AppState, session: &Session) -> Result<(), AppError> {
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("the keyring disappeared")))?;
     let resealed = Keyring::open(&old_root, &blob)?.seal(&new_root)?;
 
-    commit(
+    commit_on_leader(
         state,
         Command::Rekey {
             expected_keyring: blob,

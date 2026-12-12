@@ -1,6 +1,7 @@
 mod bootstrap;
 mod config;
 mod errors;
+mod forward;
 mod handlers;
 mod keyring;
 mod metrics;
@@ -152,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
     let peer_transport = Arc::new(HttpTransport::new(http_client, peer_addrs));
     let raft_transport: Arc<dyn sentinel_consensus::Transport> = peer_transport.clone();
     let peer_directory: Arc<dyn transport::PeerDirectory> = peer_transport.clone();
+    let leader_forwarder: Arc<dyn forward::LeaderForwarder> = peer_transport.clone();
     let seal_forwarder: Arc<dyn transport::SealForwarder> = peer_transport;
 
     // Raft's term, vote and log live on disk and are fsync'd before this node
@@ -237,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
         metrics: Arc::new(metrics::Metrics::default()),
         seal_forwarder,
         peers: peer_directory,
+        leader_forwarder,
         allow_canary_bootstrap: cfg.allow_canary_bootstrap,
         allow_legacy_envelopes: cfg.allow_legacy_envelopes,
         linearizable_reads: cfg.linearizable_reads,

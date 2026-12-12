@@ -183,6 +183,8 @@ enum RaftMessage {
         peer: u64,
     },
     Inspect(oneshot::Sender<(Role, u64, u64)>),
+    /// Who leads the current term, as far as this node knows.
+    Leader(oneshot::Sender<Option<u64>>),
     /// A leader sends this node a snapshot.
     InstallSnapshot(
         InstallSnapshotRequest,
@@ -488,6 +490,14 @@ impl RaftHandle {
     /// The id of the node this actor runs.
     pub fn node_id(&self) -> u64 {
         self.node_id
+    }
+
+    /// The leader of the current term as far as this node knows (itself if
+    /// it leads), or `None` during an election or if the actor has stopped.
+    pub async fn leader(&self) -> Option<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.sender.send(RaftMessage::Leader(tx)).await.ok()?;
+        rx.await.ok().flatten()
     }
 
     pub async fn inspect(&self) -> (Role, u64, u64) {
@@ -1338,6 +1348,9 @@ fn spawn_inner(
                         }
                         RaftMessage::Inspect(reply) => {
                             let _ = reply.send((state.role, state.current_term, state.commit_index));
+                        }
+                        RaftMessage::Leader(reply) => {
+                            let _ = reply.send(state.leader_id());
                         }
                         RaftMessage::Shutdown => break,
                     }

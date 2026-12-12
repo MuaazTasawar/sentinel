@@ -12,7 +12,8 @@
 //!   It fails while the vault is sealed, while the audit log cannot be
 //!   written (the node refuses secret operations then), and while Raft is
 //!   unresponsive. It does **not** prove that the cluster currently has a
-//!   leader: a node does not know that. Writes sent to a follower still get 421.
+//!   leader: a node does not know that. A follower forwards writes and
+//!   consistent reads to the leader, and answers 421 while it knows of none.
 //! * `/metrics`  is Prometheus text exposition (format 0.0.4). Every value is
 //!   a number; the only label is the build version. Nothing in it comes from a
 //!   client, so it cannot reveal an identity or a secret name.
@@ -251,6 +252,16 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
             &m.secret_rewraps,
         ),
         (
+            "sentinel_forwarded_writes_total",
+            "Writes this node forwarded to the leader because it is a follower.",
+            &m.forwarded_writes,
+        ),
+        (
+            "sentinel_forwarded_reads_total",
+            "Consistent reads for which this node asked the leader for a read index.",
+            &m.forwarded_reads,
+        ),
+        (
             "sentinel_keyring_rotations_total",
             "New data-key terms added to the keyring.",
             &m.keyring_rotations,
@@ -435,6 +446,8 @@ mod tests {
             "sentinel_unseal_failures_total",
             "sentinel_secret_legacy_envelope_reads_total",
             "sentinel_secret_rewraps_total",
+            "sentinel_forwarded_writes_total",
+            "sentinel_forwarded_reads_total",
             "sentinel_keyring_rotations_total",
             "sentinel_rekeys_total",
         ] {
