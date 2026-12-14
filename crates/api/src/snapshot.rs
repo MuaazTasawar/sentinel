@@ -48,7 +48,8 @@ use crate::statemachine::SECRETS_PREFIX;
 /// Storage key holding the log index of the last `Seal` this node applied.
 pub const LAST_SEAL_KEY: &str = "sys/last-seal-index";
 
-const IMAGE_VERSION: u8 = 3;
+const IMAGE_VERSION: u8 = 4;
+const IMAGE_VERSION_3: u8 = 3;
 const IMAGE_VERSION_2: u8 = 2;
 const IMAGE_VERSION_1: u8 = 1;
 /// Room above the size cap for the encoding's own length prefixes.
@@ -70,10 +71,27 @@ pub struct Image {
     /// about audit anchors. Never encoded.
     #[serde(skip)]
     pub anchors_unknown: bool,
+    /// The cluster's certificate revocation list, if it holds one (phase 49,
+    /// version 4).
+    pub crl: Option<Vec<u8>>,
+    /// Decoded from an image older than version 4, which says nothing about
+    /// the cluster's CRL. Never encoded.
+    #[serde(skip)]
+    pub crl_unknown: bool,
     /// Decoded from a version-1 image, which says nothing about the keyring
     /// or the canary (as opposed to saying there are none). Never encoded.
     #[serde(skip)]
     pub from_v1: bool,
+}
+
+/// The version-3 layout, kept only to read images from older leaders.
+#[derive(Deserialize)]
+struct ImageV3 {
+    last_seal_index: u64,
+    secrets: Vec<(String, Vec<u8>)>,
+    keyring: Option<Vec<u8>>,
+    canary: Option<Vec<u8>>,
+    anchors: Vec<(String, Vec<u8>)>,
 }
 
 /// The version-2 layout, kept only to read images from older leaders.
@@ -188,6 +206,10 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
             Err(e) => return Err(e.into()),
         }
     }
+    let crl = load_optional(storage, crate::revocation::CLUSTER_CRL_KEY).await?;
+    if let Some(crl) = &crl {
+        total += crl.len() + 16;
+    }
     if total > max_bytes {
         return Err(ImageError::TooLarge {
             size: total,
@@ -201,6 +223,8 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
         canary,
         anchors,
         anchors_unknown: false,
+        crl,
+        crl_unknown: false,
         from_v1: false,
     };
     encode_image(&image, max_bytes)
@@ -235,6 +259,22 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
         IMAGE_VERSION => codec
             .deserialize(rest)
             .map_err(|e| ImageError::Malformed(e.to_string()))?,
+        IMAGE_VERSION_3 => {
+            let v3: ImageV3 = codec
+                .deserialize(rest)
+                .map_err(|e| ImageError::Malformed(e.to_string()))?;
+            Image {
+                last_seal_index: v3.last_seal_index,
+                secrets: v3.secrets,
+                keyring: v3.keyring,
+                canary: v3.canary,
+                anchors: v3.anchors,
+                anchors_unknown: false,
+                crl: None,
+                crl_unknown: true,
+                from_v1: false,
+            }
+        }
         IMAGE_VERSION_2 => {
             let v2: ImageV2 = codec
                 .deserialize(rest)
@@ -246,6 +286,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
                 canary: v2.canary,
                 anchors: Vec::new(),
                 anchors_unknown: true,
+                crl: None,
+                crl_unknown: true,
                 from_v1: false,
             }
         }
@@ -260,6 +302,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
                 canary: None,
                 anchors: Vec::new(),
                 anchors_unknown: true,
+                crl: None,
+                crl_unknown: true,
                 from_v1: true,
             }
         }
@@ -335,6 +379,16 @@ pub async fn restore_image(storage: &dyn Storage, image: &Image) -> Result<(), S
         }
         for (key, value) in &image.anchors {
             storage.put(key, value.clone()).await?;
+        }
+    }
+    if !image.crl_unknown {
+        let key = crate::revocation::CLUSTER_CRL_KEY;
+        match &image.crl {
+            Some(crl) => storage.put(key, crl.clone()).await?,
+            None => match storage.delete(key).await {
+                Ok(()) | Err(StorageError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            },
         }
     }
     storage
@@ -536,9 +590,10 @@ mod tests {
         let image =
             decode_image(&build_image(&*source, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
         // Stale target: one key to update, one to delete, others missing.
-        // This restore makes 7 writes: one delete, three puts, the keyring,
-        // the canary and the seal marker.
-        for writes_allowed in 0..7 {
+        // This restore makes 8 writes: one delete, three puts, the keyring,
+        // the canary, the cluster's CRL (removed: the source has none) and the
+        // seal marker.
+        for writes_allowed in 0..8 {
             let (target, _d2) = open();
             target.put("secrets/b", vec![99]).await.unwrap();
             target.put("secrets/extra", vec![5]).await.unwrap();
@@ -565,7 +620,7 @@ mod tests {
         target.put("secrets/extra", vec![5]).await.unwrap();
         let enough = FailAfter {
             inner: target.clone(),
-            writes_left: AtomicUsize::new(7),
+            writes_left: AtomicUsize::new(8),
         };
         restore_image(&enough, &image).await.unwrap();
         assert_eq!(secrets_of(&*target).await, secrets_of(&*source).await);
@@ -618,6 +673,57 @@ mod tests {
         assert_eq!(target.get("secrets/x").await.unwrap(), vec![1, 2]);
         assert_eq!(target.get(KEYRING_KEY).await.unwrap(), vec![7]);
         assert_eq!(load_u64(&*target, LAST_SEAL_KEY).await.unwrap(), 3);
+    }
+
+    /// The cluster's CRL (phase 49) travels with a version-4 image; an image
+    /// without one removes a stale one; an older image leaves it alone.
+    #[tokio::test]
+    async fn the_cluster_crl_travels_with_the_image_and_an_older_image_leaves_it_alone() {
+        use crate::revocation::CLUSTER_CRL_KEY;
+        let (source, _d1) = filled().await;
+        source.put(CLUSTER_CRL_KEY, vec![0xC1]).await.unwrap();
+        let image =
+            decode_image(&build_image(&*source, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
+        assert_eq!(image.crl, Some(vec![0xC1]));
+        assert!(!image.crl_unknown);
+        let (target, _d2) = open();
+        restore_image(&*target, &image).await.unwrap();
+        assert_eq!(target.get(CLUSTER_CRL_KEY).await.unwrap(), vec![0xC1]);
+
+        // A leader without one: the target's goes (it mirrors the leader).
+        let (empty, _d3) = open();
+        let none = decode_image(&build_image(&*empty, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
+        assert_eq!(none.crl, None);
+        restore_image(&*target, &none).await.unwrap();
+        assert!(target.get(CLUSTER_CRL_KEY).await.is_err());
+
+        // A version-3 image says nothing about it: left as it is.
+        #[derive(Serialize)]
+        struct V3 {
+            last_seal_index: u64,
+            secrets: Vec<(String, Vec<u8>)>,
+            keyring: Option<Vec<u8>>,
+            canary: Option<Vec<u8>>,
+            anchors: Vec<(String, Vec<u8>)>,
+        }
+        let mut bytes = vec![IMAGE_VERSION_3];
+        bytes.extend(
+            codec(1 << 20)
+                .serialize(&V3 {
+                    last_seal_index: 2,
+                    secrets: vec![("secrets/y".into(), vec![9])],
+                    keyring: None,
+                    canary: None,
+                    anchors: vec![],
+                })
+                .unwrap(),
+        );
+        let old = decode_image(&bytes).unwrap();
+        assert!(old.crl_unknown && !old.anchors_unknown);
+        target.put(CLUSTER_CRL_KEY, vec![0xC2]).await.unwrap();
+        restore_image(&*target, &old).await.unwrap();
+        assert_eq!(target.get(CLUSTER_CRL_KEY).await.unwrap(), vec![0xC2]);
+        assert_eq!(target.get("secrets/y").await.unwrap(), vec![9]);
     }
 
     #[test]

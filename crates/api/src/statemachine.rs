@@ -184,6 +184,16 @@ pub enum Command {
     AnchorAudit {
         anchor: crate::audit_anchor::Anchor,
     },
+    /// An admin's certificate revocation list for the whole cluster (PEM or
+    /// DER), stored under `sys/crl` if it replaces the stored one by the
+    /// rule a reload follows (see `revocation::apply_cluster_crl`); every
+    /// node then verifies and enforces it.
+    ///
+    /// Added in phase 49. A node from before it skips it, and notes it in
+    /// its audit log as undecodable: upgrade every node before pushing a CRL.
+    SetCrl {
+        crl: Vec<u8>,
+    },
 }
 
 fn codec() -> impl Options {
@@ -545,6 +555,9 @@ async fn apply_entry(
         Some(Command::AnchorAudit { anchor }) => {
             crate::audit_anchor::apply(storage, audit, &anchor, entry.index).await?;
         }
+        Some(Command::SetCrl { crl }) => {
+            crate::revocation::apply_cluster_crl(storage, audit, &crl, entry.index).await?;
+        }
         Some(Command::Seal { reason }) => {
             *kek.lock().await = None;
             audit.lock().await.append(format!(
@@ -597,6 +610,7 @@ mod tests {
                 expected_canary: vec![3],
                 canary: vec![4],
             },
+            Command::SetCrl { crl: vec![5, 6] },
         ];
         for c in cmds {
             assert_eq!(Command::decode(&c.encode()), Some(c));

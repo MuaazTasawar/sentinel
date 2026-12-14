@@ -149,19 +149,18 @@ async fn main() -> anyhow::Result<()> {
     let policy = Arc::new(policy);
 
     // Revocation without a restart: a CRL signed by the CA, re-read every
-    // crl_reload_secs. One that cannot be loaded now is a refusal to start.
-    let revocations = match &cfg.crl_path {
-        Some(path) => {
-            let r = revocation::Revocations::open(
-                std::path::Path::new(path),
-                std::path::Path::new(&cfg.ca_cert_path),
-            )
-            .map_err(|e| anyhow::anyhow!("crl_path: {e}"))?;
-            tracing::info!(path = %path, revoked = r.count(), "certificate revocation list loaded");
-            Arc::new(r)
-        }
-        None => Arc::new(revocation::Revocations::default()),
-    };
+    // crl_reload_secs, and the CRL the cluster holds (phase 49), both checked
+    // against ca_cert_path. A crl_path that cannot be loaded now is a refusal
+    // to start.
+    let revocations = revocation::Revocations::open(
+        cfg.crl_path.as_deref().map(std::path::Path::new),
+        std::path::Path::new(&cfg.ca_cert_path),
+    )
+    .map_err(|e| anyhow::anyhow!("certificate revocation: {e}"))?;
+    if let Some(path) = &cfg.crl_path {
+        tracing::info!(path = %path, revoked = revocations.count(), "certificate revocation list loaded");
+    }
+    let revocations = Arc::new(revocations);
     let peer_ids: Vec<u64> = peer_addrs.keys().copied().collect();
 
     let http_client = build_mtls_reqwest_client(&cfg)?;
@@ -276,6 +275,7 @@ async fn main() -> anyhow::Result<()> {
     if cfg.crl_path.is_some() && cfg.crl_reload_secs > 0 {
         revocation::spawn(app_state.clone(), Duration::from_secs(cfg.crl_reload_secs));
     }
+    revocation::spawn_cluster(app_state.clone());
     let revocation_state = app_state.clone();
     let router = routes::build_router(app_state);
 

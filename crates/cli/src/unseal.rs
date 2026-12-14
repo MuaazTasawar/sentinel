@@ -211,6 +211,22 @@ impl NodeClient {
         expect_ok(status, &body, "the cancellation").map(|_| ())
     }
 
+    /// `POST /sys/crl`: the cluster's new revocation list.
+    pub fn push_crl(&self, crl: &[u8]) -> anyhow::Result<Value> {
+        let (status, body) = self.send(
+            reqwest::Method::POST,
+            "/sys/crl",
+            Some(json!({ "crl": to_hex(crl) })),
+        )?;
+        expect_ok(status, &body, "the CRL")
+    }
+
+    /// `GET /sys/crl`.
+    pub fn crl_status(&self) -> anyhow::Result<Value> {
+        let (status, body) = self.send(reqwest::Method::GET, "/sys/crl", None)?;
+        expect_ok(status, &body, "the CRL request")
+    }
+
     /// `GET /sys/members`.
     pub fn members(&self) -> anyhow::Result<Value> {
         let (status, body) = self.send(reqwest::Method::GET, "/sys/members", None)?;
@@ -314,6 +330,30 @@ pub fn members_text(body: &Value) -> String {
     out
 }
 
+/// The `crl status` report: the list from `crl_path` and the cluster's.
+pub fn crl_text(body: &Value) -> String {
+    let list = |name: &str, v: &Value| -> String {
+        if v.is_null() {
+            return format!("{name}: none\n");
+        }
+        let number = v["number"]
+            .as_str()
+            .map_or_else(|| "without a number".to_string(), |n| format!("number {n}"));
+        format!(
+            "{name}: CRL {number} from {}, {} certificate(s) revoked\n",
+            v["issuer"].as_str().unwrap_or("?"),
+            v["revoked"]
+        )
+    };
+    let mut out = list("cluster (sentinel-cli crl push)", &body["cluster"]);
+    out.push_str(&list("file (crl_path)", &body["file"]));
+    match body["problem"].as_str() {
+        Some(problem) => out.push_str(&format!("PROBLEM: {problem}\n")),
+        None => out.push_str("no problem reported\n"),
+    }
+    out
+}
+
 /// One line for the operator about where a rekey stands.
 pub fn rekey_line(body: &Value) -> String {
     let n = |f: &str| body.get(f).and_then(Value::as_u64).unwrap_or(0);
@@ -357,6 +397,34 @@ pub fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_crl_report_names_both_lists_and_a_problem() {
+        let body = json!({
+            "cluster": {"issuer": "CN=Sentinel CA", "number": "4", "revoked": 2},
+            "file": null,
+            "problem": null
+        });
+        let text = crl_text(&body);
+        assert!(text.contains("cluster (sentinel-cli crl push): CRL number 4 from CN=Sentinel CA, 2 certificate(s) revoked"), "{text}");
+        assert!(text.contains("file (crl_path): none"), "{text}");
+        assert!(text.contains("no problem reported"), "{text}");
+        let body = json!({
+            "cluster": null,
+            "file": {"issuer": "CN=X", "number": null, "revoked": 0},
+            "problem": "the CRL at crl.pem was refused"
+        });
+        let text = crl_text(&body);
+        assert!(
+            text.contains("cluster (sentinel-cli crl push): none"),
+            "{text}"
+        );
+        assert!(text.contains("CRL without a number from CN=X"), "{text}");
+        assert!(
+            text.contains("PROBLEM: the CRL at crl.pem was refused"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn the_members_report_names_every_voter_and_a_change_in_progress() {
