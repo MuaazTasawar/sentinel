@@ -77,6 +77,11 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
     if state.audit_anchor.mismatch().is_some() {
         reasons.push("the audit log does not match the anchor the cluster holds for it");
     }
+    if state.revocations.problem().is_some() {
+        reasons.push(
+            "the certificate revocation list needs attention (see GET /api/status or the node's log)",
+        );
+    }
     let raft = probe_raft(&state).await;
     if raft.is_none() {
         reasons.push("the Raft actor is not responding");
@@ -110,6 +115,20 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         env!("CARGO_PKG_VERSION")
     ));
 
+    metric(
+        &mut out,
+        "sentinel_crl_problem",
+        "gauge",
+        "1 if a new certificate revocation list was refused or the one in force is past its next update (it is still enforced).",
+        u8::from(state.revocations.problem().is_some()),
+    );
+    metric(
+        &mut out,
+        "sentinel_crl_revoked_certificates",
+        "gauge",
+        "Certificates revoked by the certificate revocation list in force (0 without one).",
+        state.revocations.count(),
+    );
     metric(
         &mut out,
         "sentinel_audit_anchor_mismatch",
@@ -241,6 +260,11 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
             "sentinel_auto_seals_total",
             "Times this node sealed itself on anomalous read traffic.",
             &m.auto_seals,
+        ),
+        (
+            "sentinel_revoked_refusals_total",
+            "Connections and requests refused because the client certificate is revoked.",
+            &m.revoked_refusals,
         ),
         (
             "sentinel_unseals_total",
@@ -453,6 +477,7 @@ mod tests {
             "sentinel_secret_deletes_total",
             "sentinel_authz_denials_total",
             "sentinel_auto_seals_total",
+            "sentinel_revoked_refusals_total",
             "sentinel_unseals_total",
             "sentinel_unseal_failures_total",
             "sentinel_secret_legacy_envelope_reads_total",

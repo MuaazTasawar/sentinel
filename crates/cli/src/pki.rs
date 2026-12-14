@@ -8,6 +8,10 @@
 //! policy names certificates by Common Name, by URI subject alternative name
 //! (`--uri`, for example a SPIFFE ID), or by SHA-256 fingerprint (`pki
 //! fingerprint`); see `middleware::authz` in the node.
+//!
+//! `pki crl` writes the certificate revocation list a node reads from
+//! `crl_path` (phase 48): signed by the CA, cumulative, its number one higher
+//! each time.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -169,6 +173,150 @@ pub fn issue_with_uris(
     write_new(&crt, &cert.pem(), false)?;
     write_new(&k, &key.serialize_pem(), true)?;
     Ok((crt, k))
+}
+
+/// Normalizes a serial number given in hex (`0x` prefix and `:` separators
+/// allowed) to its big-endian bytes without leading zeros.
+fn serial_bytes(raw: &str) -> anyhow::Result<Vec<u8>> {
+    let s = raw
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .replace(':', "");
+    let n = x509_parser::num_bigint::BigUint::parse_bytes(s.as_bytes(), 16)
+        .filter(|_| !s.is_empty())
+        .with_context(|| format!("{raw:?} is not a serial number in hex"))?;
+    Ok(n.to_bytes_be())
+}
+
+/// The CA in `ca_dir` as rcgen needs it to sign: its certificate and key.
+fn load_ca(ca_dir: &Path) -> anyhow::Result<(rcgen::Certificate, KeyPair, Vec<u8>)> {
+    let ca_pem = std::fs::read_to_string(ca_dir.join("ca.crt"))
+        .with_context(|| format!("reading {}/ca.crt", ca_dir.display()))?;
+    let ca_key_pem = std::fs::read_to_string(ca_dir.join("ca.key"))
+        .with_context(|| format!("reading {}/ca.key", ca_dir.display()))?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem).context("ca.key is not a valid private key")?;
+    let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem)
+        .context("ca.crt is not a valid CA certificate")?;
+    let (_, original) = x509_parser::pem::parse_x509_pem(ca_pem.as_bytes())
+        .map_err(|e| anyhow::anyhow!("ca.crt is not PEM: {e}"))?;
+    Ok((ca_params.self_signed(&ca_key)?, ca_key, original.contents))
+}
+
+/// What [`crl`] wrote.
+#[derive(Debug)]
+pub struct CrlSummary {
+    pub number: u64,
+    pub revoked: usize,
+    pub added: usize,
+}
+
+/// Writes the certificate revocation list `out`, signed by the CA in `ca_dir`.
+/// If `out` already holds a CRL from this CA, every certificate it revokes
+/// stays revoked (with its original date) and the new CRL's number is one
+/// higher; nodes refuse a CRL whose number does not go up. `serials` (hex)
+/// and the serials of the certificates in `certs` are added. The CRL is valid
+/// for `days`; a node reports one past that date (and still enforces it).
+/// The file is replaced in one rename, so a node never reads half of it.
+pub fn crl(
+    ca_dir: &Path,
+    out: &Path,
+    serials: &[String],
+    certs: &[PathBuf],
+    days: u32,
+) -> anyhow::Result<CrlSummary> {
+    use rcgen::{
+        CertificateRevocationListParams, KeyIdMethod, RevocationReason, RevokedCertParams,
+        SerialNumber,
+    };
+    use x509_parser::prelude::*;
+
+    if days == 0 {
+        bail!("--days must be at least 1");
+    }
+    let (ca_cert, ca_key, ca_der) = load_ca(ca_dir)?;
+    let (_, ca_parsed) = parse_x509_certificate(&ca_der).context("ca.crt does not parse")?;
+    let now = ::time::OffsetDateTime::now_utc();
+
+    // What the existing CRL revokes, and its number.
+    let mut revoked: Vec<(Vec<u8>, ::time::OffsetDateTime)> = Vec::new();
+    let mut number = 0u64;
+    if out.exists() {
+        let bytes = std::fs::read(out).with_context(|| format!("reading {}", out.display()))?;
+        let (_, pem) = x509_parser::pem::parse_x509_pem(&bytes)
+            .map_err(|e| anyhow::anyhow!("{} is not a PEM CRL: {e}", out.display()))?;
+        let (_, old) = parse_x509_crl(&pem.contents)
+            .map_err(|e| anyhow::anyhow!("{} is not a CRL: {e}", out.display()))?;
+        if old.issuer().as_raw() != ca_parsed.subject().as_raw()
+            || old.verify_signature(ca_parsed.public_key()).is_err()
+        {
+            bail!(
+                "{} is not a CRL signed by this CA; refusing to build on it (move it aside to start a new one)",
+                out.display()
+            );
+        }
+        number = match old.crl_number() {
+            Some(n) => u64::try_from(n.clone()).context("the existing CRL number is too large")?,
+            None => 0,
+        };
+        for r in old.iter_revoked_certificates() {
+            let when = ::time::OffsetDateTime::from_unix_timestamp(r.revocation_date.timestamp())
+                .unwrap_or(now);
+            revoked.push((r.user_certificate.to_bytes_be(), when));
+        }
+    }
+    let before = revoked.len();
+    let mut add = |bytes: Vec<u8>| {
+        if !revoked.iter().any(|(s, _)| *s == bytes) {
+            revoked.push((bytes, now));
+        }
+    };
+    for s in serials {
+        add(serial_bytes(s)?);
+    }
+    for path in certs {
+        let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let (_, pem) = x509_parser::pem::parse_x509_pem(&text)
+            .map_err(|e| anyhow::anyhow!("{} is not a PEM certificate: {e}", path.display()))?;
+        let (_, cert) = parse_x509_certificate(&pem.contents)
+            .map_err(|e| anyhow::anyhow!("{} is not a certificate: {e}", path.display()))?;
+        if cert.issuer().as_raw() != ca_parsed.subject().as_raw() {
+            bail!("{} was not issued by this CA", path.display());
+        }
+        add(cert.tbs_certificate.serial.to_bytes_be());
+    }
+    let added = revoked.len() - before;
+    number += 1;
+
+    let params = CertificateRevocationListParams {
+        this_update: now,
+        next_update: now + ::time::Duration::days(i64::from(days)),
+        crl_number: SerialNumber::from(number),
+        issuing_distribution_point: None,
+        revoked_certs: revoked
+            .iter()
+            .map(|(serial, when)| RevokedCertParams {
+                serial_number: SerialNumber::from_slice(serial),
+                revocation_time: *when,
+                reason_code: Some(RevocationReason::Unspecified),
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: KeyIdMethod::Sha256,
+    };
+    let list = params.signed_by(&ca_cert, &ca_key)?;
+
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = out.with_extension("crl-new");
+    std::fs::write(&tmp, list.pem()?).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, out).with_context(|| format!("replacing {}", out.display()))?;
+    Ok(CrlSummary {
+        number,
+        revoked: revoked.len(),
+        added,
+    })
 }
 
 /// The `sha256:<hex>` policy entry for the certificate in a PEM file: SHA-256
@@ -448,5 +596,96 @@ mod tests {
             create_ca(&ca, "again", 30).is_err(),
             "must not overwrite an existing CA"
         );
+    }
+
+    fn read_crl(path: &Path) -> (u64, Vec<String>, Vec<u8>) {
+        let bytes = std::fs::read(path).unwrap();
+        let (_, pem) = x509_parser::pem::parse_x509_pem(&bytes).unwrap();
+        assert_eq!(pem.label, "X509 CRL");
+        let (_, crl) = parse_x509_crl(&pem.contents).unwrap();
+        let number = u64::try_from(crl.crl_number().unwrap().clone()).unwrap();
+        let mut serials: Vec<String> = crl
+            .iter_revoked_certificates()
+            .map(|r| r.user_certificate.to_str_radix(16))
+            .collect();
+        serials.sort();
+        (number, serials, pem.contents)
+    }
+
+    fn serial_of(cert: &Path) -> String {
+        let der = parse(&std::fs::read_to_string(cert).unwrap());
+        let (_, c) = X509Certificate::from_der(&der).unwrap();
+        c.tbs_certificate.serial.to_str_radix(16)
+    }
+
+    #[test]
+    fn a_crl_is_signed_by_the_ca_cumulative_and_numbered_upwards() {
+        let (d, ca) = setup();
+        let (a, _) = issue(&ca, d.path(), "a", CertKind::Client, &[], 30).unwrap();
+        let (b, _) = issue(&ca, d.path(), "b", CertKind::Client, &[], 30).unwrap();
+        let out = d.path().join("crl.pem");
+
+        // An empty list is a valid start (what a node is first given).
+        let s = crl(&ca, &out, &[], &[], 7).unwrap();
+        assert_eq!((s.number, s.revoked, s.added), (1, 0, 0));
+
+        let s = crl(&ca, &out, &[], std::slice::from_ref(&a), 7).unwrap();
+        assert_eq!((s.number, s.revoked, s.added), (2, 1, 1));
+        // By serial, with the separators `openssl x509 -serial` prints.
+        let sb = serial_of(&b);
+        let spaced: Vec<String> = sb
+            .as_bytes()
+            .chunks(2)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        let s = crl(&ca, &out, &[format!("0x{}", spaced.join(":"))], &[], 7).unwrap();
+        assert_eq!((s.number, s.revoked, s.added), (3, 2, 1));
+        // Revoking again adds nothing, but the number still goes up.
+        let s = crl(&ca, &out, &[], std::slice::from_ref(&a), 7).unwrap();
+        assert_eq!((s.number, s.revoked, s.added), (4, 2, 0));
+
+        let (number, serials, der) = read_crl(&out);
+        assert_eq!(number, 4);
+        let mut want = vec![serial_of(&a), sb];
+        want.sort();
+        assert_eq!(serials, want);
+        let (_, list) = parse_x509_crl(&der).unwrap();
+        let ca_der = parse(&std::fs::read_to_string(ca.join("ca.crt")).unwrap());
+        let (_, ca_cert) = X509Certificate::from_der(&ca_der).unwrap();
+        assert_eq!(list.issuer().as_raw(), ca_cert.subject().as_raw());
+        list.verify_signature(ca_cert.public_key())
+            .expect("signed by the CA");
+        assert!(
+            list.next_update().unwrap().timestamp() > list.last_update().timestamp() + 6 * 86_400
+        );
+        assert!(
+            !d.path().join("crl.crl-new").exists(),
+            "no temporary file left behind"
+        );
+    }
+
+    #[test]
+    fn a_crl_refuses_another_cas_list_or_certificate_and_bad_input() {
+        let (d, ca) = setup();
+        let other = d.path().join("other");
+        create_ca(&other, "Other CA", 30).unwrap();
+        let (foreign, _) = issue(&other, d.path(), "x", CertKind::Client, &[], 30).unwrap();
+        let out = d.path().join("crl.pem");
+        assert!(
+            crl(&ca, &out, &[], &[foreign], 7).is_err(),
+            "not issued by this CA"
+        );
+        assert!(crl(&ca, &out, &["not hex".into()], &[], 7).is_err());
+        assert!(crl(&ca, &out, &["".into()], &[], 7).is_err());
+        assert!(crl(&ca, &out, &[], &[], 0).is_err());
+        assert!(!out.exists(), "nothing written on a refusal");
+
+        crl(&other, &out, &["1".into()], &[], 7).unwrap();
+        let err = crl(&ca, &out, &["2".into()], &[], 7).unwrap_err();
+        assert!(
+            err.to_string().contains("not a CRL signed by this CA"),
+            "{err}"
+        );
+        assert_eq!(read_crl(&out).1, vec!["1".to_string()], "left as it was");
     }
 }

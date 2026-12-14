@@ -42,6 +42,9 @@ pub struct Metrics {
     pub keyring_rotations: AtomicU64,
     /// Root-key replacements completed on this node (`/sys/rekey`).
     pub rekeys: AtomicU64,
+    /// Connections and requests refused because the client certificate is
+    /// revoked (by `revoked_serials` or by the CRL).
+    pub revoked_refusals: AtomicU64,
 }
 
 impl Metrics {

@@ -143,6 +143,18 @@ pub struct NodeConfig {
     /// while nodes from before phase 47 are still running.
     #[serde(default = "default_audit_anchor_interval_secs")]
     pub audit_anchor_interval_secs: u64,
+    /// A certificate revocation list (PEM or DER) signed by the CA, as
+    /// `sentinel-cli pki crl` writes it. Client certificates it lists are
+    /// refused (see `revocation`).
+    #[serde(default)]
+    pub crl_path: Option<String>,
+    /// How often the CRL file is read again. 0: only at startup.
+    #[serde(default = "default_crl_reload_secs")]
+    pub crl_reload_secs: u64,
+}
+
+fn default_crl_reload_secs() -> u64 {
+    30
 }
 
 fn default_audit_anchor_interval_secs() -> u64 {

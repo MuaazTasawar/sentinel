@@ -309,14 +309,17 @@ function Initialize-Environment {
         $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', 'ca', '--out', 'pki', '--cn', "node$i", '--kind', 'node', '--san', 'localhost', '--san', '127.0.0.1') -Cwd $script:Run
         if ($r.Code -ne 0) { throw ("pki issue node$i failed: " + $r.Out + $r.Err) }
     }
-    foreach ($cn in @('alice-admin', 'app-writer', 'app-reader')) {
+    foreach ($cn in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked')) {
         $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', 'ca', '--out', 'pki', '--cn', $cn, '--kind', 'client') -Cwd $script:Run
         if ($r.Code -ne 0) { throw ("pki issue $cn failed: " + $r.Out + $r.Err) }
     }
     Copy-Item -LiteralPath (P (P $script:Run 'ca') 'ca.crt') -Destination (P $script:PkiDir 'ca.crt')
+    # Phase 48: every node starts with an empty revocation list, re-read every second.
+    $r = Invoke-Native $script:Cli @('pki', 'crl', '--ca', 'ca', '--out', (P 'pki' 'crl.pem')) -Cwd $script:Run
+    if ($r.Code -ne 0) { throw ('pki crl failed: ' + $r.Out + $r.Err) }
 
     # PEM -> PFX, with algorithms every Windows version can read (3DES + SHA1 instead of OpenSSL 3's AES default).
-    foreach ($name in @('alice-admin', 'app-writer', 'app-reader', 'node1')) {
+    foreach ($name in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'node1')) {
         $r = Invoke-Native $script:OpenSslPath @('pkcs12', '-export',
             '-inkey', (P $script:PkiDir "$name.key"), '-in', (P $script:PkiDir "$name.crt"),
             '-out', (P $script:PkiDir "$name.pfx"), '-passout', ('pass:' + $script:PfxPass),
@@ -348,7 +351,9 @@ function Initialize-Environment {
             'unseal_threshold = 2',
             "admin_cns = ['alice-admin']",
             "writer_cns = ['app-writer']",
-            "reader_cns = ['app-reader']",
+            "reader_cns = ['app-reader', 'app-revoked']",
+            "crl_path = '$(P $script:PkiDir 'crl.pem')'",
+            'crl_reload_secs = 1',
             ('peers = [' + ($peers -join ', ') + ']'),
             ('peer_cns = [' + ($peerCns -join ', ') + ']'),
             ('snapshot_threshold = {0}' -f $script:SnapshotThreshold),
@@ -802,6 +807,47 @@ function Scenario-Smoke {
     if ($other -eq $f) { $other = Pick-Follower $f }
     $recorded = Wait-Until { (Read-SharedText $script:Nodes[$other].Audit) -match ('audit log of node {0} started over' -f $f) } 30
     Check "node $other records that node $f's audit log started over" $recorded
+
+    # Phase 48: revoke a certificate while every node runs, with no restart and no config change.
+    $okBefore = $true
+    foreach ($i in 1..3) { if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-revoked' $null 'application/json').Status -ne 200) { $okBefore = $false } }
+    Check 'a reader certificate is served on every node before it is revoked' $okBefore
+    $crl = P $script:PkiDir 'crl.pem'
+    Copy-Item -LiteralPath $crl -Destination ($crl + '.1')
+    $r = Invoke-Native $script:Cli @('pki', 'crl', '--ca', 'ca', '--out', (P 'pki' 'crl.pem'), '--revoke-cert', (P 'pki' 'app-revoked.crt')) -Cwd $script:Run
+    Check 'sentinel-cli pki crl revokes it (a CRL signed by the CA, number 2)' (($r.Code -eq 0) -and ($r.Out -match 'CRL number 2')) ($r.Out + $r.Err).Trim()
+    Copy-Item -LiteralPath $crl -Destination ($crl + '.2')
+    $refused = Wait-Until {
+        foreach ($i in 1..3) {
+            if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-revoked' $null 'application/json').Status -eq 200) { return $false }
+            if ((Get-Metric $i 'sentinel_crl_revoked_certificates') -ne 1) { return $false }
+        }
+        return $true
+    } 20
+    Check 'within seconds every node refuses the revoked certificate' $refused
+    $counted = $true
+    foreach ($i in 1..3) { if (-not ((Get-Metric $i 'sentinel_revoked_refusals_total') -ge 1)) { $counted = $false } }
+    Check 'and every node counts the refusals (sentinel_revoked_refusals_total)' $counted
+    $others = $true
+    foreach ($i in 1..3) { if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-reader' $null 'application/json').Status -ne 200) { $others = $false } }
+    Check 'other certificates are still served' $others
+
+    # Putting the older list back would un-revoke it: every node refuses that list and keeps the newer one.
+    Copy-Item -Force -LiteralPath ($crl + '.1') -Destination $crl
+    $flagged = Wait-Until {
+        foreach ($i in 1..3) { if ((Get-Metric $i 'sentinel_crl_problem') -ne 1) { return $false } }
+        return $true
+    } 20
+    $still = $true
+    foreach ($i in 1..3) { if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-revoked' $null 'application/json').Status -eq 200) { $still = $false } }
+    Check 'an older CRL put back is refused on every node (sentinel_crl_problem 1, readyz 503)' ($flagged -and ((Get-Ready 1) -eq 503)) (Get-ReadyDetail 1)
+    Check 'and the certificate stays revoked' $still
+    Copy-Item -Force -LiteralPath ($crl + '.2') -Destination $crl
+    $cleared = Wait-Until {
+        foreach ($i in 1..3) { if ((Get-Ready $i) -ne 200) { return $false } }
+        return $true
+    } 20
+    Check 'with the current CRL back, every node is ready again' $cleared
 }
 
 function Scenario-Restart {

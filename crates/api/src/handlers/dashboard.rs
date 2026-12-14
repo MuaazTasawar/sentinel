@@ -69,6 +69,11 @@ pub async fn dashboard_status(State(state): State<AppState>) -> Json<Value> {
             "baseline_mean": anomaly_snapshot.baseline_mean,
             "baseline_stddev": anomaly_snapshot.baseline_stddev,
         },
+        "revocation": {
+            "crl": state.revocations.configured(),
+            "revoked_by_crl": state.revocations.count(),
+            "problem": state.revocations.problem(),
+        },
     }))
 }
 
@@ -118,6 +123,8 @@ mod tests {
         assert_eq!(json["audit"]["healthy"], true);
         assert_eq!(json["audit"]["recent_events"][0]["event"], "node started");
         assert_eq!(json["anomaly"]["current_count"], 0);
+        assert_eq!(json["revocation"]["crl"], false);
+        assert_eq!(json["revocation"]["problem"], serde_json::Value::Null);
     }
 
     #[tokio::test]

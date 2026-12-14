@@ -11,10 +11,10 @@ All routes are served **only** over mTLS, and every route group requires a role 
 | Method & path | Role | Behaviour |
 |---|---|---|
 | `GET /` | admin, reader, writer | Dashboard page (polls `/api/status`) |
-| `GET /api/status` | admin, reader, writer | JSON: role, term, commit index, sealed, audit (verified, persistent, healthy, tip hash, recent events), anomaly snapshot |
+| `GET /api/status` | admin, reader, writer | JSON: role, term, commit index, sealed, audit (verified, persistent, healthy, tip hash, recent events), anomaly snapshot, revocation (`crl` configured, `revoked_by_crl`, `problem`) |
 | `GET /cluster/status` | admin, reader, writer | `{role, term, commit_index, applied_index}` |
 | `GET /healthz` | monitor, admin | Liveness: `200 {"status":"ok"}`, or `503` if the Raft actor stops answering (the failure class of an earlier deadlock) |
-| `GET /readyz` | monitor, admin | Readiness: `200 {"ready":true,"role":...}`, or `503 {"ready":false,"reasons":[...]}` while the vault is sealed, the audit log cannot be written, or Raft is unresponsive. It does **not** prove a leader exists; a write sent to a follower still gets `421` |
+| `GET /readyz` | monitor, admin | Readiness: `200 {"ready":true,"role":...}`, or `503 {"ready":false,"reasons":[...]}` while the vault is sealed, the audit log cannot be written, Raft is unresponsive, the audit log does not match its anchor, or the certificate revocation list needs attention (a new one was refused, or the one in force is past its next update). It does **not** prove a leader exists; a write sent to a follower still gets `421` |
 | `GET /metrics` | monitor, admin | Prometheus text (format 0.0.4): sealed, audit health and size, Raft term/indexes/leadership, and counters for reads, writes, deletes, denials, auto-seals, unseals, legacy-envelope reads, rewraps, keyring rotations and rekeys. Values are numbers only: no identity or secret name appears in it |
 | `GET /secrets[?consistent=true\|false]` | reader, writer | List secret names (`503` if sealed) |
 | `GET /secrets/{key}[?consistent=true\|false]` | reader, writer | Decrypt and return. Successful reads feed the anomaly detector. `consistent=true` makes the read linearizable ([§5.6](concepts.md#56-raft-consensus)): leader only (`421` elsewhere), `504` if the leader cannot confirm its majority. Without the parameter, the node's `linearizable_reads` setting decides |
