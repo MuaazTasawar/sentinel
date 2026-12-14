@@ -151,6 +151,29 @@ enum Commands {
     /// the leader and wait until the new configuration has committed.
     #[command(subcommand)]
     Members(MembersCommand),
+    /// The cluster's certificate revocation list: push a new one (written
+    /// by `pki crl`) to every node through the cluster, or show the lists in
+    /// force on a node.
+    #[command(subcommand)]
+    Crl(CrlCommand),
+}
+
+#[derive(Subcommand)]
+enum CrlCommand {
+    /// Make this CRL the cluster's. It must be signed by the CA and newer
+    /// than the cluster's list; every node enforces it within seconds.
+    Push {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// The CRL file (PEM or DER), as `pki crl` wrote it.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Show the lists in force on this node, and any problem with them.
+    Status {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -234,8 +257,8 @@ enum PkiCommand {
     /// node's authorization policy (peer_cns, admin_cns, ...) matches on.
     /// Write or update the certificate revocation list nodes read from
     /// `crl_path`: signed by the CA, keeping what it already revokes, its
-    /// number one higher. Copy it to every node; they pick it up within
-    /// `crl_reload_secs`.
+    /// number one higher. Push it to the cluster with `crl push`, or copy it
+    /// to every node's `crl_path`.
     Crl {
         /// Directory holding ca.crt and ca.key.
         #[arg(long)]
@@ -469,6 +492,22 @@ fn main() -> anyhow::Result<()> {
             outln!("unseal session reset");
             Ok(())
         }
+        Commands::Crl(CrlCommand::Push { node, file }) => {
+            let crl = anyhow::Context::with_context(std::fs::read(&file), || {
+                format!("reading {}", file.display())
+            })?;
+            let body = NodeClient::connect(&node)?.push_crl(&crl)?;
+            outln!(
+                "the cluster's CRL is now {}; every node enforces it within seconds",
+                body["crl"].as_str().unwrap_or("?")
+            );
+            Ok(())
+        }
+        Commands::Crl(CrlCommand::Status { node }) => {
+            let body = NodeClient::connect(&node)?.crl_status()?;
+            outln!("{}", unseal::crl_text(&body).trim_end());
+            Ok(())
+        }
         Commands::Members(MembersCommand::List { node }) => {
             let body = NodeClient::connect(&node)?.members()?;
             outln!("{}", unseal::members_text(&body).trim_end());
@@ -578,11 +617,12 @@ fn main() -> anyhow::Result<()> {
             let s = pki::crl(&ca, &out, &serials, &certs, days)?;
             outln!(
                 "CRL number {} written to {}: {} certificate(s) revoked ({} new), valid for {days} day(s).\n\
-                 Copy it to every node's crl_path; each node loads it within its crl_reload_secs.",
+                 Push it to the cluster with `sentinel-cli crl push --file {}`, or copy it to every node's crl_path.",
                 s.number,
                 out.display(),
                 s.revoked,
-                s.added
+                s.added,
+                out.display()
             );
             Ok(())
         }

@@ -57,6 +57,11 @@ pub fn build_router(state: AppState) -> Router {
             get(members::list_members).post(members::change_members),
         )
         .route("/sys/audit-anchors", get(crate::audit_anchor::list_anchors))
+        // The cluster's certificate revocation list: push one, or see both lists.
+        .route(
+            "/sys/crl",
+            get(crate::revocation::crl_status).post(crate::revocation::push_crl),
+        )
         .route_layer(from_fn_with_state(state.clone(), require_admin));
 
     // Health, readiness and metrics: monitors and admins. Deliberately a
@@ -281,6 +286,8 @@ mod tests {
             (Method::GET, "/sys/members"),
             (Method::POST, "/sys/members"),
             (Method::GET, "/sys/audit-anchors"),
+            (Method::GET, "/sys/crl"),
+            (Method::POST, "/sys/crl"),
             (Method::POST, "/raft/vote"),
             (Method::POST, "/raft/append-entries"),
             (Method::POST, "/raft/install-snapshot"),

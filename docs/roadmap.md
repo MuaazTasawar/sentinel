@@ -29,7 +29,8 @@
 - [x] Dynamic membership in the consensus library: joint consensus, configurations in the log and in snapshots, joining nodes that wait, a leader that removes itself, simulator histories with membership changes under faults (phase 42a, [§5.6](concepts.md#56-raft-consensus)).
 - [x] Dynamic membership in the node: `POST /sys/members`, `sentinel-cli members`, `join = true`, catching a new node up as a non-voting learner before it votes, peer addresses learned at run time, a real-process scenario (phase 42b, [§5.6](concepts.md#56-raft-consensus)).
 - [x] Revocation without a restart: a CA-signed CRL (`sentinel-cli pki crl`), re-read while the node runs, checked on every request, never rolled back (phase 48, [§5.17](concepts.md#517-certificate-revocation-without-a-restart-phase-48)).
-- [ ] OCSP, or distributing the CRL through the cluster rather than to each node's disk.
+- [x] The cluster's CRL: pushed once (`sentinel-cli crl push`), committed through Raft, carried in snapshots, verified and enforced by every node (phase 49).
+- [ ] OCSP; one cluster CRL per CA, so the CA can change without clearing `sys/crl`.
 - [ ] Auto-unseal options (KMS) for restarts, with their own threat model.
 - [x] Packaged releases: a tag builds Linux, Windows and macOS binaries with checksums (phase 38).
 - [x] First release, v0.1.0: built by the release workflow on its first run, checksums verified, Windows binaries pass the real-process cluster scenarios, Linux binaries checked on Ubuntu 24.04 (phase 39). The macOS archive has not been run.

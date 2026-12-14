@@ -309,7 +309,7 @@ function Initialize-Environment {
         $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', 'ca', '--out', 'pki', '--cn', "node$i", '--kind', 'node', '--san', 'localhost', '--san', '127.0.0.1') -Cwd $script:Run
         if ($r.Code -ne 0) { throw ("pki issue node$i failed: " + $r.Out + $r.Err) }
     }
-    foreach ($cn in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked')) {
+    foreach ($cn in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'app-pushed')) {
         $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', 'ca', '--out', 'pki', '--cn', $cn, '--kind', 'client') -Cwd $script:Run
         if ($r.Code -ne 0) { throw ("pki issue $cn failed: " + $r.Out + $r.Err) }
     }
@@ -319,7 +319,7 @@ function Initialize-Environment {
     if ($r.Code -ne 0) { throw ('pki crl failed: ' + $r.Out + $r.Err) }
 
     # PEM -> PFX, with algorithms every Windows version can read (3DES + SHA1 instead of OpenSSL 3's AES default).
-    foreach ($name in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'node1')) {
+    foreach ($name in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'app-pushed', 'node1')) {
         $r = Invoke-Native $script:OpenSslPath @('pkcs12', '-export',
             '-inkey', (P $script:PkiDir "$name.key"), '-in', (P $script:PkiDir "$name.crt"),
             '-out', (P $script:PkiDir "$name.pfx"), '-passout', ('pass:' + $script:PfxPass),
@@ -351,7 +351,7 @@ function Initialize-Environment {
             'unseal_threshold = 2',
             "admin_cns = ['alice-admin']",
             "writer_cns = ['app-writer']",
-            "reader_cns = ['app-reader', 'app-revoked']",
+            "reader_cns = ['app-reader', 'app-revoked', 'app-pushed']",
             "crl_path = '$(P $script:PkiDir 'crl.pem')'",
             'crl_reload_secs = 1',
             ('peers = [' + ($peers -join ', ') + ']'),
@@ -848,6 +848,36 @@ function Scenario-Smoke {
         return $true
     } 20
     Check 'with the current CRL back, every node is ready again' $cleared
+
+    # Phase 49: the same through the cluster. One push, to a follower, and no file is copied anywhere.
+    $okBefore = $true
+    foreach ($i in 1..3) { if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-pushed' $null 'application/json').Status -ne 200) { $okBefore = $false } }
+    Check 'another reader certificate is served on every node before the cluster revokes it' $okBefore
+    $r = Invoke-Native $script:Cli @('pki', 'crl', '--ca', 'ca', '--out', (P 'pki' 'cluster-crl.pem'), '--revoke-cert', (P 'pki' 'app-pushed.crt')) -Cwd $script:Run
+    if ($r.Code -ne 0) { throw ('pki crl for the cluster failed: ' + $r.Out + $r.Err) }
+    $f = Pick-Follower (Wait-ForLeader)
+    $r = Invoke-CrlCli $f @('push', '--file', (P $script:PkiDir 'cluster-crl.pem'))
+    Check "sentinel-cli crl push to follower node $f sets the cluster's CRL" (($r.Code -eq 0) -and ($r.Out -match 'CRL number 1')) ($r.Out + $r.Err).Trim()
+    $pushed = Wait-Until {
+        foreach ($i in 1..3) { if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-pushed' $null 'application/json').Status -eq 200) { return $false } }
+        return $true
+    } 20
+    Check 'within seconds every node refuses the certificate the cluster revoked' $pushed
+    $both = $true
+    foreach ($i in 1..3) {
+        if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-revoked' $null 'application/json').Status -eq 200) { $both = $false }
+        if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-reader' $null 'application/json').Status -ne 200) { $both = $false }
+        if ((Get-Ready $i) -ne 200) { $both = $false }
+    }
+    Check 'the file list still holds on every node, other certificates are served, every node is ready' $both
+    $other = 1 + ($f % 3)
+    $r = Invoke-CrlCli $other @('status')
+    Check "sentinel-cli crl status on node $other shows the cluster's list and the file's" (($r.Code -eq 0) -and ($r.Out -match 'cluster \(sentinel-cli crl push\): CRL number 1') -and ($r.Out -match 'file \(crl_path\): CRL number 2') -and ($r.Out -match 'no problem reported')) ($r.Out + $r.Err).Trim()
+    $r = Invoke-CrlCli $other @('push', '--file', (P $script:PkiDir 'cluster-crl.pem'))
+    Check 'pushing the same list again is refused (it is not newer)' (($r.Code -ne 0) -and (($r.Out + $r.Err) -match 'not higher than')) ($r.Out + $r.Err).Trim()
+    $audited = $true
+    foreach ($i in 1..3) { if (-not ((Read-SharedText $script:Nodes[$i].Audit) -match 'cluster certificate revocation list set \(log index \d+\): CRL number 1')) { $audited = $false } }
+    Check "every node's audit log records the cluster's CRL" $audited
 }
 
 function Scenario-Restart {
@@ -1118,6 +1148,18 @@ function Invoke-Members([int]$Node, [string[]]$More) {
         '--ca', (P $script:PkiDir 'ca.crt')) + $More[1..($More.Count - 1)]
     $r = Invoke-Native $script:Cli $a $null '' 180
     Log ('sentinel-cli members {0} against node {1}: exit {2}: {3}' -f ($More -join ' '), $Node, $r.Code, (($r.Out + ' ' + $r.Err).Trim()))
+    return $r
+}
+
+function Invoke-CrlCli([int]$Node, [string[]]$More) {
+    # $More[1..0] would count backwards, so a single argument takes nothing after it.
+    $rest = @()
+    if ($More.Count -gt 1) { $rest = $More[1..($More.Count - 1)] }
+    $a = @('crl') + $More[0] + @('--node', ('https://127.0.0.1:{0}' -f $script:Nodes[$Node].Port),
+        '--cert', (P $script:PkiDir 'alice-admin.crt'), '--key', (P $script:PkiDir 'alice-admin.key'),
+        '--ca', (P $script:PkiDir 'ca.crt')) + $rest
+    $r = Invoke-Native $script:Cli $a $null '' 60
+    Log ('sentinel-cli crl {0} against node {1}: exit {2}: {3}' -f ($More -join ' '), $Node, $r.Code, (($r.Out + ' ' + $r.Err).Trim()))
     return $r
 }
 
