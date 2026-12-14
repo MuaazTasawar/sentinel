@@ -96,6 +96,11 @@ pub fn build_router(state: AppState) -> Router {
         .merge(sys)
         .merge(observe)
         .merge(cluster_rpc)
+        // Outermost: a revoked certificate gets nothing, whatever the route.
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::revocation::reject_revoked,
+        ))
         .with_state(state)
 }
 

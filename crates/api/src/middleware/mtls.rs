@@ -140,7 +140,7 @@ fn pem_io_error(e: pki_pem::Error) -> std::io::Error {
     }
 }
 
-fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, MtlsError> {
+pub(crate) fn load_cert_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, MtlsError> {
     let mut reader =
         std::io::BufReader::new(std::fs::File::open(path).map_err(|e| MtlsError::Io {
             path: path.display().to_string(),
@@ -214,7 +214,9 @@ pub fn build_server_config(
 }
 
 /// The certificate's serial number as canonical lowercase hex (no leading
-/// zeros), the form the revocation deny-list is compared in.
+/// zeros), the form the revocation deny-list is compared in. The node itself
+/// uses `revocation::revocation_key`, which reads it the same way.
+#[cfg(test)]
 pub fn cert_serial_hex(cert_der: &CertificateDer<'_>) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(cert_der.as_ref()).ok()?;
     Some(cert.tbs_certificate.serial.to_str_radix(16))

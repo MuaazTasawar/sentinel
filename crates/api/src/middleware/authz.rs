@@ -36,9 +36,10 @@
 //! `allow_cn_identities = false`, plain and `cn:` entries are refused at
 //! startup, so every role is held by URI or fingerprint.
 //!
-//! Revocation: this is a deny-list of certificate serial numbers checked right
-//! after the TLS handshake. It is not CRL/OCSP; revoking means editing config
-//! and restarting the node.
+//! Revocation: `revoked_serials` is a deny-list of certificate serial numbers,
+//! read at startup. Since phase 48 a node can also be given a CRL signed by
+//! the CA and re-read while it runs (see `revocation`); both are checked after
+//! the handshake and again on every request.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;

@@ -232,6 +232,28 @@ enum PkiCommand {
     },
     /// Issue a node or client certificate. The Common Name is the identity the
     /// node's authorization policy (peer_cns, admin_cns, ...) matches on.
+    /// Write or update the certificate revocation list nodes read from
+    /// `crl_path`: signed by the CA, keeping what it already revokes, its
+    /// number one higher. Copy it to every node; they pick it up within
+    /// `crl_reload_secs`.
+    Crl {
+        /// Directory holding ca.crt and ca.key.
+        #[arg(long)]
+        ca: PathBuf,
+        /// The CRL file (PEM) to create or update.
+        #[arg(long)]
+        out: PathBuf,
+        /// Serial number (hex) to revoke. Repeatable.
+        #[arg(long = "revoke")]
+        serials: Vec<String>,
+        /// Certificate (PEM) to revoke. Repeatable.
+        #[arg(long = "revoke-cert")]
+        certs: Vec<PathBuf>,
+        /// Days until the CRL's next update. Publish a new one before then:
+        /// nodes report a CRL past that date (and still enforce it).
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
     /// Print the `sha256:` policy entry naming exactly this certificate.
     Fingerprint {
         /// The certificate (PEM).
@@ -544,6 +566,24 @@ fn main() -> anyhow::Result<()> {
                     threshold,
                 } => outln!("{holder}: share accepted ({contributed}/{threshold} so far)"),
             }
+            Ok(())
+        }
+        Commands::Pki(PkiCommand::Crl {
+            ca,
+            out,
+            serials,
+            certs,
+            days,
+        }) => {
+            let s = pki::crl(&ca, &out, &serials, &certs, days)?;
+            outln!(
+                "CRL number {} written to {}: {} certificate(s) revoked ({} new), valid for {days} day(s).\n\
+                 Copy it to every node's crl_path; each node loads it within its crl_reload_secs.",
+                s.number,
+                out.display(),
+                s.revoked,
+                s.added
+            );
             Ok(())
         }
         Commands::Pki(PkiCommand::Fingerprint { cert }) => {

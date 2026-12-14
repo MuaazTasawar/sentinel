@@ -58,6 +58,9 @@ pub struct AppState {
     /// Whether this node's audit log matches the anchor the cluster holds
     /// for it (see `audit_anchor`).
     pub audit_anchor: Arc<crate::audit_anchor::AnchorStatus>,
+    /// The certificate revocation list in force, if `crl_path` is set (see
+    /// `revocation`).
+    pub revocations: Arc<crate::revocation::Revocations>,
     /// Development only: let the first unseal of an empty vault define the key
     /// canary (trust on first use). Production nodes are provisioned instead.
     pub allow_canary_bootstrap: bool,
@@ -224,6 +227,7 @@ pub mod test_support {
             peers: Arc::new(crate::transport::NoForwarder),
             leader_forwarder: Arc::new(crate::transport::NoForwarder),
             audit_anchor: Default::default(),
+            revocations: Default::default(),
             allow_canary_bootstrap: true,
             allow_legacy_envelopes: true,
             linearizable_reads: false,

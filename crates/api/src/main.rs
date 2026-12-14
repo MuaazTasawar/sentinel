@@ -7,6 +7,7 @@ mod handlers;
 mod keyring;
 mod metrics;
 mod middleware;
+mod revocation;
 mod routes;
 mod secret_codec;
 mod snapshot;
@@ -146,6 +147,21 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("{warning}");
     }
     let policy = Arc::new(policy);
+
+    // Revocation without a restart: a CRL signed by the CA, re-read every
+    // crl_reload_secs. One that cannot be loaded now is a refusal to start.
+    let revocations = match &cfg.crl_path {
+        Some(path) => {
+            let r = revocation::Revocations::open(
+                std::path::Path::new(path),
+                std::path::Path::new(&cfg.ca_cert_path),
+            )
+            .map_err(|e| anyhow::anyhow!("crl_path: {e}"))?;
+            tracing::info!(path = %path, revoked = r.count(), "certificate revocation list loaded");
+            Arc::new(r)
+        }
+        None => Arc::new(revocation::Revocations::default()),
+    };
     let peer_ids: Vec<u64> = peer_addrs.keys().copied().collect();
 
     let http_client = build_mtls_reqwest_client(&cfg)?;
@@ -242,6 +258,7 @@ async fn main() -> anyhow::Result<()> {
         peers: peer_directory,
         leader_forwarder,
         audit_anchor: Default::default(),
+        revocations,
         allow_canary_bootstrap: cfg.allow_canary_bootstrap,
         allow_legacy_envelopes: cfg.allow_legacy_envelopes,
         linearizable_reads: cfg.linearizable_reads,
@@ -256,6 +273,10 @@ async fn main() -> anyhow::Result<()> {
             "audit_anchor_interval_secs = 0: this node's audit tip is not anchored in the cluster"
         );
     }
+    if cfg.crl_path.is_some() && cfg.crl_reload_secs > 0 {
+        revocation::spawn(app_state.clone(), Duration::from_secs(cfg.crl_reload_secs));
+    }
+    let revocation_state = app_state.clone();
     let router = routes::build_router(app_state);
 
     let tls_config = mtls::build_server_config(
@@ -272,7 +293,7 @@ async fn main() -> anyhow::Result<()> {
         let (stream, peer_addr) = listener.accept().await?;
         let acceptor = acceptor.clone();
         let router = router.clone();
-        let policy = policy.clone();
+        let state = revocation_state.clone();
 
         tokio::spawn(async move {
             let tls_stream = match acceptor.accept(stream).await {
@@ -295,24 +316,30 @@ async fn main() -> anyhow::Result<()> {
             };
             let identity = ClientIdentity(cert_identity.display_name());
 
-            // Revocation: refuse a certificate whose serial is on the deny-list,
-            // even though the CA signed it and the handshake succeeded.
-            let serial = {
+            // Revocation: refuse a certificate on the deny-list or the CRL, even
+            // though the CA signed it and the handshake succeeded. Every request
+            // on the connection is checked again (`revocation::reject_revoked`),
+            // so a CRL loaded later cuts off a connection already open.
+            let key = {
                 let (_, conn) = tls_stream.get_ref();
                 conn.peer_certificates()
                     .and_then(|certs| certs.first())
-                    .and_then(mtls::cert_serial_hex)
+                    .and_then(|c| revocation::revocation_key(c.as_ref()))
             };
-            if let Some(serial) = &serial
-                && policy.is_revoked(serial)
-            {
-                tracing::warn!(peer = %peer_addr, identity = %identity.0, serial = %serial, sha256 = %cert_identity.sha256, "refusing a connection from a revoked certificate");
+            let Some(key) = key else {
+                tracing::warn!(peer = %peer_addr, "the client certificate cannot be parsed for its serial number; refusing connection");
+                return;
+            };
+            if revocation::is_revoked(&state, &key) {
+                tracing::warn!(peer = %peer_addr, identity = %identity.0, serial = %key.serial, sha256 = %cert_identity.sha256, "refusing a connection from a revoked certificate");
+                metrics::Metrics::bump(&state.metrics.revoked_refusals);
                 return;
             }
 
             let router_with_identity = router
                 .layer(axum::Extension(identity))
-                .layer(axum::Extension(cert_identity));
+                .layer(axum::Extension(cert_identity))
+                .layer(axum::Extension(key));
             let hyper_service = hyper_util::service::TowerToHyperService::new(router_with_identity);
 
             if let Err(e) =
