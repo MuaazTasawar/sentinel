@@ -362,11 +362,14 @@ fn build_mtls_reqwest_client(cfg: &NodeConfig) -> anyhow::Result<reqwest::Client
     identity_pem.extend_from_slice(&std::fs::read(&cfg.tls_key_path)?);
     let identity = reqwest::Identity::from_pem(&identity_pem)?;
     let ca_pem = std::fs::read(&cfg.ca_cert_path)?;
-    let ca_cert = reqwest::Certificate::from_pem(&ca_pem)?;
+    // Every CA in the file, as for incoming connections: while the cluster
+    // moves from one CA to another, peers present certificates of both.
+    let mut client = reqwest::Client::builder().identity(identity);
+    for ca_cert in reqwest::Certificate::from_pem_bundle(&ca_pem)? {
+        client = client.add_root_certificate(ca_cert);
+    }
 
-    Ok(reqwest::Client::builder()
-        .identity(identity)
-        .add_root_certificate(ca_cert)
+    Ok(client
         .use_rustls_tls()
         .timeout(Duration::from_secs(5))
         .build()?)

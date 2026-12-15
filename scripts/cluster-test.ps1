@@ -71,22 +71,30 @@ public static class SentinelHttp
 {
     private static readonly Dictionary<string, X509Certificate2> Certs = new Dictionary<string, X509Certificate2>();
     private static readonly object Gate = new object();
-    private static X509Certificate2 Ca;
+    private static List<X509Certificate2> Cas = new List<X509Certificate2>();
 
-    // Reads a PEM certificate by hand: .NET Framework cannot be relied on to load PEM files itself.
-    private static X509Certificate2 LoadPem(string path)
+    // Reads every certificate of a PEM file by hand: .NET Framework cannot be relied on to load PEM files itself.
+    private static List<X509Certificate2> LoadPem(string path)
     {
+        const string Begin = "-----BEGIN CERTIFICATE-----", End = "-----END CERTIFICATE-----";
         string text = File.ReadAllText(path);
-        int a = text.IndexOf("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal);
-        int b = text.IndexOf("-----END CERTIFICATE-----", StringComparison.Ordinal);
-        if (a < 0 || b < 0) throw new InvalidDataException("no certificate in " + path);
-        string base64 = text.Substring(a + 27, b - (a + 27)).Replace("\r", "").Replace("\n", "").Trim();
-        return new X509Certificate2(Convert.FromBase64String(base64));
+        List<X509Certificate2> found = new List<X509Certificate2>();
+        int a = text.IndexOf(Begin, StringComparison.Ordinal);
+        while (a >= 0)
+        {
+            int b = text.IndexOf(End, a, StringComparison.Ordinal);
+            if (b < 0) break;
+            string base64 = text.Substring(a + Begin.Length, b - (a + Begin.Length)).Replace("\r", "").Replace("\n", "").Trim();
+            found.Add(new X509Certificate2(Convert.FromBase64String(base64)));
+            a = text.IndexOf(Begin, b, StringComparison.Ordinal);
+        }
+        if (found.Count == 0) throw new InvalidDataException("no certificate in " + path);
+        return found;
     }
 
     public static void SetCa(string pemPath)
     {
-        lock (Gate) { Ca = LoadPem(pemPath); }
+        lock (Gate) { Cas = LoadPem(pemPath); }
     }
 
     private static X509Certificate2 LoadPfx(string path, string pass)
@@ -112,20 +120,24 @@ public static class SentinelHttp
         }
     }
 
-    // The server certificate must chain to OUR CA (the one given to SetCa) and to nothing else.
+    // The server certificate must chain to one of OUR CAs (those given to SetCa) and to nothing else.
     // The host name is not checked: this is a loopback test harness.
     private static bool Validate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors)
     {
-        X509Certificate2 ca = Ca;
-        if (cert == null || ca == null) return false;
-        X509Chain c = new X509Chain();
-        c.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-        c.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
-        c.ChainPolicy.ExtraStore.Add(ca);
-        bool built = c.Build(new X509Certificate2(cert));
-        if (!built || c.ChainElements.Count < 2) return false;
-        X509Certificate2 root = c.ChainElements[c.ChainElements.Count - 1].Certificate;
-        return string.Equals(root.Thumbprint, ca.Thumbprint, StringComparison.OrdinalIgnoreCase);
+        if (cert == null) return false;
+        // One at a time: the two CAs have the same name, so a chain is only right if the signature is.
+        foreach (X509Certificate2 ca in Cas)
+        {
+            X509Chain c = new X509Chain();
+            c.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            c.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+            c.ChainPolicy.ExtraStore.Add(ca);
+            bool built = c.Build(new X509Certificate2(cert));
+            if (!built || c.ChainElements.Count < 2) continue;
+            X509Certificate2 root = c.ChainElements[c.ChainElements.Count - 1].Certificate;
+            if (string.Equals(root.Thumbprint, ca.Thumbprint, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     }
 
     // Returns { status, body, error }. Status 0 means no HTTP answer at all (see error).
@@ -303,23 +315,28 @@ function Initialize-Environment {
     $script:VaultDir = P $script:Run 'vault'
     Log ('run folder: ' + $script:Run)
 
-    $r = Invoke-Native $script:Cli @('pki', 'ca', '--out', 'ca') -Cwd $script:Run
-    if ($r.Code -ne 0) { throw ('pki ca failed: ' + $r.Out + $r.Err) }
+    # Two CAs with the same (default) name, as while a cluster changes its CA (phase 50): node 3 and the client
+    # app-newca have certificates of the second one, everybody trusts both.
+    foreach ($ca in @('ca', 'ca2')) {
+        $r = Invoke-Native $script:Cli @('pki', 'ca', '--out', $ca) -Cwd $script:Run
+        if ($r.Code -ne 0) { throw ("pki ca $ca failed: " + $r.Out + $r.Err) }
+    }
     foreach ($i in 1..[math]::Max(3, $script:AllN)) {
-        $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', 'ca', '--out', 'pki', '--cn', "node$i", '--kind', 'node', '--san', 'localhost', '--san', '127.0.0.1') -Cwd $script:Run
+        $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', $(if ($i -eq 3) { 'ca2' } else { 'ca' }), '--out', 'pki', '--cn', "node$i", '--kind', 'node', '--san', 'localhost', '--san', '127.0.0.1') -Cwd $script:Run
         if ($r.Code -ne 0) { throw ("pki issue node$i failed: " + $r.Out + $r.Err) }
     }
-    foreach ($cn in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'app-pushed')) {
-        $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', 'ca', '--out', 'pki', '--cn', $cn, '--kind', 'client') -Cwd $script:Run
+    foreach ($cn in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'app-pushed', 'app-newca')) {
+        $r = Invoke-Native $script:Cli @('pki', 'issue', '--ca', $(if ($cn -eq 'app-newca') { 'ca2' } else { 'ca' }), '--out', 'pki', '--cn', $cn, '--kind', 'client') -Cwd $script:Run
         if ($r.Code -ne 0) { throw ("pki issue $cn failed: " + $r.Out + $r.Err) }
     }
-    Copy-Item -LiteralPath (P (P $script:Run 'ca') 'ca.crt') -Destination (P $script:PkiDir 'ca.crt')
+    $bundle = [IO.File]::ReadAllText((P (P $script:Run 'ca') 'ca.crt')).TrimEnd() + "`n" + [IO.File]::ReadAllText((P (P $script:Run 'ca2') 'ca.crt'))
+    [IO.File]::WriteAllText((P $script:PkiDir 'ca.crt'), $bundle)
     # Phase 48: every node starts with an empty revocation list, re-read every second.
     $r = Invoke-Native $script:Cli @('pki', 'crl', '--ca', 'ca', '--out', (P 'pki' 'crl.pem')) -Cwd $script:Run
     if ($r.Code -ne 0) { throw ('pki crl failed: ' + $r.Out + $r.Err) }
 
     # PEM -> PFX, with algorithms every Windows version can read (3DES + SHA1 instead of OpenSSL 3's AES default).
-    foreach ($name in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'app-pushed', 'node1')) {
+    foreach ($name in @('alice-admin', 'app-writer', 'app-reader', 'app-revoked', 'app-pushed', 'app-newca', 'node1')) {
         $r = Invoke-Native $script:OpenSslPath @('pkcs12', '-export',
             '-inkey', (P $script:PkiDir "$name.key"), '-in', (P $script:PkiDir "$name.crt"),
             '-out', (P $script:PkiDir "$name.pfx"), '-passout', ('pass:' + $script:PfxPass),
@@ -351,7 +368,7 @@ function Initialize-Environment {
             'unseal_threshold = 2',
             "admin_cns = ['alice-admin']",
             "writer_cns = ['app-writer']",
-            "reader_cns = ['app-reader', 'app-revoked', 'app-pushed']",
+            "reader_cns = ['app-reader', 'app-revoked', 'app-pushed', 'app-newca']",
             "crl_path = '$(P $script:PkiDir 'crl.pem')'",
             'crl_reload_secs = 1',
             ('peers = [' + ($peers -join ', ') + ']'),
@@ -694,6 +711,15 @@ function Pick-Follower([int]$Leader) {
 }
 
 # ---------------------------------------------------------------- scenarios
+# A node closes a new connection from a revoked certificate right after the handshake, so the client sees no status at
+# all, just as from a node that is down. The node's own count of refusals tells the two apart.
+function Test-RefusedAsRevoked([int]$Node, [string]$Cn) {
+    $before = Get-Metric $Node 'sentinel_revoked_refusals_total'
+    if ($null -eq $before) { return $false }
+    if ((Invoke-Sentinel $Node 'GET' '/secrets' $Cn $null 'application/json').Status -eq 200) { return $false }
+    return ((Get-Metric $Node 'sentinel_revoked_refusals_total') -gt $before)
+}
+
 function Scenario-Smoke {
     Section 'smoke: start-up, unseal, write / read / list / delete'
     Ensure-ClusterReady $true
@@ -872,12 +898,43 @@ function Scenario-Smoke {
     Check 'the file list still holds on every node, other certificates are served, every node is ready' $both
     $other = 1 + ($f % 3)
     $r = Invoke-CrlCli $other @('status')
-    Check "sentinel-cli crl status on node $other shows the cluster's list and the file's" (($r.Code -eq 0) -and ($r.Out -match 'cluster \(sentinel-cli crl push\): CRL number 1') -and ($r.Out -match 'file \(crl_path\): CRL number 2') -and ($r.Out -match 'no problem reported')) ($r.Out + $r.Err).Trim()
+    Check "sentinel-cli crl status on node $other shows the cluster's list and the file's" (($r.Code -eq 0) -and ($r.Out -match 'cluster: CRL number 1') -and ($r.Out -match 'file \(crl_path\): CRL number 2') -and ($r.Out -match 'no problem reported')) ($r.Out + $r.Err).Trim()
     $r = Invoke-CrlCli $other @('push', '--file', (P $script:PkiDir 'cluster-crl.pem'))
     Check 'pushing the same list again is refused (it is not newer)' (($r.Code -ne 0) -and (($r.Out + $r.Err) -match 'not higher than')) ($r.Out + $r.Err).Trim()
     $audited = $true
     foreach ($i in 1..3) { if (-not ((Read-SharedText $script:Nodes[$i].Audit) -match 'cluster certificate revocation list set \(log index \d+\): CRL number 1')) { $audited = $false } }
     Check "every node's audit log records the cluster's CRL" $audited
+
+    # Phase 50: one list per CA. The second CA has the first one's name, and its list the same number, so only
+    # the CA's key tells them apart. A node that is down during the push has to learn of it when it comes back.
+    $okBefore = $true
+    foreach ($i in 1..3) { if ((Invoke-Sentinel $i 'GET' '/secrets' 'app-newca' $null 'application/json').Status -ne 200) { $okBefore = $false } }
+    Check 'a certificate of the second CA (same name, another key) is served on every node' $okBefore
+    $r = Invoke-Native $script:Cli @('pki', 'crl', '--ca', 'ca2', '--out', (P 'pki' 'ca2-crl.pem'), '--revoke-cert', (P 'pki' 'app-newca.crt')) -Cwd $script:Run
+    if ($r.Code -ne 0) { throw ('pki crl for the second CA failed: ' + $r.Out + $r.Err) }
+    $leader = Wait-ForLeader
+    $down = Pick-Follower $leader
+    $up = @(1..3 | Where-Object { $_ -ne $down })
+    Stop-NodeHard $down
+    $r = Invoke-CrlCli $leader @('push', '--file', (P $script:PkiDir 'ca2-crl.pem'))
+    Check "the second CA's list (number 1 as well) is taken next to the first one's, with node $down down" (($r.Code -eq 0) -and ($r.Out -match 'CRL number 1')) ($r.Out + $r.Err).Trim()
+    $refused = Wait-Until {
+        foreach ($i in $up) {
+            foreach ($cn in @('app-newca', 'app-pushed')) { if (-not (Test-RefusedAsRevoked $i $cn)) { return $false } }
+        }
+        return $true
+    } 20
+    Check 'the nodes that are up refuse what either CA revoked' $refused
+    Start-Node $down
+    Ensure-ClusterReady
+    $caught = Wait-Until {
+        foreach ($cn in @('app-newca', 'app-pushed')) { if (-not (Test-RefusedAsRevoked $down $cn)) { return $false } }
+        return ((Invoke-Sentinel $down 'GET' '/secrets' 'app-reader' $null 'application/json').Status -eq 200)
+    } 20
+    Check "node $down, down during the push, refuses them too once it is back, and serves the others" $caught
+    $r = Invoke-CrlCli $down @('status')
+    $keys = @([regex]::Matches($r.Out, 'cluster: CRL number 1 from CN=Sentinel CA \(CA key ([0-9a-f]{16})\)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    Check 'crl status shows one list for each CA key, and no problem' (($r.Code -eq 0) -and ($keys.Count -eq 2) -and ($r.Out -match 'no problem reported')) ($r.Out + $r.Err).Trim()
 }
 
 function Scenario-Restart {
