@@ -151,17 +151,18 @@ enum Commands {
     /// the leader and wait until the new configuration has committed.
     #[command(subcommand)]
     Members(MembersCommand),
-    /// The cluster's certificate revocation list: push a new one (written
-    /// by `pki crl`) to every node through the cluster, or show the lists in
-    /// force on a node.
+    /// The cluster's certificate revocation lists, one per CA: push a new one
+    /// (written by `pki crl`) to every node through the cluster, or show the
+    /// lists in force on a node.
     #[command(subcommand)]
     Crl(CrlCommand),
 }
 
 #[derive(Subcommand)]
 enum CrlCommand {
-    /// Make this CRL the cluster's. It must be signed by the CA and newer
-    /// than the cluster's list; every node enforces it within seconds.
+    /// Make this CRL the cluster's for the CA that signed it. It must be
+    /// newer than the cluster's list for that CA; every node enforces it
+    /// within seconds.
     Push {
         #[command(flatten)]
         node: NodeArgs,
@@ -253,8 +254,6 @@ enum PkiCommand {
         #[arg(long, default_value_t = 825)]
         days: u32,
     },
-    /// Issue a node or client certificate. The Common Name is the identity the
-    /// node's authorization policy (peer_cns, admin_cns, ...) matches on.
     /// Write or update the certificate revocation list nodes read from
     /// `crl_path`: signed by the CA, keeping what it already revokes, its
     /// number one higher. Push it to the cluster with `crl push`, or copy it
@@ -282,6 +281,8 @@ enum PkiCommand {
         /// The certificate (PEM).
         cert: PathBuf,
     },
+    /// Issue a node or client certificate. The Common Name is the identity the
+    /// node's authorization policy (peer_cns, admin_cns, ...) matches on.
     Issue {
         /// Directory holding ca.crt and ca.key.
         #[arg(long)]
@@ -498,7 +499,8 @@ fn main() -> anyhow::Result<()> {
             })?;
             let body = NodeClient::connect(&node)?.push_crl(&crl)?;
             outln!(
-                "the cluster's CRL is now {}; every node enforces it within seconds",
+                "the cluster's CRL for CA key {} is now {}; every node enforces it within seconds",
+                unseal::short_key(&body["ca_key"]),
                 body["crl"].as_str().unwrap_or("?")
             );
             Ok(())

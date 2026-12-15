@@ -52,14 +52,20 @@ impl NodeClient {
         );
         let identity = reqwest::Identity::from_pem(&identity_pem)
             .context("client cert/key are not a valid PEM identity")?;
-        let ca = reqwest::Certificate::from_pem(
+        // Every CA in the file: there are two while a cluster changes its CA.
+        let cas = reqwest::Certificate::from_pem_bundle(
             &std::fs::read(&args.ca).with_context(|| format!("reading {}", args.ca.display()))?,
         )
-        .context("CA file is not a valid PEM certificate")?;
+        .context("CA file is not valid PEM")?;
+        if cas.is_empty() {
+            bail!("{} holds no certificate", args.ca.display());
+        }
 
-        let http = reqwest::blocking::Client::builder()
-            .identity(identity)
-            .add_root_certificate(ca)
+        let mut http = reqwest::blocking::Client::builder().identity(identity);
+        for ca in cas {
+            http = http.add_root_certificate(ca);
+        }
+        let http = http
             .use_rustls_tls()
             .timeout(Duration::from_secs(10))
             .build()?;
@@ -330,28 +336,52 @@ pub fn members_text(body: &Value) -> String {
     out
 }
 
-/// The `crl status` report: the list from `crl_path` and the cluster's.
+/// The `crl status` report: the cluster's lists, one per CA, and the one
+/// from `crl_path`.
 pub fn crl_text(body: &Value) -> String {
     let list = |name: &str, v: &Value| -> String {
-        if v.is_null() {
-            return format!("{name}: none\n");
-        }
         let number = v["number"]
             .as_str()
             .map_or_else(|| "without a number".to_string(), |n| format!("number {n}"));
         format!(
-            "{name}: CRL {number} from {}, {} certificate(s) revoked\n",
+            "{name}: CRL {number} from {} (CA key {}), {} certificate(s) revoked\n",
             v["issuer"].as_str().unwrap_or("?"),
+            short_key(&v["ca_key"]),
             v["revoked"]
         )
     };
-    let mut out = list("cluster (sentinel-cli crl push)", &body["cluster"]);
-    out.push_str(&list("file (crl_path)", &body["file"]));
+    let items = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    let cluster = items(&body["cluster"]);
+    if cluster.is_empty() {
+        out.push_str("cluster: none\n");
+    }
+    for crl in &cluster {
+        out.push_str(&list("cluster", crl));
+    }
+    if body["file"].is_null() {
+        out.push_str("file (crl_path): none\n");
+    } else {
+        out.push_str(&list("file (crl_path)", &body["file"]));
+    }
+    for crl in items(&body["untrusted"]) {
+        out.push_str(&format!(
+            "not in force (this node does not trust that CA): {} (CA key {})\n",
+            crl["list"].as_str().unwrap_or("?"),
+            short_key(&crl["ca_key"])
+        ));
+    }
     match body["problem"].as_str() {
         Some(problem) => out.push_str(&format!("PROBLEM: {problem}\n")),
         None => out.push_str("no problem reported\n"),
     }
     out
+}
+
+/// Enough of a CA key's id to tell two CAs apart.
+pub fn short_key(id: &Value) -> &str {
+    let id = id.as_str().unwrap_or("unknown");
+    id.get(..16).unwrap_or(id)
 }
 
 /// One line for the operator about where a rekey stands.
@@ -399,27 +429,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_crl_report_names_both_lists_and_a_problem() {
+    fn the_crl_report_names_every_list_and_a_problem() {
         let body = json!({
-            "cluster": {"issuer": "CN=Sentinel CA", "number": "4", "revoked": 2},
+            "cluster": [
+                {"ca_key": "aaaaaaaaaaaaaaaabbbb", "issuer": "CN=Sentinel CA", "number": "4", "revoked": 2},
+                {"ca_key": "cccccccccccccccc0000", "issuer": "CN=Sentinel CA", "number": "1", "revoked": 0}
+            ],
             "file": null,
+            "untrusted": [{"ca_key": "dddddddddddddddd1111", "list": "CRL number 9 from CN=Old CA"}],
             "problem": null
         });
-        let text = crl_text(&body);
-        assert!(text.contains("cluster (sentinel-cli crl push): CRL number 4 from CN=Sentinel CA, 2 certificate(s) revoked"), "{text}");
-        assert!(text.contains("file (crl_path): none"), "{text}");
-        assert!(text.contains("no problem reported"), "{text}");
+        assert_eq!(
+            crl_text(&body),
+            "cluster: CRL number 4 from CN=Sentinel CA (CA key aaaaaaaaaaaaaaaa), 2 certificate(s) revoked\n\
+             cluster: CRL number 1 from CN=Sentinel CA (CA key cccccccccccccccc), 0 certificate(s) revoked\n\
+             file (crl_path): none\n\
+             not in force (this node does not trust that CA): CRL number 9 from CN=Old CA (CA key dddddddddddddddd)\n\
+             no problem reported\n"
+        );
         let body = json!({
-            "cluster": null,
-            "file": {"issuer": "CN=X", "number": null, "revoked": 0},
+            "cluster": [],
+            "file": {"ca_key": "ee", "issuer": "CN=X", "number": null, "revoked": 0},
+            "untrusted": [{"ca_key": null, "list": "CRL number 1 from CN=Y"}],
             "problem": "the CRL at crl.pem was refused"
         });
         let text = crl_text(&body);
+        assert!(text.contains("cluster: none"), "{text}");
         assert!(
-            text.contains("cluster (sentinel-cli crl push): none"),
+            text.contains("CRL without a number from CN=X (CA key ee)"),
             "{text}"
         );
-        assert!(text.contains("CRL without a number from CN=X"), "{text}");
+        assert!(text.contains("(CA key unknown)"), "{text}");
         assert!(
             text.contains("PROBLEM: the CRL at crl.pem was refused"),
             "{text}"

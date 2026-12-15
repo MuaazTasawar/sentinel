@@ -191,7 +191,20 @@ pub enum Command {
     ///
     /// Added in phase 49. A node from before it skips it, and notes it in
     /// its audit log as undecodable: upgrade every node before pushing a CRL.
+    /// Replaced by `SetCaCrl` in phase 50: nothing proposes it any more, but
+    /// logs written before still hold it.
     SetCrl {
+        crl: Vec<u8>,
+    },
+    /// An admin's certificate revocation list (PEM or DER) for one CA, the
+    /// one whose public key (DER) is `ca_key`. The state machine checks the
+    /// signature against that key and stores the list under the CA's own key
+    /// if it is newer than the one there (see `revocation::apply_ca_crl`).
+    ///
+    /// Added in phase 50. A node from before it skips it and would not
+    /// enforce the list: upgrade every node before pushing a CRL.
+    SetCaCrl {
+        ca_key: Vec<u8>,
         crl: Vec<u8>,
     },
 }
@@ -558,6 +571,9 @@ async fn apply_entry(
         Some(Command::SetCrl { crl }) => {
             crate::revocation::apply_cluster_crl(storage, audit, &crl, entry.index).await?;
         }
+        Some(Command::SetCaCrl { ca_key, crl }) => {
+            crate::revocation::apply_ca_crl(storage, audit, &ca_key, &crl, entry.index).await?;
+        }
         Some(Command::Seal { reason }) => {
             *kek.lock().await = None;
             audit.lock().await.append(format!(
@@ -611,6 +627,10 @@ mod tests {
                 canary: vec![4],
             },
             Command::SetCrl { crl: vec![5, 6] },
+            Command::SetCaCrl {
+                ca_key: vec![7],
+                crl: vec![8, 9],
+            },
         ];
         for c in cmds {
             assert_eq!(Command::decode(&c.encode()), Some(c));
