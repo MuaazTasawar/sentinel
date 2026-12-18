@@ -2,14 +2,31 @@ name: Release
 
 # Builds sentinel-node and sentinel-cli for Linux, Windows and macOS when a
 # version tag is pushed, and publishes them as a GitHub release with SHA-256
-# checksums. To release:
+# checksums and a signed provenance attestation; and publishes a container image
+# (ghcr.io/<owner>/<repo>), attested the same way. To release:
 #
 #   1. set `version` in the root Cargo.toml (every crate inherits it),
 #   2. merge that change to main,
 #   3. git tag v0.2.0 && git push origin v0.2.0
 #
 # The tag must match the workspace version, or nothing is built. The full test
-# suite runs again on Linux before anything is published.
+# suite runs again on Linux before anything is published. A version with a
+# suffix (v0.2.0-rc.1) is published as a pre-release.
+#
+# Signing. There is no signing key to keep or to lose: each run gets a
+# short-lived certificate from Sigstore for its own identity (this workflow, in
+# this repository, at this tag) and records the signature in Sigstore's public
+# log. A signature therefore says "this workflow built this file from that
+# commit". How to check one: docs/getting-started.md, 10.1.
+#
+# Because that identity vouches for the files, this workflow runs only actions
+# made by GitHub, pinned to a commit, and builds without a cache. Only the two
+# jobs that sign can get a signing identity.
+#
+# To run it again for a tag that exists (the run must be ON the tag, or the
+# signature would name another commit):
+#
+#   gh workflow run release.yml --ref v0.2.0
 #
 # macOS has never been tested by the author (see ci.yml); its archive is built
 # but labelled untested in the release notes.
@@ -18,17 +35,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing tag to (re)build, e.g. v0.2.0"
-        required: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   check:
@@ -36,16 +49,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
+      - name: This run is on a tag
+        run: |
+          [ "$GITHUB_REF_TYPE" = tag ] || { echo "run this on a tag: gh workflow run release.yml --ref v0.2.0"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Tag and Cargo.toml agree
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
           echo "tag $TAG, workspace version $version"
           [ "$TAG" = "v$version" ] || { echo "tag must be v$version"; exit 1; }
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Test
         shell: bash
         run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee test-output.txt
@@ -65,17 +79,19 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
           - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update --target ${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p sentinel-node -p sentinel-cli
+      - name: The binaries report this version
+        shell: bash
+        run: |
+          for bin in sentinel-node sentinel-cli; do
+            got=$("target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" --version | tr -d '\r')
+            echo "$got"
+            [ "$got" = "$bin ${TAG#v}" ]
+          done
 
       - name: Package
         shell: bash
@@ -96,22 +112,78 @@ jobs:
           rm -rf "$name"
           ls -l
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
+  # Built from source like the archives (it needs an older glibc than theirs),
+  # checked by running it, and only then pushed: the very image that was checked.
+  image:
+    name: publish the container image
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      ref: ${{ steps.push.outputs.name }}@${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Build
+        run: |
+          docker build -f deploy/docker/Dockerfile -t sentinel:release \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
+            --label "org.opencontainers.image.licenses=MIT" .
+      - name: Run it
+        run: bash scripts/image-check.sh sentinel:release "${TAG#v}"
+      - name: Push
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag sentinel:release "$name:${TAG#v}"
+          docker push "$name:${TAG#v}"
+          digest=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$name:${TAG#v}" | sed -n "s|^$name@||p" | head -n1)
+          echo "pushed $name@$digest"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Sign (provenance attestation)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: The signature checks out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${{ steps.push.outputs.name }}@${{ steps.push.outputs.digest }}" \
+            --repo "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+
   publish:
     name: publish the GitHub release
-    needs: build
+    needs: [build, image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: release-*
           path: dist
@@ -119,17 +191,46 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum * > SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Sign (provenance attestation)
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      # What a user runs, before anything is published: online, and with the
+      # bundle that goes into the release.
+      - name: The signatures check out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          who=(--repo "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF"
+               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml")
+          cp "$BUNDLE" "sentinel-$TAG.sigstore.jsonl"
+          for f in dist/*; do
+            gh attestation verify "$f" "${who[@]}"
+            gh attestation verify "$f" "${who[@]}" --bundle "sentinel-$TAG.sigstore.jsonl"
+          done
+          mv "sentinel-$TAG.sigstore.jsonl" dist/
       - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          IMAGE: ${{ needs.image.outputs.ref }}
         run: |
           notes="Binaries for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon, untested by the author).
-          Verify a download with: sha256sum -c SHA256SUMS.txt --ignore-missing"
+
+          Every file is signed. Check that a download was built by this repository's release workflow from this tag:
+
+          \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --source-ref refs/tags/$TAG --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml\`
+
+          Checksums only: \`sha256sum -c SHA256SUMS.txt --ignore-missing\`
+
+          Container image (linux/amd64): \`$IMAGE\`"
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --verify-tag --title "Sentinel $TAG" --notes "$notes" --generate-notes
+            pre=(); case "$TAG" in *-*) pre=(--prerelease) ;; esac
+            gh release create "$TAG" dist/* --verify-tag --title "Sentinel $TAG" --notes "$notes" --generate-notes "${pre[@]}"
           fi

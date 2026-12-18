@@ -36,7 +36,7 @@
 - [x] Packaged releases: a tag builds Linux, Windows and macOS binaries with checksums (phase 38).
 - [x] First release, v0.1.0: built by the release workflow on its first run, checksums verified, Windows binaries pass the real-process cluster scenarios, Linux binaries checked on Ubuntu 24.04 (phase 39). The macOS archive has not been run.
 - [x] Documentation split into `docs/`, with the test count kept in one place and checked by CI (phase 38).
-- [ ] Signed releases (for example Sigstore or minisign) and a container image.
+- [x] Signed releases (Sigstore provenance attestations, no key to keep) and a production container image (phase 53, [§11.8](testing.md#118-the-production-image-and-signed-releases-phase-53)). The signing itself first runs with the next release.
 - [x] Benchmarks: `sentinel-cli bench` and `cluster-test.ps1 -Scenario bench`; results for 1 and 3 nodes in [§17](performance.md#17-performance) (phase 40).
 - [x] Multi-container cluster scenarios with real network faults (`tc netem`, `iptables`), in CI as a non-blocking job; configurable Raft timing with safer defaults, and election logging (phase 41, [§11.7](testing.md#117-the-multi-container-scenarios-phase-41)).
 - [x] Raft PreVote, so a node coming back from a partition does not force a new election (phase 44, [§5.6](concepts.md#56-raft-consensus)).

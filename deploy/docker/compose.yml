@@ -29,6 +29,7 @@ x-node: &node
   build:
     context: ../..
     dockerfile: deploy/docker/Dockerfile
+    target: harness
   cap_add: [NET_ADMIN]
   restart: "no"
 

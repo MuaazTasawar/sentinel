@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use unseal::{NodeArgs, NodeClient, SubmitOutcome};
 
 #[derive(Parser)]
-#[command(name = "sentinel-cli", about = "Sentinel vault admin tool")]
+#[command(name = "sentinel-cli", version, about = "Sentinel vault admin tool")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
