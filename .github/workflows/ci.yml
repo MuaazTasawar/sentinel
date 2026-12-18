@@ -216,6 +216,20 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # The production container image, built and run exactly as the release workflow
+  # does before it pushes one (docs/testing.md 11.8), so that a release is not the
+  # first time it is tried. Nothing is pushed from here.
+  image:
+    name: production container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: docker build -f deploy/docker/Dockerfile -t sentinel:release .
+      - name: Run it
+        run: bash scripts/image-check.sh sentinel:release
+
   clippy:
     name: clippy (warnings are errors)
     runs-on: ubuntu-latest

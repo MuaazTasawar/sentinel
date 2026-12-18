@@ -160,7 +160,7 @@ log "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null), $(dock
 dc down -v --remove-orphans > /dev/null 2>&1 || true
 if [ "$BUILD" = 1 ]; then
   log "building the image (sentinel:local)..."
-  docker build -f deploy/docker/Dockerfile -t sentinel:local . > "$OUT/build.log" 2>&1 \
+  docker build -f deploy/docker/Dockerfile --target harness -t sentinel:local . > "$OUT/build.log" 2>&1 \
     || { log "image build failed; see $OUT/build.log"; exit 1; }
 fi
 
