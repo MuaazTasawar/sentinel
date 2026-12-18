@@ -105,6 +105,7 @@ The direction is strictly one-way. `crypto` and `consensus` know nothing about H
 ```mermaid
 flowchart LR
     CRYPTO["sentinel-crypto"]
+    CODEC["sentinel-codec"]
     STORAGE["sentinel-storage"]
     AUDIT["sentinel-audit"]
     CONSENSUS["sentinel-consensus"]
@@ -121,6 +122,10 @@ flowchart LR
     NODE --> ANOMALY
     CLIB --> AUDIT
     CLIB --> CRYPTO
+    NODE --> CODEC
+    CONSENSUS --> CODEC
+    ANOMALY --> CODEC
+    CLIB --> CODEC
 ```
 
 ### 3.4 Network surface

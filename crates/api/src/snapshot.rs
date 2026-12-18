@@ -36,7 +36,6 @@
 
 use std::collections::HashSet;
 
-use bincode::Options;
 use sentinel_consensus::{InstallSnapshotRequest, MAX_SNAPSHOT_BYTES, RaftHandle};
 use sentinel_storage::{Storage, StorageError};
 use serde::{Deserialize, Serialize};
@@ -154,14 +153,13 @@ pub enum ImageError {
     Malformed(String),
 }
 
-fn codec(limit: u64) -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+fn codec(limit: u64) -> sentinel_codec::Options {
+    sentinel_codec::Options::new()
         .reject_trailing_bytes()
         .with_limit(limit)
 }
 
-/// The HTTP body of an `InstallSnapshot`: bincode, not JSON, because JSON
+/// The HTTP body of an `InstallSnapshot`: binary (`sentinel-codec`), not JSON, because JSON
 /// would spell every byte of the image as a decimal number (about four times
 /// the size, for something that may be tens of megabytes).
 pub fn encode_request(req: &InstallSnapshotRequest) -> Result<Vec<u8>, ImageError> {
@@ -276,7 +274,7 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
     encode_image(&image, max_bytes)
 }
 
-/// The bytes of an image: a version byte, then bincode.
+/// The bytes of an image: a version byte, then its binary encoding.
 pub fn encode_image(image: &Image, max_bytes: usize) -> Result<Vec<u8>, ImageError> {
     let mut out = vec![IMAGE_VERSION];
     out.extend(

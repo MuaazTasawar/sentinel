@@ -686,7 +686,7 @@ mod tests {
     async fn a_legacy_value_is_readable_by_default_and_counted() {
         let (state, _dir) = test_state().await;
         let kek = sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]);
-        let legacy = bincode::serialize(
+        let legacy = sentinel_codec::serialize(
             &sentinel_crypto::envelope::encrypt(&kek, b"from-an-old-version").unwrap(),
         )
         .unwrap();
@@ -726,7 +726,8 @@ mod tests {
         state.allow_legacy_envelopes = false;
         let kek = sentinel_crypto::SecretBytes::new(vec![0x42u8; KEY_LEN]);
         let legacy =
-            bincode::serialize(&sentinel_crypto::envelope::encrypt(&kek, b"old").unwrap()).unwrap();
+            sentinel_codec::serialize(&sentinel_crypto::envelope::encrypt(&kek, b"old").unwrap())
+                .unwrap();
         state.storage.put("secrets/old", legacy).await.unwrap();
         let router = app(state.clone());
 

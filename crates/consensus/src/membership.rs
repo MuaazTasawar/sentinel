@@ -185,7 +185,7 @@ impl Membership {
     /// The log command that carries this configuration.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = CONFIG_MAGIC.to_vec();
-        out.extend(bincode::serialize(self).expect("a membership always serializes"));
+        out.extend(sentinel_codec::serialize(self).expect("a membership always serializes"));
         out
     }
 
@@ -196,7 +196,7 @@ impl Membership {
             .strip_prefix(CONFIG_MAGIC)
             .ok_or(MembershipError::Malformed)?;
         let mut m: Membership =
-            bincode::deserialize(body).map_err(|_| MembershipError::Malformed)?;
+            sentinel_codec::deserialize(body).map_err(|_| MembershipError::Malformed)?;
         check_voters(&mut m.voters)?;
         if let Some(old) = m.joint_old.as_mut() {
             check_voters(old)?;

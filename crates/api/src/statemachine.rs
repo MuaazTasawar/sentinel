@@ -28,7 +28,6 @@
 
 use std::sync::Arc;
 
-use bincode::Options;
 use sentinel_audit::AuditChain;
 use sentinel_consensus::{ApplyItem, LogEntry};
 use sentinel_crypto::SecretBytes;
@@ -120,7 +119,7 @@ pub fn storage_key(key: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
-    /// `value` is a bincode-encoded `EnvelopeCiphertext`, never plaintext.
+    /// `value` is an encoded `EnvelopeCiphertext`, never plaintext.
     Put {
         key: String,
         value: Vec<u8>,
@@ -209,9 +208,8 @@ pub enum Command {
     },
 }
 
-fn codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+fn codec() -> sentinel_codec::Options {
+    sentinel_codec::Options::new()
         .reject_trailing_bytes()
         .with_limit(MAX_COMMAND_BYTES)
 }

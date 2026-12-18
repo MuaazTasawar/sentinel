@@ -9,7 +9,7 @@
 - [x] Remove the unverified hardware-key (YubiKey PIV) path, the `sentinel-hardware` crate, the PC/SC dependency and the two advisories it brought in (phase 43, [§13.2-1](security.md#132-remaining)). Hardware-protected shares would be a new design, tested on a real device from the start.
 - [x] Replace the `sled` backend with `redb`, migrating existing data on the first start (phase 37).
 - [x] Drop the sled migration path, and with it `sled`, `fxhash` and `instant` (phase 51; the first release, v0.1.0, was built at phase 39, so no release ever wrote sled data). A directory that still holds only a sled store is refused, not started empty.
-- [ ] Plan the `bincode` 1.x format migration ([§13.2-14](security.md#132-remaining)).
+- [x] Replace `bincode` 1.x (phase 52). No migration was needed: `sentinel-codec` writes and reads the same bytes ([§5.20](concepts.md#520-the-binary-encoding-phase-52)).
 - [x] Snapshot and compaction **logic** in the Raft library, verified in the simulator (phase 20a).
 - [x] Durable snapshot file and crash-safe WAL trimming in the Raft store (phase 20b, step 1).
 - [x] The Raft actor driving snapshots: compaction on request, `InstallSnapshot` to far-behind followers, durable-before-reply installs (phase 20b, step 2).

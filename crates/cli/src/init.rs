@@ -83,14 +83,14 @@ fn passphrase_key(passphrase: &str, salt: &[u8]) -> anyhow::Result<SecretBytes> 
         .map_err(|_| anyhow::anyhow!("key derivation failed"))
 }
 
-/// Encrypts a holder's bincode-encoded share under their passphrase.
+/// Encrypts a holder's encoded share under their passphrase.
 pub fn seal_share(holder: &str, share_bytes: &[u8], passphrase: &str) -> anyhow::Result<String> {
     if passphrase.chars().count() < MIN_PASSPHRASE_LEN {
         bail!("passphrase for {holder} is too short: use at least {MIN_PASSPHRASE_LEN} characters");
     }
     let salt = kdf::random_salt();
     let key = passphrase_key(passphrase, &salt)?;
-    let payload = bincode::serialize(&SharePayload {
+    let payload = sentinel_codec::serialize(&SharePayload {
         holder: holder.to_string(),
         share: share_bytes.to_vec(),
     })?;
@@ -106,7 +106,7 @@ pub fn seal_share(holder: &str, share_bytes: &[u8], passphrase: &str) -> anyhow:
 }
 
 /// Decrypts a share file. Returns the holder it was made for and the
-/// bincode-encoded share. A wrong passphrase and a damaged file are
+/// encoded share. A wrong passphrase and a damaged file are
 /// deliberately indistinguishable.
 pub fn open_share(file_json: &str, passphrase: &str) -> anyhow::Result<(String, Vec<u8>)> {
     let file: ShareFile =
@@ -124,7 +124,7 @@ pub fn open_share(file_json: &str, passphrase: &str) -> anyhow::Result<(String, 
     let key = passphrase_key(passphrase, &salt)?;
     let plain = envelope::decrypt(&key, &file.envelope)
         .map_err(|_| anyhow::anyhow!("wrong passphrase, or the share file is damaged"))?;
-    let payload: SharePayload = bincode::deserialize(&plain)
+    let payload: SharePayload = sentinel_codec::deserialize(&plain)
         .map_err(|_| anyhow::anyhow!("wrong passphrase, or the share file is damaged"))?;
     Ok((payload.holder, payload.share))
 }
@@ -227,7 +227,7 @@ fn write_all(
     )
     .map_err(|e| anyhow::anyhow!("splitting the key failed: {e}"))?;
 
-    let canary_blob = bincode::serialize(
+    let canary_blob = sentinel_codec::serialize(
         &canary::create(&kek).map_err(|_| anyhow::anyhow!("creating the canary failed"))?,
     )?;
     let canary_file = params.out.join("canary.bin");
@@ -236,7 +236,7 @@ fn write_all(
     let mut share_files = Vec::new();
     let mut written_shares: Vec<(String, Vec<u8>)> = Vec::new(); // what a holder will later submit
     for (holder, share) in params.holders.iter().zip(shares.iter()) {
-        let share_bytes = bincode::serialize(share)?;
+        let share_bytes = sentinel_codec::serialize(share)?;
         let (name, content): (String, Vec<u8>) = match params.format {
             ShareFormat::Plain => (
                 format!("share-{holder}.hex"),
@@ -271,11 +271,11 @@ fn write_all(
                 bytes
             }
         };
-        recovered.push(bincode::deserialize(&share_bytes)?);
+        recovered.push(sentinel_codec::deserialize(&share_bytes)?);
     }
     let rebuilt = shamir::combine_shares(&recovered)
         .map_err(|e| anyhow::anyhow!("self-test: recombining failed: {e}"))?;
-    let canary_parsed: EnvelopeCiphertext = bincode::deserialize(&canary_blob)?;
+    let canary_parsed: EnvelopeCiphertext = sentinel_codec::deserialize(&canary_blob)?;
     if !canary::verify(&SecretBytes::new(rebuilt), &canary_parsed) {
         bail!(
             "self-test failed: the shares written to disk do not rebuild the key. Nothing was kept"
@@ -442,7 +442,7 @@ mod tests {
         let phrases = pass(&["alice", "bob", "carol"]);
         let report = provision(&p, &phrases).unwrap();
         let canary_blob: EnvelopeCiphertext =
-            bincode::deserialize(&std::fs::read(&report.canary_file).unwrap()).unwrap();
+            sentinel_codec::deserialize(&std::fs::read(&report.canary_file).unwrap()).unwrap();
 
         let load = |holder: &str| -> ShamirShare {
             let path = &report
@@ -453,7 +453,7 @@ mod tests {
                 .1;
             let (_, bytes) =
                 open_share(&std::fs::read_to_string(path).unwrap(), &phrases[holder]).unwrap();
-            bincode::deserialize(&bytes).unwrap()
+            sentinel_codec::deserialize(&bytes).unwrap()
         };
         for pair in [["alice", "bob"], ["bob", "carol"], ["alice", "carol"]] {
             let key = shamir::combine_shares(&[load(pair[0]), load(pair[1])]).unwrap();
@@ -477,7 +477,7 @@ mod tests {
         let report = provision(&p, &HashMap::new()).unwrap();
         let hex = std::fs::read_to_string(&report.share_files[0].1).unwrap();
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()) && !hex.is_empty());
-        let share: ShamirShare = bincode::deserialize(&from_hex(&hex).unwrap()).unwrap();
+        let share: ShamirShare = sentinel_codec::deserialize(&from_hex(&hex).unwrap()).unwrap();
         assert!(share.x >= 1 && share.y.len() == KEY_LEN);
         assert!(
             std::fs::read_to_string(&report.instructions)

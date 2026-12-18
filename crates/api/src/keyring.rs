@@ -130,11 +130,12 @@ impl Keyring {
                 .map(|(t, k)| (*t, k.expose().to_vec()))
                 .collect(),
         };
-        let bytes =
-            SecretBytes::new(bincode::serialize(&plain).map_err(|e| AppError::Internal(e.into()))?);
+        let bytes = SecretBytes::new(
+            sentinel_codec::serialize(&plain).map_err(|e| AppError::Internal(e.into()))?,
+        );
         let env = envelope::encrypt_with_aad(root, bytes.expose(), AAD)?;
         let mut out = MAGIC.to_vec();
-        out.extend(bincode::serialize(&env).map_err(|e| AppError::Internal(e.into()))?);
+        out.extend(sentinel_codec::serialize(&env).map_err(|e| AppError::Internal(e.into()))?);
         Ok(out)
     }
 
@@ -147,13 +148,13 @@ impl Keyring {
             .strip_prefix(MAGIC.as_slice())
             .ok_or_else(|| bad("has an unknown format"))?;
         let env: EnvelopeCiphertext =
-            bincode::deserialize(body).map_err(|_| bad("is not well formed"))?;
+            sentinel_codec::deserialize(body).map_err(|_| bad("is not well formed"))?;
         let bytes = SecretBytes::new(
             envelope::decrypt_with_aad(root, &env, AAD)
                 .map_err(|_| bad("does not open with this vault's key"))?,
         );
         let plain: Plain =
-            bincode::deserialize(bytes.expose()).map_err(|_| bad("is not well formed"))?;
+            sentinel_codec::deserialize(bytes.expose()).map_err(|_| bad("is not well formed"))?;
 
         let mut terms = BTreeMap::new();
         for (term, key) in &plain.terms {
@@ -282,18 +283,21 @@ mod tests {
     fn something_else_sealed_under_the_root_key_is_not_a_keyring() {
         let env = envelope::encrypt(&root(1), b"not a keyring").unwrap();
         let mut blob = MAGIC.to_vec();
-        blob.extend(bincode::serialize(&env).unwrap());
+        blob.extend(sentinel_codec::serialize(&env).unwrap());
         assert!(Keyring::open(&root(1), &blob).is_err());
     }
 
     #[test]
     fn inconsistent_keyrings_are_refused() {
         let seal_plain = |plain: Plain| {
-            let env =
-                envelope::encrypt_with_aad(&root(1), &bincode::serialize(&plain).unwrap(), AAD)
-                    .unwrap();
+            let env = envelope::encrypt_with_aad(
+                &root(1),
+                &sentinel_codec::serialize(&plain).unwrap(),
+                AAD,
+            )
+            .unwrap();
             let mut blob = MAGIC.to_vec();
-            blob.extend(bincode::serialize(&env).unwrap());
+            blob.extend(sentinel_codec::serialize(&env).unwrap());
             blob
         };
         for (why, plain) in [

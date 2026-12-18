@@ -211,7 +211,7 @@ mod tests {
     }
 
     fn legacy(plaintext: &[u8]) -> Vec<u8> {
-        bincode::serialize(&envelope::encrypt(&key(), plaintext).unwrap()).unwrap()
+        sentinel_codec::serialize(&envelope::encrypt(&key(), plaintext).unwrap()).unwrap()
     }
 
     fn app(state: AppState) -> Router {
@@ -323,7 +323,7 @@ mod tests {
     #[tokio::test]
     async fn values_that_do_not_decrypt_are_reported_and_left_alone() {
         let (state, _dir) = unsealed_state().await;
-        let foreign = bincode::serialize(
+        let foreign = sentinel_codec::serialize(
             &envelope::encrypt(&SecretBytes::new(vec![1u8; KEY_LEN]), b"x").unwrap(),
         )
         .unwrap();

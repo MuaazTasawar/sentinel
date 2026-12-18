@@ -37,8 +37,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bincode::Options;
-
 use crate::log::{LogEntry, LogOp};
 use crate::membership::Membership;
 
@@ -308,9 +306,8 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn codec() -> impl bincode::Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+fn codec() -> sentinel_codec::Options {
+    sentinel_codec::Options::new()
         .reject_trailing_bytes()
         .with_limit(MAX_RECORD_BYTES as u64)
 }
