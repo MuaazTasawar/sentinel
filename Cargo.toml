@@ -4,6 +4,7 @@ members = [
     "crates/api",
     "crates/cli",
     "crates/crypto",
+    "crates/codec",
     "crates/storage",
     "crates/audit",
     "crates/consensus",

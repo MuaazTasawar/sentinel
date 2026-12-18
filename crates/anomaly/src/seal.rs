@@ -39,15 +39,15 @@ impl SealCommand {
     /// which inverts the layering this project has kept clean so far.
     pub const COMMAND_TAG: &'static [u8] = b"SEAL:";
 
-    pub fn encode(&self) -> Result<Vec<u8>, bincode::Error> {
+    pub fn encode(&self) -> Result<Vec<u8>, sentinel_codec::Error> {
         let mut bytes = Self::COMMAND_TAG.to_vec();
-        bytes.extend(bincode::serialize(self)?);
+        bytes.extend(sentinel_codec::serialize(self)?);
         Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let payload = bytes.strip_prefix(Self::COMMAND_TAG)?;
-        bincode::deserialize(payload).ok()
+        sentinel_codec::deserialize(payload).ok()
     }
 }
 
@@ -84,7 +84,7 @@ mod tests {
     #[test]
     fn decode_rejects_tagged_but_corrupt_payload() {
         let mut bytes = SealCommand::COMMAND_TAG.to_vec();
-        bytes.extend_from_slice(b"not valid bincode");
+        bytes.extend_from_slice(b"not a valid encoding");
         assert!(SealCommand::decode(&bytes).is_none());
     }
 }

@@ -7,19 +7,19 @@
 //! # Three formats
 //!
 //! **Keyed (v3, current, phase 34a).** `MAGIC_V3`, the keyring term as a
-//! little-endian `u32`, then a bincode `EnvelopeCiphertext` whose DEK is
+//! little-endian `u32`, then an encoded `EnvelopeCiphertext` whose DEK is
 //! wrapped under that term's **data key** from the keyring (see
 //! [`crate::keyring`]), not under the root key. Both AEAD operations carry
 //! the term and the secret's name as associated data ([`aad_v3`]), so the
 //! value decrypts only under its own name. Because the root key only seals
 //! the keyring, replacing the root key does not touch these values.
 //!
-//! **Bound (v2, phase 31).** `MAGIC` followed by a bincode
+//! **Bound (v2, phase 31).** `MAGIC` followed by an encoded
 //! `EnvelopeCiphertext` sealed directly under the root key with the secret's
 //! name as associated data ([`aad_for`]). Bound to its name like v3, but tied
 //! to the root key. Still read; no longer written.
 //!
-//! **Legacy (v1).** A bare bincode `EnvelopeCiphertext` with no associated
+//! **Legacy (v1).** A bare encoded `EnvelopeCiphertext` with no associated
 //! data, sealed directly under the root key: what every version before phase
 //! 31 wrote. Readable only while `allow_legacy_envelopes` is on. Not bound to
 //! its name, so someone who can write to storage could swap two of them; the
@@ -30,7 +30,7 @@
 //!
 //! # Telling them apart
 //!
-//! A legacy blob starts with bincode's encoding of `encrypted_dek`'s length:
+//! A legacy blob starts with the encoding of `encrypted_dek`'s length:
 //! a little-endian `u64`, always 48 (a 32-byte DEK plus a 16-byte GCM tag),
 //! so its first byte is `0x30`. Both magics start with `S` (`0x53`) and differ
 //! in their last byte. The formats can never be confused, and [`open`] needs
@@ -92,7 +92,7 @@ pub fn aad_v3(term: u32, name: &str) -> Vec<u8> {
 pub fn seal(keyring: &Keyring, name: &str, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
     let (term, key) = keyring.active();
     let env = envelope::encrypt_with_aad(key, plaintext, &aad_v3(term, name))?;
-    let body = bincode::serialize(&env).map_err(|e| AppError::Internal(e.into()))?;
+    let body = sentinel_codec::serialize(&env).map_err(|e| AppError::Internal(e.into()))?;
     let mut out = Vec::with_capacity(V3_HEADER + body.len());
     out.extend_from_slice(MAGIC_V3);
     out.extend_from_slice(&term.to_le_bytes());
@@ -106,7 +106,7 @@ pub fn seal(keyring: &Keyring, name: &str, plaintext: &[u8]) -> Result<Vec<u8>, 
 #[cfg(test)]
 pub fn seal_v2(kek: &SecretBytes, name: &str, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
     let env = envelope::encrypt_with_aad(kek, plaintext, &aad_for(name))?;
-    let body = bincode::serialize(&env).map_err(|e| AppError::Internal(e.into()))?;
+    let body = sentinel_codec::serialize(&env).map_err(|e| AppError::Internal(e.into()))?;
     let mut out = Vec::with_capacity(MAGIC.len() + body.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&body);
@@ -145,7 +145,7 @@ pub fn open(
 ) -> Result<(Vec<u8>, Format), AppError> {
     let format = format_of(blob);
     let parse = |bytes: &[u8]| -> Result<EnvelopeCiphertext, AppError> {
-        bincode::deserialize(bytes).map_err(|e| AppError::Internal(e.into()))
+        sentinel_codec::deserialize(bytes).map_err(|e| AppError::Internal(e.into()))
     };
     let plaintext = match format {
         Format::Keyed { term } => {
@@ -188,7 +188,7 @@ mod tests {
     }
 
     fn legacy_blob(kek: &SecretBytes, plaintext: &[u8]) -> Vec<u8> {
-        bincode::serialize(&envelope::encrypt(kek, plaintext).unwrap()).unwrap()
+        sentinel_codec::serialize(&envelope::encrypt(kek, plaintext).unwrap()).unwrap()
     }
 
     // ---- v3 (keyring) ---------------------------------------------------

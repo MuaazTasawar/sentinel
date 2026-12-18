@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use anyhow::{Context, anyhow, bail};
-use bincode::Options;
 use sentinel_crypto::envelope::EnvelopeCiphertext;
 use sentinel_storage::{Storage, StorageError};
 
@@ -26,8 +25,7 @@ pub enum CanaryOutcome {
 pub async fn install_canary(storage: &dyn Storage, path: &Path) -> anyhow::Result<CanaryOutcome> {
     let bytes =
         std::fs::read(path).with_context(|| format!("reading canary file {}", path.display()))?;
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+    sentinel_codec::Options::new()
         .reject_trailing_bytes()
         .with_limit(1 << 20)
         .deserialize::<EnvelopeCiphertext>(&bytes)
@@ -57,7 +55,8 @@ mod tests {
     use sentinel_storage::RedbStorage;
 
     fn canary_bytes(key_byte: u8) -> Vec<u8> {
-        bincode::serialize(&canary::create(&SecretBytes::new(vec![key_byte; 32])).unwrap()).unwrap()
+        sentinel_codec::serialize(&canary::create(&SecretBytes::new(vec![key_byte; 32])).unwrap())
+            .unwrap()
     }
 
     fn storage() -> (RedbStorage, tempfile::TempDir) {

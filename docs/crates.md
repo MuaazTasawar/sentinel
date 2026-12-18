@@ -7,6 +7,7 @@
 | Crate (package) | Path | Responsibility | Key public API |
 |---|---|---|---|
 | `sentinel-crypto` | `crates/crypto` | Cryptographic primitives | `envelope::{encrypt, decrypt, EnvelopeCiphertext}`, `shamir::{split_secret, combine_shares, ShamirShare}`, `canary::{create, verify}`, `quorum::{QuorumUnseal, UnsealFragment, QuorumError}` (one share per holder, rebuilt at the threshold; moved here from the removed `sentinel-hardware` in phase 43), `kdf::{derive_kek_argon2, derive_key_hkdf, random_salt}`, `SecretBytes` |
+| `sentinel-codec` | `crates/codec` | The binary encoding of everything stored or sent in binary (phase 52) | `serialize`, `deserialize`, `Options::{with_limit, reject_trailing_bytes, allow_trailing_bytes}`; byte for byte `bincode` 1.x's format ([§5.20](concepts.md#520-the-binary-encoding-phase-52)) |
 | `sentinel-storage` | `crates/storage` | Pluggable ciphertext store | `trait Storage { get, put, delete, list }`, `RedbStorage`, `open` (creates the database, and refuses a directory that holds only a sled store from before phase 37) |
 | `sentinel-audit` | `crates/audit` | Tamper-evident, **durable** log | `AuditChain::{append, verify, tip_hash, is_healthy}`, `open_persistent`, `parse_log`, `AuditSink`, `FileSink` |
 | `sentinel-consensus` | `crates/consensus` | Raft: elections, replication, persistence, snapshot/compaction logic | `RaftState`, `spawn_raft_actor{,_with_apply,_persistent,_joining}`, `ApplyItem`, `RaftHandle::{propose, propose_and_wait, read_index, change_membership, catch_up, drop_learner, membership, node_id, inspect, compact, install_snapshot, snapshot_status, shutdown}`, `Membership`, `RaftStore` (`FileStore`, `MemoryStore`), `Transport` |
@@ -47,6 +48,7 @@ sentinel/
 │                                 # -Scenario bench: throughput and latency on 1 or 3 nodes (§17)
 └── crates/
     ├── crypto/       src/{envelope,shamir,quorum,kdf,canary,secret}.rs   tests/ (property)   fuzz/ (own workspace)
+    ├── codec/        src/lib.rs
     ├── storage/      src/{lib,redb_backend,open}.rs
     ├── audit/        src/{chain,persist}.rs
     ├── consensus/    src/{state,log,actor,persist,rpc,membership}.rs

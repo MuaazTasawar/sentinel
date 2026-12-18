@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use bincode::Options;
 use sentinel_crypto::SecretBytes;
 use sentinel_crypto::canary;
 use sentinel_crypto::envelope::{EnvelopeCiphertext, KEY_LEN};
@@ -96,7 +95,7 @@ pub struct SubmitShare {
     /// Label for the key holder ("alice"); used for the
     /// duplicate-holder rule and the audit log only.
     pub holder_id: String,
-    /// Hex of the bincode-encoded `ShamirShare` this holder decrypted.
+    /// Hex of the encoded `ShamirShare` this holder decrypted.
     pub share: String,
 }
 
@@ -225,7 +224,7 @@ async fn verify_or_initialise_canary(state: &AppState, kek: &SecretBytes) -> Res
 
     match state.storage.get(CANARY_KEY).await {
         Ok(blob) => {
-            let canary_blob: EnvelopeCiphertext = bincode::deserialize(&blob)
+            let canary_blob: EnvelopeCiphertext = sentinel_codec::deserialize(&blob)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!("corrupt key canary: {e}")))?;
             if canary::verify(kek, &canary_blob) {
                 Ok(())
@@ -252,8 +251,8 @@ async fn verify_or_initialise_canary(state: &AppState, kek: &SecretBytes) -> Res
                 ));
             }
             let canary_blob = canary::create(kek)?;
-            let bytes =
-                bincode::serialize(&canary_blob).map_err(|e| AppError::Internal(e.into()))?;
+            let bytes = sentinel_codec::serialize(&canary_blob)
+                .map_err(|e| AppError::Internal(e.into()))?;
             state.storage.put(CANARY_KEY, bytes).await?;
             state
                 .audit
@@ -287,10 +286,9 @@ pub(crate) fn decode_share(hex: &str) -> Result<ShamirShare, AppError> {
         return Err(bad());
     }
     let bytes = decode_hex(hex).ok_or_else(bad)?;
-    // Same wire format as `bincode::deserialize`, but with a hard size cap
+    // Same format as `sentinel_codec::deserialize`, but with a hard size cap
     // so a hostile length prefix can't make us allocate gigabytes.
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+    sentinel_codec::Options::new()
         .allow_trailing_bytes()
         .with_limit(MAX_SHARE_BYTES)
         .deserialize::<ShamirShare>(&bytes)
@@ -331,7 +329,7 @@ mod tests {
         shamir::split_secret(secret, 2, 3, &mut OsRng)
             .unwrap()
             .iter()
-            .map(|s| to_hex(&bincode::serialize(s).unwrap()))
+            .map(|s| to_hex(&sentinel_codec::serialize(s).unwrap()))
             .collect()
     }
 
@@ -444,7 +442,7 @@ mod tests {
         let canary_blob = canary::create(&SecretBytes::new(KEK_BYTES.to_vec())).unwrap();
         state
             .storage
-            .put(CANARY_KEY, bincode::serialize(&canary_blob).unwrap())
+            .put(CANARY_KEY, sentinel_codec::serialize(&canary_blob).unwrap())
             .await
             .unwrap();
         let kek = state.kek.clone();
@@ -551,7 +549,7 @@ mod tests {
                 "share {bad:.10?} should be rejected"
             );
         }
-        // A hostile bincode length prefix claiming a huge Vec must hit the size cap.
+        // A hostile length prefix claiming a huge Vec must hit the size cap.
         let hostile = to_hex(&[1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
         let (status, _) = submit(&router, "alice", &hostile).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

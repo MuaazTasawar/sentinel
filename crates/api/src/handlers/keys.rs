@@ -41,7 +41,6 @@ use axum::Extension;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use bincode::Options;
 use sentinel_consensus::Role;
 use sentinel_crypto::SecretBytes;
 use sentinel_crypto::canary;
@@ -330,7 +329,7 @@ async fn finish(state: &AppState, session: &Session) -> Result<(), AppError> {
         StorageError::NotFound(_) => AppError::Conflict("this vault has no key canary".into()),
         other => other.into(),
     })?;
-    let stored_env: EnvelopeCiphertext = bincode::deserialize(&stored_canary)
+    let stored_env: EnvelopeCiphertext = sentinel_codec::deserialize(&stored_canary)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("corrupt key canary: {e}")))?;
     if !canary::verify(&old_root, &stored_env) {
         return Err(AppError::BadRequest(
@@ -436,8 +435,7 @@ fn decode_canary(hex: &str) -> Result<(Vec<u8>, EnvelopeCiphertext), AppError> {
         return Err(bad());
     }
     let bytes = crate::handlers::unseal::decode_hex(hex).ok_or_else(bad)?;
-    let env = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
+    let env = sentinel_codec::Options::new()
         .reject_trailing_bytes()
         .with_limit(MAX_CANARY_HEX_LEN as u64)
         .deserialize::<EnvelopeCiphertext>(&bytes)
@@ -465,14 +463,15 @@ mod tests {
     }
 
     fn canary_bin(key: &[u8]) -> Vec<u8> {
-        bincode::serialize(&canary::create(&SecretBytes::new(key.to_vec())).unwrap()).unwrap()
+        sentinel_codec::serialize(&canary::create(&SecretBytes::new(key.to_vec())).unwrap())
+            .unwrap()
     }
 
     fn shares(key: &[u8]) -> Vec<String> {
         shamir::split_secret(key, 2, 3, &mut OsRng)
             .unwrap()
             .iter()
-            .map(|s| hex(&bincode::serialize(s).unwrap()))
+            .map(|s| hex(&sentinel_codec::serialize(s).unwrap()))
             .collect()
     }
 
