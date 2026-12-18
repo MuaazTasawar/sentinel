@@ -10,7 +10,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 |---|---|---|
 | `node_id` | required | This node's Raft id (u64) |
 | `api_bind_addr` | required | Address of the mTLS listener |
-| `storage_path` | required | Directory for the store: `data.redb` inside it. A directory still holding a `sled` store from before phase 37 is migrated on the first start ([§13.2-19](security.md#132-remaining)) |
+| `storage_path` | required | Directory for the store: `data.redb` inside it. A directory that still holds only a `sled` store from before phase 37 is refused: migrate it first with a release from phases 37 to 50 ([§13.2-19](security.md#132-remaining)) |
 | `tls_cert_path`, `tls_key_path`, `ca_cert_path` | required | This node's certificate and key, and the CA it trusts (several, one after the other, while the cluster changes its CA: [§5.19](concepts.md#519-one-list-per-ca-phase-50)) |
 | `peers` | `[]` | `"<node_id>=<base_url>"` entries for the other nodes; empty = single node |
 | `unseal_threshold` | `2` | Key holders needed to unseal; must match what `init` used; minimum 2 |

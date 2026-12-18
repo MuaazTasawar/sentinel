@@ -41,7 +41,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check      # CI gate; fix with `cargo fmt --all`
 ```
 
-The first build compiles `rustls`, `ring`, `redb` and `sled` and takes a few minutes. The consensus and property tests take around 10-40 s.
+The first build compiles `rustls`, `ring` and `redb` and takes a few minutes. The consensus and property tests take around 10-40 s.
 
 ### 10.3 Provision a vault (once)
 
