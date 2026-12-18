@@ -129,7 +129,7 @@ flowchart LR
 |---|---|---|
 | Client + cluster API | `api_bind_addr` (e.g. `127.0.0.1:8443`) | **Only** listener; TLS 1.2/1.3 via rustls with the `ring` provider. Every route is additionally guarded by an authorization role ([§12](security.md#12-security-model)). |
 | Peer RPC | Same port, paths `/raft/*` | Peers call each other with a `reqwest` client presenting the node's own cert (5 s timeout). Only identities in `peer_cns` are admitted. |
-| Storage | `storage_path` | A directory holding one `redb` database file, `data.redb` (since phase 37; before, a `sled` store, migrated automatically on the first start). Only the Raft apply loop writes secrets into it. |
+| Storage | `storage_path` | A directory holding one `redb` database file, `data.redb` (since phase 37; before, a `sled` store, which phases 37 to 50 migrated on the first start and phase 51 refuses: [§13.2-19](security.md#132-remaining)). Only the Raft apply loop writes secrets into it. |
 | Raft state | `raft_dir` (default `<storage_path>.raft`) | CRC-checked write-ahead log + atomically replaced vote file; fsync'd before the node replies. |
 | Audit log | `audit_path` (default `<storage_path>.audit.jsonl`) | JSON lines, one hash-chained entry per line, fsync'd per entry, verified at startup. |
 | Logging | stdout, JSON lines | `tracing` + `EnvFilter`. The default level is `info` (start-up lines, warnings, errors); `RUST_LOG` overrides it (`RUST_LOG=warn` is quieter, `RUST_LOG=debug` is louder). A `RUST_LOG` that does not parse falls back to `info` with a message on stderr. |

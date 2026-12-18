@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, TableDefinition};
 
 use crate::{Storage, StorageError};
 
@@ -18,8 +18,7 @@ fn backend<E: std::fmt::Display>(e: E) -> StorageError {
 
 /// `redb`-backed implementation of `Storage`: one file, `data.redb`, inside
 /// the storage directory. Every put and delete is its own write transaction,
-/// committed durably (fsync) before the call returns, the same promise the
-/// sled backend made by flushing after each write. redb calls block, so each
+/// committed durably (fsync) before the call returns. redb calls block, so each
 /// runs inside `spawn_blocking`.
 #[derive(Clone)]
 pub struct RedbStorage {
@@ -47,32 +46,6 @@ impl RedbStorage {
     /// The path of the database file for the storage directory `dir`.
     pub fn file_in(dir: &str) -> PathBuf {
         Path::new(dir).join(DB_FILE)
-    }
-
-    /// Writes many entries in one transaction (used by the migration).
-    pub(crate) fn put_all(&self, entries: &[(String, Vec<u8>)]) -> Result<(), StorageError> {
-        let txn = self.db.begin_write().map_err(backend)?;
-        {
-            let mut table = txn.open_table(TABLE).map_err(backend)?;
-            for (k, v) in entries {
-                table.insert(k.as_str(), v.as_slice()).map_err(backend)?;
-            }
-        }
-        txn.commit().map_err(backend)
-    }
-
-    /// Every entry, in key order (used to verify the migration).
-    pub(crate) fn all(&self) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
-        let txn = self.db.begin_read().map_err(backend)?;
-        let table = txn.open_table(TABLE).map_err(backend)?;
-        table
-            .iter()
-            .map_err(backend)?
-            .map(|item| {
-                let (k, v) = item.map_err(backend)?;
-                Ok((k.value().to_string(), v.value().to_vec()))
-            })
-            .collect()
     }
 
     async fn blocking<T: Send + 'static>(
