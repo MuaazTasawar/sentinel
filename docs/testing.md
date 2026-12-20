@@ -33,12 +33,12 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-audit` | 30 + 5 |
 | `sentinel-consensus` | 171 |
 | `sentinel-anomaly` | 18 |
-| `sentinel-node` | 219 |
+| `sentinel-node` | 220 |
 | `sentinel-sim` | 26 + 8 + 4 + 2 + 7 + 8 |
 | `sentinel-cli` | 53 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 619 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 620 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -229,3 +229,18 @@ It also runs in CI as the non-blocking `cluster-docker` job on `ubuntu-latest`, 
 **Replacing bincode (phase 52).** `sentinel-codec` has 7 tests ([§5.20](concepts.md#520-the-binary-encoding-phase-52)): every shape Sentinel stores, spelled out byte by byte as `bincode` 1.x wrote it; what no encoder writes is refused (a bool or an `Option` tag other than 0 or 1, an unknown enum variant, a string that is not UTF-8, a broken char, input cut short); a length longer than the input is refused without allocating it; trailing bytes are ignored or refused as asked; a size limit holds when encoding and when decoding, a value exactly at the limit passing; what the format cannot express (`deserialize_any`, a sequence that cannot say its length) is an error; strings and bytes can borrow from the input. Mutation checks: 13 of 14 caught (accepting any non-zero bool or `Option` tag, no end-of-input check, no decode limit, the encode limit off by one, trailing bytes kept, a `u64` variant index, a `u32` length, an unsized sequence accepted, big-endian integers, a wrong char width, no UTF-8 check, `deserialize_any` supported); the one that survived, dropping the char width table's error arm, is equivalent, since the UTF-8 check after it refuses the same bytes. Every existing test now runs on the codec, the format tests of envelopes, keyrings, snapshots, log records and commands included.
 
 Two checks were made outside the suite, because they need `bincode` itself, which is no longer a dependency. **Against bincode 1.3.3**, in a scratch program: 20,000 random values each of a struct covering serde's whole data model, an enum, and Sentinel's own `LogEntry`, `LogOp`, `Membership`, `EnvelopeCiphertext`, `ShamirShare` and `SealCommand`. The encodings were identical every time, and on each encoding, and on copies cut short, with a byte changed and with a byte added, both decoders gave the same answer, about 2.4 million decodes in all. This found that bincode ignores a size limit when it decodes from memory; the codec keeps it, and the check confirmed that it only refuses input longer than the limit. **A rolling upgrade on real data**, with real processes: a copy of what a phase 51 cluster had written in the default real-process run (966 secrets, Raft logs, snapshots, the keyring and the canary) was served by phase 51 nodes; then by a mixed cluster, nodes 1 and 2 on phase 51 and node 3 on phase 52, which returned exactly the same values and committed a write that reached every node; then by phase 52 nodes alone, which returned every value unchanged, committed a write and kept all 968 through a cold restart; no node panicked, and each audit chain verifies with the phase 52 CLI (24 of 24 checks). The default real-process run on phase 52 passed 74 of 74, every one of the 690 acknowledged writes on all three nodes.
+
+### 11.8 The production image and signed releases (phase 53)
+
+```bash
+docker build -f deploy/docker/Dockerfile -t sentinel:release .
+bash scripts/image-check.sh sentinel:release
+```
+
+`scripts/image-check.sh` runs the production image the way an operator would, with a read-only root filesystem, no capabilities and nothing but `sentinel-cli` to talk to it (14 checks): both binaries report the expected version; the image is not root and has no shell, package manager or network tools; it provisions a vault on a new volume; a node starts, unseals, takes writes and serves reads; `docker stop` ends it with exit code 0 within 10 seconds and the log says why; a new container on the same volume unseals and holds the same number of secrets; the audit chain verifies across the restart. CI runs it on every change (the `image` job), and the release workflow runs it on the very image it then pushes.
+
+**What it found: a node ignored SIGTERM in a container.** The node had no signal handler, and the kernel applies no default action to process 1, so `docker stop` (or a Kubernetes rollout) waited out its whole grace period and then killed the node. Nothing acknowledged was ever at risk, since a kill is what the node is built to survive, but every stop was slow and looked like a failure. The node now stops on SIGTERM and Ctrl-C.
+
+**Results** (Docker Desktop on the author's laptop): 14 of 14 on the production image (58 MB). Shown to fail when it should: on the test image, 2 checks fail (a user without a number; a shell, `curl`, `tc` and others present); on an image built with the SIGTERM handler listening for another signal, the two stop checks fail (exit code 137 after 23 s). The first version of the script passed 2 checks with Docker not running at all, because an empty answer looked like a good one; both now need evidence. The multi-container scenarios ([§11.7](#117-the-multi-container-scenarios-phase-41)) passed 30 of 30 on the rebuilt test image.
+
+**Not run yet: the signing itself.** A signature needs the identity GitHub gives a workflow run on a tag, so it cannot be tried on a laptop or in a pull request. What was checked: the workflow passes `actionlint`; the verification command in [§10.1](getting-started.md#or-use-a-prebuilt-release) accepts an archive another project (GitHub's own CLI) signs the same way, online and with a bundle from disk, and refuses a wrong tag, a wrong workflow and a changed file. The workflow runs that same command on every file before it publishes the release. A pre-release tag (`v0.2.0-rc.1`, with that version in `Cargo.toml`) tries the whole path without it becoming the latest release.

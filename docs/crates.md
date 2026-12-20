@@ -34,15 +34,16 @@ sentinel/
 │   │                             # real 3-node cluster scenarios on Windows (§11.6)
 │   │                             # multi-container cluster with network faults on Linux (§11.7)
 │   ├── audit.yml                 # cargo audit: on dependency changes and daily
-│   ├── release.yml               # on a v* tag: test, build Linux/Windows/macOS binaries, publish with SHA256SUMS
+│   ├── release.yml               # on a v* tag: test, build Linux/Windows/macOS binaries and the container image, sign and publish them
 │   └── scheduled.yml             # weekly: 10-minute-per-target fuzzing
 ├── .cargo/audit.toml             # advisories accepted on purpose, each with its reason
 ├── README.md                     # overview, status, quick start
 ├── LICENSE                       # MIT
 ├── docs/                         # the full documentation, one file per topic (docs/README.md is the index)
-├── deploy/docker/                # Dockerfile (node + CLI) and compose.yml: a 3-node cluster in containers (§11.7)
+├── deploy/docker/                # Dockerfile (node + CLI; production and test images) and compose.yml: a 3-node cluster in containers (§11.7)
 ├── scripts/
 │   ├── check-test-count.sh       # CI: the documented test total must match cargo test (§11.1)
+│   ├── image-check.sh            # runs the production image the way an operator would (§11.8)
 │   ├── docker-cluster-test.sh    # multi-container scenarios with tc netem / iptables faults (§11.7)
 │   └── cluster-test.ps1          # real-process cluster scenarios; Windows PowerShell 5.1 and PowerShell 7 (§11.6);
 │                                 # -Scenario bench: throughput and latency on 1 or 3 nodes (§17)

@@ -47,14 +47,57 @@ fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
     }
 }
 
+/// What `sentinel-node --version` (or `-V`) prints; `None` for anything else.
+fn version_request(arg: Option<&str>) -> Option<String> {
+    matches!(arg, Some("--version" | "-V"))
+        .then(|| format!("sentinel-node {}", env!("CARGO_PKG_VERSION")))
+}
+
+/// A future that completes when the process is asked to stop, with the name
+/// of the signal: SIGTERM (what `docker stop`, systemd and Kubernetes send)
+/// or Ctrl-C. Listening starts at the call, not at the first poll.
+///
+/// Without a handler, a node that is process 1 of its container ignores
+/// SIGTERM altogether (the kernel applies no default action to process 1), so
+/// every stop waited out its grace period and ended in a kill.
+fn stop_signal() -> std::io::Result<impl Future<Output = &'static str>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            }
+        })
+    }
+    #[cfg(windows)]
+    {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+        Ok(async move {
+            ctrl_c.recv().await;
+            "Ctrl-C"
+        })
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some(version) = version_request(std::env::args().nth(1).as_deref()) {
+        println!("{version}");
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref()))
         .json()
         .init();
 
     mtls::ensure_crypto_provider_installed();
+
+    let mut stop = std::pin::pin!(stop_signal()?);
 
     let cfg = NodeConfig::load()?;
     tracing::info!(node_id = cfg.node_id, "sentinel node starting");
@@ -285,7 +328,16 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(addr = %cfg.api_bind_addr, "listening for mTLS connections");
 
     loop {
-        let (stream, peer_addr) = listener.accept().await?;
+        // Stopping at once is safe: whatever was acknowledged is already on
+        // disk (that is what makes a crash safe), and a request cut off here
+        // was never answered.
+        let (stream, peer_addr) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            signal = &mut stop => {
+                tracing::info!(signal, "stopping");
+                return Ok(());
+            }
+        };
         let acceptor = acceptor.clone();
         let router = router.clone();
         let state = revocation_state.clone();
@@ -372,8 +424,17 @@ fn build_mtls_reqwest_client(cfg: &NodeConfig) -> anyhow::Result<reqwest::Client
 
 #[cfg(test)]
 mod tests {
-    use super::log_filter;
+    use super::{log_filter, version_request};
     use tracing_subscriber::filter::LevelFilter;
+
+    #[test]
+    fn only_a_version_flag_asks_for_the_version() {
+        let expected = format!("sentinel-node {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(version_request(Some("--version")), Some(expected.clone()));
+        assert_eq!(version_request(Some("-V")), Some(expected));
+        assert_eq!(version_request(Some("--verbose")), None);
+        assert_eq!(version_request(None), None);
+    }
 
     #[test]
     fn unset_or_empty_rust_log_defaults_to_info() {

@@ -30,6 +30,16 @@ Expand-Archive .\sentinel-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
 
 Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux both need nothing beyond glibc; release archives built before phase 43 still need `libpcsclite1` for `sentinel-cli`.
 
+**Check who built it.** Releases after v0.1.0 are signed (phase 53): every archive, and `SHA256SUMS.txt`, has a provenance attestation that says which workflow built it, in which repository, from which tag. The checksums alone only show that a download is intact: whoever could replace an archive on the release page could replace the checksums too. With the [GitHub CLI](https://cli.github.com):
+
+```bash
+TAG=v0.2.0        # the release you downloaded
+gh attestation verify sentinel-$TAG-x86_64-unknown-linux-gnu.tar.gz --repo MuaazTasawar/sentinel \
+  --source-ref refs/tags/$TAG --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
+```
+
+It must exit with 0. Add `--bundle sentinel-$TAG.sigstore.jsonl` (a file of the release) to use that copy of the signature instead of asking GitHub for it. v0.1.0 has checksums only, so this command fails for it.
+
 What has been checked for v0.1.0 (phase 39): the checksums of all three archives; the Windows binaries pass every real-process cluster scenario in `scripts/cluster-test.ps1` (44 of 44 checks, including 60 s of kills and pauses, a cold restart and 1,480 acknowledged writes found on all three nodes) (run with `-BinDir` pointing at the extracted release); on Ubuntu 24.04 (WSL) `sentinel-node` loads with no missing libraries and `sentinel-cli` refuses to start without `libpcsclite1`, as documented. The macOS archive has not been run.
 
 ### 10.2 Build and test
@@ -116,7 +126,25 @@ $CLI members remove --id 1 --node https://host1:8443 ...   # the leader may remo
 
 Unseal the new node too. The other nodes learn its address from the cluster configuration; nothing else needs a restart.
 
-**Or in containers:** `deploy/docker/` holds a Dockerfile for the node and the CLI and a Compose file for three nodes on one Docker network. `scripts/docker-cluster-test.sh --keep` builds the image, provisions a vault inside Docker, starts and unseals the nodes, runs the fault scenarios ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)) and leaves the cluster running (`docker compose -f deploy/docker/compose.yml down -v` removes it). The image includes `tc` and `iptables` for those tests; a production image would leave them out.
+**Or in containers:** `deploy/docker/` holds a Dockerfile for the node and the CLI and a Compose file for three nodes on one Docker network. `scripts/docker-cluster-test.sh --keep` builds the image, provisions a vault inside Docker, starts and unseals the nodes, runs the fault scenarios ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)) and leaves the cluster running (`docker compose -f deploy/docker/compose.yml down -v` removes it). That image (`--target harness`) includes a shell, `tc` and `iptables` for those tests; it is not meant for production.
+
+**The production image** is the Dockerfile's default stage: the two binaries on a distroless base, with no shell or package manager, running as user 10001. From the first release after v0.1.0 on, it is published for linux/amd64 as `ghcr.io/muaaztasawar/sentinel:<version>` (no `latest`), signed like the archives; until then, or to build your own:
+
+```bash
+docker build -f deploy/docker/Dockerfile -t sentinel:release .
+
+# Check a published image's signature, and use the digest it was checked at
+gh attestation verify oci://ghcr.io/muaaztasawar/sentinel:0.2.0 --repo MuaazTasawar/sentinel \
+  --source-ref refs/tags/v0.2.0 --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
+
+docker run -d --name node1 --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 8443:8443 -v node1-data:/data -v "$PWD/pki:/pki:ro" \
+  -e SENTINEL__NODE_ID=1 -e SENTINEL__API_BIND_ADDR=0.0.0.0:8443 -e SENTINEL__STORAGE_PATH=/data/store \
+  -e SENTINEL__TLS_CERT_PATH=/pki/node1.crt ... sentinel:release    # every setting: configuration.md
+docker run --rm --entrypoint sentinel-cli sentinel:release --help     # the CLI is in the same image
+```
+
+`/data` is the only place the node writes. A new named volume there belongs to user 10001; a directory of the host must be made writable for that user, and the certificate files readable. `docker stop` ends a node at once (SIGTERM, phase 53). A restarted container starts sealed, like any node.
 
 ### 10.7 Check the audit log
 
