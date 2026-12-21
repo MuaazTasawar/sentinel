@@ -10,6 +10,10 @@
   Scenarios:
     smoke    start-up log, nodes start sealed, unseal, write/read/list/delete across all nodes, a write and a
              consistent read sent to a follower (forwarded to the leader)
+    outside  connections that never start their TLS handshake are closed after 10 s (and past 512 at once, at
+             once) while the node keeps serving; `sentinel-cli audit checkpoint` twice, every log checked against
+             the checkpoints, `audit merge` of all three, and a cut log, a swapped log and an edited checkpoint
+             file refused
     restart  kill -9 a follower, write past a snapshot while it is down, restart it: caught up by snapshot
     pause    suspend an unsealed follower, seal the whole cluster, trim the log past the seal, resume it:
              it must seal itself from the snapshot
@@ -31,7 +35,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'restart', 'pause', 'chaos', 'all', 'bench', 'members')]
+    [ValidateSet('smoke', 'outside', 'restart', 'pause', 'chaos', 'all', 'bench', 'members')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -1220,6 +1224,133 @@ function Invoke-CrlCli([int]$Node, [string[]]$More) {
     return $r
 }
 
+function Invoke-AuditCli([string[]]$ArgList) {
+    $r = Invoke-Native $script:Cli $ArgList $null $script:Run 60
+    Log ('sentinel-cli {0}: exit {1}: {2}' -f ($ArgList -join ' '), $r.Code, (($r.Out + ' ' + $r.Err).Trim()))
+    return $r
+}
+
+# Opens $Count TCP connections to node $i that never start a TLS handshake.
+function Open-IdleConnections([int]$i, [int]$Count) {
+    $socks = @()
+    for ($k = 0; $k -lt $Count; $k++) {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $c.Connect('127.0.0.1', $script:Nodes[$i].Port)
+        $socks += $c
+    }
+    return $socks
+}
+
+# How many of these connections the node has closed (readable with nothing to read means the other end closed).
+function Get-ClosedCount($Socks) {
+    $n = 0
+    foreach ($c in $Socks) {
+        try {
+            $s = $c.Client
+            if ($s.Poll(0, [System.Net.Sockets.SelectMode]::SelectRead) -and ($s.Available -eq 0)) { $n++ }
+        } catch { $n++ }
+    }
+    return $n
+}
+
+function Scenario-Outside {
+    Section 'outside: idle connections, audit checkpoints kept outside the cluster, one merged audit view'
+    Ensure-ClusterReady
+    $t = 1
+
+    # Phase 54: a connection that never starts its TLS handshake is closed after 10 s, and does not block others.
+    $idle = Open-IdleConnections $t 100
+    $served = (Invoke-Sentinel $t 'GET' '/secrets' 'app-reader' $null 'application/json' 8000).Status -eq 200
+    Check "node $t serves requests while 100 connections sit idle in their TLS handshake" $served
+    $early = Get-ClosedCount $idle
+    $closed = Wait-Until { (Get-ClosedCount $idle) -eq 100 } 25
+    Check 'it closes all 100 within the 10-second handshake limit, and none before' ($closed -and ($early -eq 0)) ('closed at once: {0}; after the wait: {1}' -f $early, (Get-ClosedCount $idle))
+    foreach ($c in $idle) { $c.Close() }
+
+    # More than the 512 allowed at once: the extra ones are closed at once, the node stays up and serves again.
+    $flood = Open-IdleConnections $t 600
+    $over = Wait-Until { (Get-ClosedCount $flood) -ge 88 } 5
+    Check 'past 512 idle connections, the extra ones are closed at once' $over ('closed within 5 s: {0} of 600' -f (Get-ClosedCount $flood))
+    foreach ($c in $flood) { $c.Close() }
+    $back = Wait-Until { (Invoke-Sentinel $t 'GET' '/secrets' 'app-reader' $null 'application/json' 4000).Status -eq 200 } 20
+    Check "node $t is still up and serves once they are gone" ($back -and (Test-Alive $t))
+    $logText = Get-NodeLogText $t
+    Check 'its log says why it closed them' (($logText -match 'no handshake within 10 s') -and ($logText -match 'too many connections are in their TLS handshake'))
+
+    # Audit checkpoints, kept outside the cluster.
+    $none = Wait-Until {
+        foreach ($i in 1..3) {
+            $r = Invoke-Sentinel $i 'GET' '/sys/audit-anchors' 'alice-admin' $null 'application/json' 4000
+            if ($r.Status -ne 200) { return $false }
+            $j = $r.Body | ConvertFrom-Json
+            if ((@($j.anchors).Count -lt 3) -or ($null -ne $j.mismatch)) { return $false }
+        }
+        return $true
+    } 30
+    Check 'every node holds an anchor for every node and none reports a mismatch' $none
+    $cp = P $script:Run 'checkpoints.jsonl'
+    $nodeArgs = @('--node', ('https://127.0.0.1:{0}' -f $script:Nodes[$t].Port), '--cert', (P $script:PkiDir 'alice-admin.crt'),
+        '--key', (P $script:PkiDir 'alice-admin.key'), '--ca', (P $script:PkiDir 'ca.crt'))
+    $r1 = Invoke-AuditCli (@('audit', 'checkpoint', '--out', $cp) + $nodeArgs)
+    foreach ($k in 1..6) { [void](Put-SecretRetry ('outside-' + $k) ('v' + $k)) }
+    Start-Sleep -Seconds 5
+    $r2 = Invoke-AuditCli (@('audit', 'checkpoint', '--out', $cp) + $nodeArgs)
+    $lines = @([IO.File]::ReadAllLines($cp))
+    Check 'sentinel-cli audit checkpoint appends every node''s tip to a file, twice' (($r1.Code -eq 0) -and ($r2.Code -eq 0) -and ($lines.Count -eq 2) -and ($r2.Out -match 'node 3: \d+ entries')) ($r2.Out + $r2.Err).Trim()
+
+    # Copies of every node's log, taken after the checkpoints, as an auditor would collect them.
+    $copies = @{}
+    foreach ($i in 1..3) {
+        $copies[$i] = P $script:Run ('audit-copy-{0}.jsonl' -f $i)
+        Copy-Item -LiteralPath $script:Nodes[$i].Audit -Destination $copies[$i]
+    }
+    $agree = $true; $detail = ''
+    foreach ($i in 1..3) {
+        $v = Invoke-AuditCli @('verify', $copies[$i], '--allow-torn-tail', '--checkpoints', $cp, '--node-id', [string]$i)
+        if (($v.Code -ne 0) -or ($v.Out -notmatch 'agrees with 2 checkpoint anchor')) { $agree = $false; $detail += (' node {0}: {1}' -f $i, ($v.Out + $v.Err).Trim()) }
+    }
+    Check 'every node''s log agrees with both checkpoints (verify --checkpoints)' $agree $detail.Trim()
+
+    $merged = P $script:Run 'audit-merged.jsonl'
+    $m = Invoke-AuditCli @('audit', 'merge', '--log', ('1=' + $copies[1]), '--log', ('2=' + $copies[2]), '--log', ('3=' + $copies[3]),
+        '--checkpoints', $cp, '--allow-torn-tail', '--out', $merged)
+    $total = 0
+    foreach ($i in 1..3) { $total += @([IO.File]::ReadAllLines($copies[$i]) | Where-Object { $_.EndsWith('}') }).Count }
+    $mlines = @()
+    if (Test-Path -LiteralPath $merged) { $mlines = @([IO.File]::ReadAllLines($merged)) }
+    $nodesSeen = @($mlines | ForEach-Object { ($_ | ConvertFrom-Json).node } | Sort-Object -Unique)
+    $inOrder = $true
+    $byNode = @{}
+    foreach ($l in $mlines) {
+        $e = $l | ConvertFrom-Json
+        if ($byNode.ContainsKey($e.node) -and ($e.index -ne ($byNode[$e.node] + 1))) { $inOrder = $false }
+        $byNode[$e.node] = [int64]$e.index
+    }
+    Check ('sentinel-cli audit merge writes one view of all three logs ({0} entries), each log in its own order' -f $total) (($m.Code -eq 0) -and ($mlines.Count -eq $total) -and ($nodesSeen.Count -eq 3) -and $inOrder) ('{0} lines, nodes {1}, in order: {2}' -f $mlines.Count, ($nodesSeen -join ','), $inOrder)
+
+    # A log cut back below what the first checkpoint saw: it still verifies alone, the checkpoints catch it.
+    $first = ($lines[0] | ConvertFrom-Json).anchors | Where-Object { $_.node -eq 2 }
+    $cut = P $script:Run 'audit-copy-2-cut.jsonl'
+    $keep = [math]::Max(1, [int]([int64]$first.length / 2))
+    Write-Utf8NoBom $cut (((@([IO.File]::ReadAllLines($copies[2])) | Select-Object -First $keep) -join "`n") + "`n")
+    $alone = Invoke-AuditCli @('verify', $cut)
+    $with = Invoke-AuditCli @('verify', $cut, '--checkpoints', $cp)
+    Check ('node 2''s log cut to {0} entries still verifies alone, but not against the checkpoints ({1} were checkpointed)' -f $keep, $first.length) (($alone.Code -eq 0) -and ($with.Code -ne 0) -and ($with.Out -match 'removed from the end')) ($with.Out + $with.Err).Trim()
+    $mc = Invoke-AuditCli @('audit', 'merge', '--log', ('1=' + $copies[1]), '--log', ('2=' + $cut), '--checkpoints', $cp, '--out', (P $script:Run 'audit-merged-cut.jsonl'))
+    Check 'audit merge refuses it too, and writes nothing' (($mc.Code -ne 0) -and (-not (Test-Path -LiteralPath (P $script:Run 'audit-merged-cut.jsonl')))) ($mc.Out + $mc.Err).Trim()
+    $sw = Invoke-AuditCli @('verify', $copies[2], '--allow-torn-tail', '--checkpoints', $cp, '--node-id', '1')
+    Check 'a log passed off as another node''s is refused' (($sw.Code -ne 0) -and ($sw.Out -match 'node 2''s, not node 1''s')) ($sw.Out + $sw.Err).Trim()
+
+    # A checkpoint file with a line removed shows it.
+    $edited = P $script:Run 'checkpoints-edited.jsonl'
+    Copy-Item -LiteralPath $cp -Destination $edited
+    $r3 = Invoke-AuditCli (@('audit', 'checkpoint', '--out', $edited) + $nodeArgs)
+    $el = @([IO.File]::ReadAllLines($edited))
+    Write-Utf8NoBom $edited ((($el[0], $el[2]) -join "`n") + "`n")
+    $ve = Invoke-AuditCli @('verify', $copies[1], '--allow-torn-tail', '--checkpoints', $edited)
+    Check 'a checkpoint file with a line taken out is refused' (($r3.Code -eq 0) -and ($ve.Code -ne 0) -and ($ve.Out + $ve.Err -match 'line 2')) ($ve.Out + $ve.Err).Trim()
+}
+
 function Scenario-Members {
     Section 'members: add a fourth node while the cluster runs, then remove the leader'
     Ensure-ClusterReady
@@ -1335,11 +1466,12 @@ try {
     catch { Log ('could not change the console input encoding (' + $_.Exception.Message + ')') }
     Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue
     $plan = @($Scenario)
-    if ($Scenario -eq 'all') { $plan = @('smoke', 'restart', 'pause', 'chaos') }
+    if ($Scenario -eq 'all') { $plan = @('smoke', 'outside', 'restart', 'pause', 'chaos') }
     foreach ($s in $plan) {
         try {
             switch ($s) {
                 'smoke'   { Scenario-Smoke }
+                'outside' { Scenario-Outside }
                 'restart' { Scenario-Restart }
                 'pause'   { Scenario-Pause }
                 'chaos'   { Scenario-Chaos }

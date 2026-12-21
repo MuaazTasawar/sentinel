@@ -233,6 +233,12 @@ impl NodeClient {
         expect_ok(status, &body, "the CRL request")
     }
 
+    /// `GET /sys/audit-anchors`: every node's audit tip, as this node holds them.
+    pub fn audit_anchors(&self) -> anyhow::Result<Value> {
+        let (status, body) = self.send(reqwest::Method::GET, "/sys/audit-anchors", None)?;
+        expect_ok(status, &body, "the audit anchor request")
+    }
+
     /// `GET /sys/members`.
     pub fn members(&self) -> anyhow::Result<Value> {
         let (status, body) = self.send(reqwest::Method::GET, "/sys/members", None)?;

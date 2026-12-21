@@ -1,5 +1,6 @@
 #[macro_use]
 mod out;
+mod audit;
 mod bench;
 mod init;
 mod pki;
@@ -107,7 +108,19 @@ enum Commands {
         /// Accept a final record cut short by a crash.
         #[arg(long)]
         allow_torn_tail: bool,
+        /// A checkpoint file written by `audit checkpoint`, kept outside the
+        /// cluster. Catches a log rewritten or cut after a checkpoint, even
+        /// together with every other node's.
+        #[arg(long)]
+        checkpoints: Option<PathBuf>,
+        /// The node this log belongs to (checked against the checkpoints).
+        #[arg(long, requires = "checkpoints")]
+        node_id: Option<u64>,
     },
+    /// Audit logs from outside the cluster: record every node's audit tip in
+    /// a file you keep elsewhere, or merge the nodes' logs into one view.
+    #[command(subcommand)]
+    Audit(AuditCommand),
     /// Provision a new vault: generate the root key, split it into shares, and
     /// write the canary and one protected share file per holder.
     Init {
@@ -156,6 +169,38 @@ enum Commands {
     /// lists in force on a node.
     #[command(subcommand)]
     Crl(CrlCommand),
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Append every node's audit tip, as this node holds them, to a checkpoint
+    /// file. Keep that file outside the cluster (a git repository, a
+    /// write-once bucket): `verify --checkpoints` and `audit merge` check logs
+    /// against it. Run it on a schedule; the newest checkpoint bounds what a
+    /// rewrite can hide.
+    Checkpoint {
+        #[command(flatten)]
+        node: NodeArgs,
+        /// The checkpoint file to append to (created if missing).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify every node's audit log and write all their entries as one
+    /// stream in time order (JSON lines: node, index, timestamp, event, hash).
+    Merge {
+        /// A node's log, as NODE=PATH. Repeat for each node.
+        #[arg(long = "log", required = true)]
+        logs: Vec<String>,
+        /// Check each log against this checkpoint file first.
+        #[arg(long)]
+        checkpoints: Option<PathBuf>,
+        /// Accept final records cut short by a crash.
+        #[arg(long)]
+        allow_torn_tail: bool,
+        /// Where to write the merged view (standard output if not given).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -540,14 +585,76 @@ fn main() -> anyhow::Result<()> {
             expect_tip,
             expect_entries,
             allow_torn_tail,
+            checkpoints,
+            node_id,
         } => verify::run(
             path,
             &verify::VerifyOptions {
                 expect_tip,
                 expect_entries,
                 allow_torn_tail,
+                checkpoints,
+                node_id,
             },
         ),
+        Commands::Audit(AuditCommand::Checkpoint { node, out }) => {
+            let client = NodeClient::connect(&node)?;
+            let (from, anchors) = audit::anchors_from_response(&client.audit_anchors()?)?;
+            if anchors.is_empty() {
+                anyhow::bail!("node {from} holds no audit anchors yet; nothing to record");
+            }
+            let (cp, hash) = audit::append_checkpoint(&out, from, anchors)?;
+            for a in &cp.anchors {
+                outln!("node {}: {} entries, tip {}", a.node, a.length, a.tip);
+            }
+            outln!(
+                "checkpoint appended to {} (from node {from}). Its hash, worth keeping somewhere else too: {hash}",
+                out.display()
+            );
+            Ok(())
+        }
+        Commands::Audit(AuditCommand::Merge {
+            logs,
+            checkpoints,
+            allow_torn_tail,
+            out,
+        }) => {
+            let logs = logs
+                .iter()
+                .map(|l| audit::parse_log_arg(l))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let n = match &out {
+                // Everything is verified before the file is created, so a log
+                // that fails leaves no partial view behind.
+                Some(path) => {
+                    let mut merged = Vec::new();
+                    let n = audit::run_merge(
+                        &logs,
+                        checkpoints.as_deref(),
+                        allow_torn_tail,
+                        &mut merged,
+                    )?;
+                    anyhow::Context::with_context(std::fs::write(path, merged), || {
+                        format!("failed to write {}", path.display())
+                    })?;
+                    n
+                }
+                None => audit::run_merge(
+                    &logs,
+                    checkpoints.as_deref(),
+                    allow_torn_tail,
+                    &mut std::io::stdout().lock(),
+                )?,
+            };
+            if let Some(path) = &out {
+                outln!(
+                    "{} logs verified, {n} entries merged into {}",
+                    logs.len(),
+                    path.display()
+                );
+            }
+            Ok(())
+        }
         Commands::Init {
             holders,
             threshold,

@@ -153,6 +153,14 @@ $CLI verify data/node1.audit.jsonl
 $CLI verify data/node1.audit.jsonl --expect-tip <hash shown on the dashboard earlier>
 ```
 
+To check the logs from outside the cluster, take a checkpoint on a schedule and keep the file elsewhere, then check the logs against it or merge them into one view ([§5.21](concepts.md#521-audit-checkpoints-outside-the-cluster-and-one-merged-view-phase-54)):
+
+```bash
+$CLI audit checkpoint --out checkpoints.jsonl --node https://127.0.0.1:8443 --cert pki/alice-admin.crt --key pki/alice-admin.key --ca pki/ca.crt
+$CLI verify data/node1.audit.jsonl --checkpoints checkpoints.jsonl --node-id 1
+$CLI audit merge --log 1=data/node1.audit.jsonl --log 2=data/node2.audit.jsonl --log 3=data/node3.audit.jsonl --checkpoints checkpoints.jsonl --out merged.jsonl
+```
+
 ### 10.8 Fuzzing and Miri (nightly)
 
 ```bash
