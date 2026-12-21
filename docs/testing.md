@@ -33,12 +33,12 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-audit` | 30 + 5 |
 | `sentinel-consensus` | 171 |
 | `sentinel-anomaly` | 18 |
-| `sentinel-node` | 220 |
+| `sentinel-node` | 222 |
 | `sentinel-sim` | 26 + 8 + 4 + 2 + 7 + 8 |
-| `sentinel-cli` | 53 + 2 |
+| `sentinel-cli` | 60 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 620 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 629 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -244,3 +244,13 @@ bash scripts/image-check.sh sentinel:release
 **Results** (Docker Desktop on the author's laptop): 14 of 14 on the production image (58 MB). Shown to fail when it should: on the test image, 2 checks fail (a user without a number; a shell, `curl`, `tc` and others present); on an image built with the SIGTERM handler listening for another signal, the two stop checks fail (exit code 137 after 23 s). The first version of the script passed 2 checks with Docker not running at all, because an empty answer looked like a good one; both now need evidence. The multi-container scenarios ([§11.7](#117-the-multi-container-scenarios-phase-41)) passed 30 of 30 on the rebuilt test image.
 
 **Not run yet: the signing itself.** A signature needs the identity GitHub gives a workflow run on a tag, so it cannot be tried on a laptop or in a pull request. What was checked: the workflow passes `actionlint`; the verification command in [§10.1](getting-started.md#or-use-a-prebuilt-release) accepts an archive another project (GitHub's own CLI) signs the same way, online and with a bundle from disk, and refuses a wrong tag, a wrong workflow and a changed file. The workflow runs that same command on every file before it publishes the release. A pre-release tag (`v0.2.0-rc.1`, with that version in `Cargo.toml`) tries the whole path without it becoming the latest release.
+
+### 11.9 Checkpoints, the merged view and idle connections (phase 54)
+
+**Tests.** Two node tests: a failed accept (three "too many open files" in a row) is retried and the next connection returned; a client that connects and says nothing is let go after exactly the 10-second limit (with tokio's paused clock), and one that hangs up at once ends the handshake at once. Seven CLI tests ([§5.21](concepts.md#521-audit-checkpoints-outside-the-cluster-and-one-merged-view-phase-54)): a log that grew since a checkpoint passes and says how far it is covered; a log cut back below a checkpoint, or cut and rebuilt to the same length from the same first entry (which still verifies on its own), is caught; a log no checkpoint holds, or held as another node's, is refused; checkpoint lines are chained, so removing one, changing one (a smaller length, to hide a cut) or dropping the final newline is refused, and appending refuses a damaged file; an answer from a node that reports a mismatch, or holds a malformed anchor, is not recorded; the merged view is in time order and keeps each log in its own order when a clock steps back; `merge` verifies every log, checks each against the checkpoints, refuses swapped logs and a node given twice, and writes nothing when a log fails.
+
+**Mutation checks:** no handshake limit, a failed accept that ends the loop, and in the CLI a missing length check, tip check or node check, a log no checkpoint holds that passes, unchained checkpoint lines, a file without its final newline that is read, a node with a mismatch that is recorded, a merge that sorts by raw time, and a merge that ignores the checkpoints each make a test fail (11 of 11). The newline one survived at first: the test cut 10 characters, which broke the JSON anyway; it now cuts only the newline.
+
+**With real processes** (`cluster-test.ps1`, scenario `outside`, part of `all`): while 100 connections sit idle in their handshake, node 1 serves a request; it closes all 100 within the limit and none before; of 600 idle connections, the 88 past 512 are closed at once; the node stays up, serves once they are gone, and its log says why. Then `audit checkpoint` twice, with writes in between; each node's log agrees with both checkpoints; `audit merge` writes one view of all three logs, each in its own order; node 2's log cut to half of what the first checkpoint saw still verifies alone but is refused by `verify --checkpoints` and by `merge` (which writes nothing); node 2's log given as node 1's is refused; a checkpoint file with a line taken out is refused. The full run (`all`) on Windows 10 (19045), Windows PowerShell 5.1, debug builds: 85 of 87 the first time, both failures in the harness (it asked for secrets with the admin certificate, which correctly gets 403); after the fix, `outside` passed 17 of 17.
+
+**Not verified:** a real "too many open files" failure (the retry is tested with a simulated error only); the old node failing the idle-connection checks (not rebuilt for it; the mutation checks stand in); checkpoints across real separate machines; anything about where an operator keeps the file, which is what the guarantee rests on.

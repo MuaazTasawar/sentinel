@@ -47,6 +47,54 @@ fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
     }
 }
 
+/// How long a new connection has to complete its TLS handshake. A client
+/// that connects and then says nothing is closed after this.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most connections that may be in their TLS handshake at once. One more
+/// is closed at once, so connections that never finish their handshake cannot
+/// use up the node's file descriptors (with [`HANDSHAKE_TIMEOUT`], they hold
+/// one for ten seconds at most).
+const MAX_PENDING_HANDSHAKES: usize = 512;
+
+/// The next connection from `accept`. A failed accept (the process is out of
+/// file descriptors, a connection was reset before it was taken) is logged and
+/// tried again after a pause that doubles up to a second; it used to end the
+/// node.
+async fn next_connection<T, F, Fut>(mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(e) => {
+                tracing::warn!(error = %e, pause_ms = pause.as_millis() as u64, "accepting a connection failed; trying again");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+/// The TLS handshake of a new connection, given at most `limit`.
+async fn handshake<S>(
+    acceptor: &tokio_rustls::TlsAcceptor,
+    stream: S,
+    limit: Duration,
+) -> Result<tokio_rustls::server::TlsStream<S>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(limit, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => Ok(tls),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("no handshake within {} s", limit.as_secs())),
+    }
+}
+
 /// What `sentinel-node --version` (or `-V`) prints; `None` for anything else.
 fn version_request(arg: Option<&str>) -> Option<String> {
     matches!(arg, Some("--version" | "-V"))
@@ -326,13 +374,15 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(&cfg.api_bind_addr).await?;
     tracing::info!(addr = %cfg.api_bind_addr, "listening for mTLS connections");
+    let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES));
+    let mut last_full_warning: Option<std::time::Instant> = None;
 
     loop {
         // Stopping at once is safe: whatever was acknowledged is already on
         // disk (that is what makes a crash safe), and a request cut off here
         // was never answered.
         let (stream, peer_addr) = tokio::select! {
-            accepted = listener.accept() => accepted?,
+            accepted = next_connection(|| listener.accept()) => accepted,
             signal = &mut stop => {
                 tracing::info!(signal, "stopping");
                 return Ok(());
@@ -341,15 +391,24 @@ async fn main() -> anyhow::Result<()> {
         let acceptor = acceptor.clone();
         let router = router.clone();
         let state = revocation_state.clone();
+        let Ok(permit) = pending.clone().try_acquire_owned() else {
+            // Dropping the stream closes it. Warn once a minute, not per connection.
+            if last_full_warning.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                tracing::warn!(peer = %peer_addr, limit = MAX_PENDING_HANDSHAKES, "too many connections are in their TLS handshake; closing new ones until some finish");
+                last_full_warning = Some(std::time::Instant::now());
+            }
+            continue;
+        };
 
         tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(stream).await {
+            let tls_stream = match handshake(&acceptor, stream, HANDSHAKE_TIMEOUT).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(peer = %peer_addr, error = %e, "mTLS handshake failed");
                     return;
                 }
             };
+            drop(permit);
 
             let cert_identity = {
                 let (_, conn) = tls_stream.get_ref();
@@ -424,7 +483,63 @@ fn build_mtls_reqwest_client(cfg: &NodeConfig) -> anyhow::Result<reqwest::Client
 
 #[cfg(test)]
 mod tests {
-    use super::{log_filter, version_request};
+    use super::{handshake, log_filter, next_connection, version_request};
+    use std::time::Duration;
+
+    /// A failed accept is retried, not returned: it used to end the node.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_is_retried_and_the_next_connection_returned() {
+        let mut calls = 0;
+        let got = next_connection(|| {
+            calls += 1;
+            let n = calls;
+            async move {
+                if n <= 3 {
+                    Err(std::io::Error::other("too many open files"))
+                } else {
+                    Ok(n)
+                }
+            }
+        })
+        .await;
+        assert_eq!(got, 4);
+    }
+
+    fn acceptor() -> tokio_rustls::TlsAcceptor {
+        crate::middleware::mtls::ensure_crypto_provider_installed();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+            )
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
+    }
+
+    /// A client that connects and says nothing is let go after the limit,
+    /// rather than holding a connection (and a file descriptor) for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_finishes_its_handshake_is_let_go_after_the_limit() {
+        let (_client, server) = tokio::io::duplex(4096);
+        let started = tokio::time::Instant::now();
+        let Err(err) = handshake(&acceptor(), server, Duration::from_secs(10)).await else {
+            panic!("no handshake can complete");
+        };
+        assert!(err.contains("no handshake within 10 s"), "{err}");
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        // A client that hangs up at once ends it at once.
+        let (client, server) = tokio::io::duplex(4096);
+        drop(client);
+        let started = tokio::time::Instant::now();
+        assert!(
+            handshake(&acceptor(), server, Duration::from_secs(10))
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
     use tracing_subscriber::filter::LevelFilter;
 
     #[test]

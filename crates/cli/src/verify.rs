@@ -15,6 +15,11 @@ pub struct VerifyOptions {
     /// Accept a final record that was cut short (what a crash mid-write
     /// leaves), instead of treating it as a failure.
     pub allow_torn_tail: bool,
+    /// A checkpoint file (`audit checkpoint`): the log must agree with every
+    /// checkpoint of its chain.
+    pub checkpoints: Option<PathBuf>,
+    /// The node the log belongs to, checked against the checkpoints.
+    pub node_id: Option<u64>,
 }
 
 /// Loads an audit log (the node's JSON-lines file, or a JSON-array export) and
@@ -70,6 +75,21 @@ pub fn run(path: PathBuf, opts: &VerifyOptions) -> anyhow::Result<()> {
             "the log has {} entries but at least {min} were expected: entries may have been removed",
             chain.entries().len()
         );
+    }
+    if let Some(cp_path) = &opts.checkpoints {
+        let (cps, _) = crate::audit::read_checkpoints(cp_path)?;
+        match crate::audit::check_against(chain.entries(), &cps, opts.node_id) {
+            Ok(r) => outln!(
+                "agrees with {} checkpoint anchor(s) in {}: complete through entry {} at least",
+                r.matched,
+                cp_path.display(),
+                r.covered_through - 1
+            ),
+            Err(e) => {
+                outln!("CHECKPOINT MISMATCH: {e}");
+                bail!("the log does not agree with the checkpoints: {e}");
+            }
+        }
     }
     Ok(())
 }
