@@ -212,14 +212,14 @@ Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log 
 
 ```bash
 cargo build -p sentinel-cli                 # the CLI the harness uses here, from the same commit as the release
-scripts/aws-cluster-test.sh up              # terraform apply: shows the plan and asks before creating anything
-scripts/aws-cluster-test.sh setup           # certificates (naming each node's addresses), vault, configuration; starts the nodes
-scripts/aws-cluster-test.sh run             # the scenarios of testing.md 11.11
-scripts/aws-cluster-test.sh logs            # every node's journal and audit log, into target/aws-cluster-test/logs
-scripts/aws-cluster-test.sh down            # terraform destroy
+bash scripts/aws-cluster-test.sh up         # terraform apply: shows the plan and asks before creating anything
+bash scripts/aws-cluster-test.sh setup      # certificates (naming each node's addresses), vault, configuration; starts the nodes
+bash scripts/aws-cluster-test.sh run        # the scenarios of testing.md 11.11 (SCENARIOS="seal lostlog" runs only those)
+bash scripts/aws-cluster-test.sh logs       # every node's journal and audit log, into target/aws-cluster-test/logs
+bash scripts/aws-cluster-test.sh down       # terraform destroy
 ```
 
-It needs Terraform, the AWS CLI with credentials for the account, `ssh`, Python and `gh`. The SSH key, the PKI and the unseal shares stay in `target/aws-cluster-test/` on your machine. The shares are in plain format, so this setup is for tests only. Admin commands run from your machine over the nodes' public addresses; reads and writes of secrets run on node 1 with the application certificates, as they would on an application host.
+It needs Terraform, the AWS CLI with credentials for the account, `ssh`, Python and `gh`. AWS CloudShell has all of these except Terraform and `gh`, and it runs on your console session, so you create no access key. Without `gh` the harness skips the provenance check and says so. A new instance waits up to two hours for its release to be published. `setup` can be run again: it wipes and rebuilds the vault. The SSH key, the PKI and the unseal shares stay in `target/aws-cluster-test/` on your machine. The shares are in plain format, so this setup is for tests only. Admin commands run from your machine over the nodes' public addresses; reads and writes of secrets run on node 1 with the application certificates, as they would on an application host.
 
 **What it costs.** Three `t3.small` instances, their disks and their public IPv4 addresses, about $0.09 an hour together in eu-north-1; the KMS key, $1 a month, prorated (after `down` it is scheduled for deletion in 7 days and costs nothing more); no NAT gateway or load balancer. Run `down` when you are done.
 

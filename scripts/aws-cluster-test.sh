@@ -3,12 +3,14 @@
 # through real AWS KMS (docs/testing.md 11.11; the infrastructure is
 # deploy/aws/). Runs on Linux, macOS, or Windows in Git Bash.
 #
-#   scripts/aws-cluster-test.sh up          create everything (terraform apply; asks first)
-#   scripts/aws-cluster-test.sh setup       certificates, vault, node configuration; start the nodes
-#   scripts/aws-cluster-test.sh run         the scenarios below; exit code 0 only if every check passed
-#   scripts/aws-cluster-test.sh logs        fetch every node's journal and audit log
-#   scripts/aws-cluster-test.sh cloudtrail  the KMS calls CloudTrail recorded for the key (it lags by minutes)
-#   scripts/aws-cluster-test.sh down        destroy everything (terraform destroy; asks first)
+#   bash scripts/aws-cluster-test.sh up          create everything (terraform apply; asks first)
+#   bash scripts/aws-cluster-test.sh setup       certificates, vault, node configuration; start the nodes
+#                                                (again: wipes and rebuilds the vault)
+#   bash scripts/aws-cluster-test.sh run         the scenarios below; exit code 0 only if every check
+#                                                passed; SCENARIOS="seal lostlog" runs only those
+#   bash scripts/aws-cluster-test.sh logs        fetch every node's journal and audit log
+#   bash scripts/aws-cluster-test.sh cloudtrail  the KMS calls CloudTrail recorded for the key (it lags by minutes)
+#   bash scripts/aws-cluster-test.sh down        destroy everything (terraform destroy; asks first)
 #
 # Needs: terraform, the AWS CLI with credentials for the account, ssh, python,
 # gh (to check the release's signature), and a sentinel-cli built from the same
@@ -51,8 +53,7 @@
 set -uo pipefail
 export MSYS_NO_PATHCONV=1
 
-cd "$(dirname "$0")/.."
-ROOT=$(pwd)
+cd "$(dirname "$0")/.." || exit 2
 TF=(terraform -chdir=deploy/aws)
 OUT=target/aws-cluster-test
 PKI=$OUT/pki
@@ -119,14 +120,19 @@ cli() {
 # api NODE METHOD PATH IDENTITY [BODY]: run on node 1 against NODE's private
 # address -> "<http code>\n<body>"; code 000 = no answer
 api() {
-  on 1 bash -s -- "${PRIV[$1]}" "$PORT" "$2" "$3" "$4" "${5:-}" 2>/dev/null <<'EOF'
+  # ssh hands the remote shell one string, which it splits again: quote each
+  # argument for it, or a JSON body loses its quotes and breaks at its spaces.
+  on 1 bash -s -- "$(printf '%q ' "${PRIV[$1]}" "$PORT" "$2" "$3" "$4" "${5:-}")" 2>/dev/null <<'EOF'
 ip=$1; port=$2; method=$3; path=$4; who=$5; body=$6
 c=/home/ubuntu/client
 if [ "$who" = node1 ]; then cert=(sudo curl --cert /etc/sentinel/node.crt --key /etc/sentinel/node.key)
 else cert=(curl --cert "$c/$who.crt" --key "$c/$who.key"); fi
-code=$("${cert[@]}" -sS -o /tmp/body -w "%{http_code}" --max-time 8 --cacert "$c/ca.crt" -X "$method" \
-  ${body:+--data-binary "$body"} "https://$ip:$port$path" 2>/dev/null) || code=000
-echo "$code"; cat /tmp/body 2>/dev/null; rm -f /tmp/body
+# A directory of its own, not /tmp: a response written there by the sudo curl
+# above would belong to root, and no later call could replace or remove it.
+t=$(mktemp -d -p "$HOME")
+code=$("${cert[@]}" -sS -o "$t/body" -w "%{http_code}" --max-time 8 --cacert "$c/ca.crt" -X "$method" \
+  ${body:+-H "content-type: application/json" --data-binary "$body"} "https://$ip:$port$path" 2>/dev/null) || code=000
+echo "$code"; cat "$t/body" 2>/dev/null; rm -rf "$t"
 EOF
 }
 code_of() { head -n1 <<< "$1"; }
@@ -145,8 +151,8 @@ own_metric() {
 # Moves the leadership off node 1, where the harness runs (cutting the leader
 # off would otherwise cut the harness off too). Auto-unseal must be armed.
 leader_not_on_1() {
-  local tries
-  for tries in 1 2 3; do
+  local _
+  for _ in 1 2 3; do
     [ "$(find_leader)" != 1 ] && return 0
     restart_node 1
     wait_for 90 unsealed 1
@@ -162,8 +168,9 @@ role_of() {
 }
 term_of() { body_of "$(api "$1" GET /cluster/status app-reader)" | grep -o '"term":[0-9]*' | cut -d: -f2; }
 find_leader() { # among the given nodes (default all) -> node or 0
-  local best=0 bestterm=-1 n t
-  for n in ${@:-1 2 3}; do
+  local best=0 bestterm=-1 n t nodes=("$@")
+  [ $# -gt 0 ] || nodes=(1 2 3)
+  for n in "${nodes[@]}"; do
     if [ "$(role_of "$n")" = Leader ]; then
       t=$(term_of "$n"); t=${t:-0}
       if [ "$t" -gt "$bestterm" ]; then best=$n; bestterm=$t; fi
@@ -301,7 +308,7 @@ EOF
     put_file "$i" "$VAULT/canary.bin" /tmp/sentinel-setup/canary.bin
     on "$i" 'set -e
       sudo systemctl stop sentinel-node 2>/dev/null || true
-      sudo rm -rf /var/lib/sentinel/data*
+      sudo sh -c "rm -rf /var/lib/sentinel/data*" # expanded by root: the folder is not readable for ubuntu
       cd /tmp/sentinel-setup
       sudo install -o root -g sentinel -m 0640 .env.toml node.crt node.key ca.crt canary.bin /etc/sentinel/
       rm -rf /tmp/sentinel-setup
@@ -480,10 +487,11 @@ scenario_lostlog() {
   wait_for 60 copy_caught_up "$o" "$f"
   on "$f" 'sudo systemctl stop sentinel-node'
   on "$o" "sudo cat /var/lib/sentinel/data.audit.jsonl.replicas/node-$f.jsonl" > "$OUT/copy-of-node$f.jsonl"
-  local own; own=$(on "$f" 'sudo wc -l < /var/lib/sentinel/data.audit.jsonl')
+  # Read by root: the redirect would otherwise be opened by ubuntu, who cannot.
+  local own; own=$(on "$f" 'sudo sh -c "wc -l < /var/lib/sentinel/data.audit.jsonl"')
   local copy; copy=$(wc -l < "$OUT/copy-of-node$f.jsonl")
-  "$CLI" verify "$OUT/copy-of-node$f.jsonl" >> "$LOG" 2>&1
-  check "node $o's copy of node $f's log verifies ($copy of $own lines)" $?
+  "$CLI" verify "$OUT/copy-of-node$f.jsonl" >> "$LOG" 2>&1 && [ -n "$own" ] && [ "$copy" = "$own" ]
+  check "node $o's copy of node $f's log verifies and holds all of it" $? "$copy of $own lines"
   put_file "$f" "$OUT/copy-of-node$f.jsonl" /tmp/restored.jsonl
   on "$f" 'sudo mv /var/lib/sentinel/data.audit.jsonl /var/lib/sentinel/data.audit.jsonl.lost &&
     sudo install -o sentinel -g sentinel -m 0600 /tmp/restored.jsonl /var/lib/sentinel/data.audit.jsonl && rm /tmp/restored.jsonl &&
@@ -533,7 +541,9 @@ final_checks() {
     check "node $i audit hash chain verifies" $?
   done
   ok=0
-  for i in 1 2 3; do on "$i" 'sudo journalctl -u sentinel-node --no-pager' | grep -q panicked && ok=1; done
+  # grep on the node: here, under pipefail, grep -q stopping at the first match
+  # can fail the pipeline through journalctl's SIGPIPE, and hide the panic.
+  for i in 1 2 3; do on "$i" 'sudo journalctl -u sentinel-node --no-pager | grep -q panicked' && ok=1; done
   check "no node logged a panic" "$ok"
   cli 1 audit checkpoint --out "$OUT/checkpoints.jsonl" >> "$LOG" 2>&1
   local logs=()
@@ -593,5 +603,5 @@ case "${1:-}" in
   logs) cmd_logs ;;
   cloudtrail) cmd_cloudtrail ;;
   down) shift; cmd_down "$@" ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
 esac
