@@ -109,7 +109,7 @@ Two findings from building it, neither a mutation result: a hang in my own HTTP 
 |---|---|
 | Long `cargo-fuzz` campaigns | Needs nightly. A **non-blocking** CI job (`continue-on-error`) fuzzes each of the three targets for 45 s. In CI run #8 the individual steps were checked and ticked (the fuzz step took 2 min 46 s) and no crash was reported. 45 s per target is a smoke test, not a campaign: it shows the targets build and survive a short run, not that `decrypt` and friends are robust. Since the job is non-blocking, check its steps (not just the overall tick) after any change to the crypto crate |
 | Miri | Needs nightly; the crypto crate calls `mlock`/`VirtualLock`, which Miri cannot execute |
-| Clusters larger than 5 nodes, real multi-host networks, sustained load | Only single-machine, loopback runs |
+| Clusters larger than 5 nodes, sustained load; anything on several hosts beyond one three-node run | Most runs were on one machine over loopback. One three-host cluster, in three AWS availability zones, passed its scenarios once, as a test of under an hour ([§11.11](#1111-three-hosts-on-aws-and-real-kms-phase-56)) |
 | macOS | The **non-blocking** CI job built and tested phase 20a green, checked step by step on the pull request (not just the overall tick). It has been seen on one change only, and nobody has run the node on a Mac |
 | Real power loss and the fsync-before-rename ordering of snapshot and WAL replacement | The crash tests copy the data directory between the steps; they cannot cut power or reorder disk writes. The ordering is correct by construction (and was reviewed), but not something a test here can prove |
 | The weekly 10-minute `fuzz-long` workflow | Has never run |
@@ -271,7 +271,34 @@ After both fixes, `autounseal` (14 of 14), `replicas` (7 of 7) and `smoke` passe
 
 ### 11.11 Three hosts on AWS, and real KMS (phase 56)
 
-**Status: written, not yet run.** `deploy/aws/` and `scripts/aws-cluster-test.sh` ([§10.10](getting-started.md#1010-three-nodes-on-aws-with-auto-unseal-through-kms)) put three nodes on three EC2 instances in three availability zones, running the signed v0.2.0 release, with auto-unseal through a real KMS key and instance-role credentials. The results will be recorded here after the first run. Until then, everything in [§11.3](#113-what-has-not-been-executed) about several hosts, and in §11.10 about real KMS, still stands.
+`deploy/aws/` and `scripts/aws-cluster-test.sh` ([§10.10](getting-started.md#1010-three-nodes-on-aws-with-auto-unseal-through-kms)) put three nodes on three EC2 instances in three availability zones, running v0.2.0, with auto-unseal through a real KMS key and instance-role credentials.
+
+**Result (2026-12-22, eu-north-1): 39 of 39 checks, from a fresh setup.** Three `t3.small` instances running Ubuntu 24.04, in eu-north-1a, 1b and 1c. Terraform 1.9.8 and the harness ran from AWS CloudShell, on the console session, so no access key was created. `up` created 23 resources and `down` destroyed 23; afterwards the instances were terminated, no VPC was left, and the key was pending deletion for 7 days.
+
+- **smoke**: all three started sealed; two shares unsealed them; node 1 led, in eu-north-1a; 20 writes reached all three zones.
+- **kms** and **reboot**: arming made a real `Encrypt` and `Decrypt` call. A follower killed with SIGKILL unsealed itself. After all three instances were rebooted at once, every node unsealed itself with no share submitted, elected a leader and had every secret. That the reboot was real was checked separately: in the last run all three instances booted at 18:38:27 UTC, and each had booted 4 times, its first boot plus the reboot scenario of three runs.
+- **seal**: the cluster-wide seal, the restarted follower staying sealed and saying it was disarmed, and unsealing itself again once re-armed all passed.
+- **disabled**: `aws kms disable-key` left a restarted node sealed and reporting the problem in its audit log; once the key was enabled again, it unsealed itself on a later try.
+- **cutoff**: a node cut off by `iptables` from both others and restarted stayed sealed and reported no problem; reconnected, it caught up and unsealed itself.
+- **lostlog**: run on its own after a harness fix. Node 3's copy of node 1's log held all 86 of 86 lines and verified; node 1 started on it and unsealed itself; the cluster accepted its next `audit checkpoint`.
+- **partition**: with node 2 leading and cut off, nodes 1 and 3 elected node 3 and took 10 of 10 writes; reconnected, node 2 had all of them.
+- **final checks**: every audit chain verified, no panic was logged, and every log agreed with the checkpoints and merged with `audit merge`.
+
+CloudTrail recorded only `Encrypt` and `Decrypt` from the instances, each under that instance's own role session and from all three of them. The only other calls on the key were Terraform's own (`CreateKey`, `EnableKeyRotation`, `CreateAlias`).
+
+**Bench** (`sentinel-cli bench` on node 1 in eu-north-1a against the leader, node 3 in eu-north-1c; 16 workers, 15 s per phase, 200 keys, 256-byte values; release binaries on burstable `t3.small` instances): writes 736 a second, p50 21.2 ms, p90 26.8 ms, p99 35.2 ms; reads 2,649 a second, p50 6.0 ms, p99 8.4 ms; consistent reads 2,168 a second, p50 6.4 ms, p99 11.2 ms. No errors in any phase. A write has to reach a majority across zones before it is acknowledged, which is why writes are slower than reads.
+
+**What the first runs found, all in the harness, none in the node.**
+- JSON bodies were sent without a content type, so the leader answered 415 to the seal request.
+- `ssh` hands the remote shell a single string, which it splits again, so the JSON body lost its quotes and broke at its spaces (400). The arguments are now quoted with `printf %q`.
+- Responses went to `/tmp/body`. A `sudo curl` left that file owned by root, so every later call on node 1 failed and the scenarios after `seal` reported "the cluster is not ready". Each call now writes into a directory of its own.
+- `setup` removed the old vault with `sudo rm -rf /var/lib/sentinel/data*`. The glob was expanded by the unprivileged shell, which cannot read that folder, so nothing was removed. A second `setup` then found the old vault, and node 1 refused to start: its storage held another canary than the new `canary.bin`. That is the node's start-up check working as intended. Root now expands the glob.
+- `lostlog` counted the lines of the lost log through a redirect the unprivileged shell could not open, so the count was empty. The check now also requires the copy to hold every line of the lost log.
+- After the cluster was destroyed, `shellcheck` found a flaw in the final "no node logged a panic" check: it piped each journal through `grep -q` under `pipefail`. When `grep` stops at its first match, `journalctl` can die of SIGPIPE and the pipeline fails, so a node that had panicked could pass. The `grep` now runs on the node. This fix, and the other shellcheck clean-ups (an unchecked `cd`, unused variables, an unquoted list), have not been run on AWS. Every node's journal was searched for panics during the run, but by the old check.
+
+**How the release was installed, and what was not checked.** v0.2.0 is not published. The release workflow's macOS runner was not available twice; on the third try every build passed, but GitHub's container registry refused the image push (`denied`), so the job that publishes the release was skipped. The instances got the Linux archive that the same workflow run built for the tag: sha256 `99e0c39d0772726057186afcc1775a339e40911b43323877298d3be22ab5d1b0`, the same `sentinel-node 0.2.0` on all three. It was copied in by hand, in place of the download in `user-data.sh.tpl`, which now waits up to two hours for a release that is not out yet. So the provenance check of the **release** step, `gh attestation verify`, was not run: there was no published release, and CloudShell has no `gh`. The **release** check confirmed the version only.
+
+**Not verified:** passphrase-protected shares (the harness uses plain ones); a node whose instance is replaced and starts on an empty disk; whether a snapshot was ever sent between hosts (with a threshold of 500 and over 11,000 writes in the bench, snapshots were taken, but sending one was not checked); a long run or sustained load; larger instances; several regions; the container image. The phase 55 claims about real KMS and the metadata service, and the [§11.3](#113-what-has-not-been-executed) row about real multi-host networks, are now covered by this run, at this scale.
 
 What `run` checks, in this order:
 

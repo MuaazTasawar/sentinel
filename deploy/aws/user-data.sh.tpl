@@ -11,8 +11,14 @@ base="https://github.com/${repository}/releases/download/$tag"
 
 work=$(mktemp -d)
 cd "$work"
+# A cluster created right after tagging can come up before the release is
+# published: wait for it, for up to two hours.
 for f in "$name.tar.gz" SHA256SUMS.txt; do
-  curl -fsSL --retry 5 --retry-delay 3 -o "$f" "$base/$f"
+  until curl -fsSL --retry 3 --retry-delay 3 -o "$f" "$base/$f"; do
+    [ "$SECONDS" -lt 7200 ] || { echo "the release $tag did not appear in two hours"; exit 1; }
+    echo "waiting for the release $tag to be published"
+    sleep 30
+  done
 done
 sha256sum -c SHA256SUMS.txt --ignore-missing --strict
 grep -q " $name.tar.gz\$" SHA256SUMS.txt || grep -q "\*$name.tar.gz\$" SHA256SUMS.txt
