@@ -239,6 +239,18 @@ impl NodeClient {
         expect_ok(status, &body, "the audit anchor request")
     }
 
+    /// `GET /sys/audit-replicas`: this node's copies of the other nodes' logs.
+    pub fn audit_replicas(&self) -> anyhow::Result<Value> {
+        let (status, body) = self.send(reqwest::Method::GET, "/sys/audit-replicas", None)?;
+        expect_ok(status, &body, "the audit replica request")
+    }
+
+    /// `/sys/auto-unseal`: `GET` (status), `POST` (arm) or `DELETE` (disarm).
+    pub fn auto_unseal(&self, method: reqwest::Method) -> anyhow::Result<Value> {
+        let (status, body) = self.send(method, "/sys/auto-unseal", None)?;
+        expect_ok(status, &body, "the auto-unseal request")
+    }
+
     /// `GET /sys/members`.
     pub fn members(&self) -> anyhow::Result<Value> {
         let (status, body) = self.send(reqwest::Method::GET, "/sys/members", None)?;

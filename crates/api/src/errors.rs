@@ -50,6 +50,9 @@ pub enum AppError {
     Crypto(#[from] sentinel_crypto::CryptoError),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+    /// A service this node depends on (KMS) failed or refused.
+    #[error("{0}")]
+    Upstream(String),
 }
 
 impl IntoResponse for AppError {
@@ -57,6 +60,7 @@ impl IntoResponse for AppError {
         let (status, message) = match &self {
             AppError::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
             AppError::Sealed => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+            AppError::Upstream(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             AppError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             AppError::Unauthorized(_) => (StatusCode::FORBIDDEN, self.to_string()),

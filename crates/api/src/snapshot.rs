@@ -21,6 +21,8 @@
 //!   installed on every node from the same file, so restoring it changes
 //!   nothing; it is carried so that replacing the root key through Raft (a
 //!   rekey) reaches a node that catches up by snapshot.
+//! * the **armed auto-unseal copy** (`sys/auto-unseal`; since version 6,
+//!   phase 55): the root key as KMS encrypted it, and where it was armed.
 //!
 //! # What it does not hold
 //!
@@ -48,7 +50,8 @@ use crate::statemachine::SECRETS_PREFIX;
 /// Storage key holding the log index of the last `Seal` this node applied.
 pub const LAST_SEAL_KEY: &str = "sys/last-seal-index";
 
-const IMAGE_VERSION: u8 = 5;
+const IMAGE_VERSION: u8 = 6;
+const IMAGE_VERSION_5: u8 = 5;
 const IMAGE_VERSION_4: u8 = 4;
 const IMAGE_VERSION_3: u8 = 3;
 const IMAGE_VERSION_2: u8 = 2;
@@ -79,6 +82,12 @@ pub struct Image {
     /// Which lists the image speaks for. Never encoded.
     #[serde(skip)]
     pub crls_known: CrlsKnown,
+    /// The armed auto-unseal copy, if there is one (phase 55, version 6).
+    pub auto_unseal: Option<Vec<u8>>,
+    /// Decoded from an image older than version 6, which says nothing about
+    /// auto-unseal. Never encoded.
+    #[serde(skip)]
+    pub auto_unseal_unknown: bool,
     /// Decoded from a version-1 image, which says nothing about the keyring
     /// or the canary (as opposed to saying there are none). Never encoded.
     #[serde(skip)]
@@ -96,6 +105,17 @@ pub enum CrlsKnown {
     LegacyOnly,
     /// None (older).
     None,
+}
+
+/// The version-5 layout, kept only to read images from older leaders.
+#[derive(Deserialize)]
+struct ImageV5 {
+    last_seal_index: u64,
+    secrets: Vec<(String, Vec<u8>)>,
+    keyring: Option<Vec<u8>>,
+    canary: Option<Vec<u8>>,
+    anchors: Vec<(String, Vec<u8>)>,
+    crls: Vec<(String, Vec<u8>)>,
 }
 
 /// The version-4 layout, kept only to read images from older leaders.
@@ -254,6 +274,10 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
             crls.push((key, crl));
         }
     }
+    let auto_unseal = load_optional(storage, crate::auto_unseal::AUTO_UNSEAL_KEY).await?;
+    if let Some(a) = &auto_unseal {
+        total += a.len() + 16;
+    }
     if total > max_bytes {
         return Err(ImageError::TooLarge {
             size: total,
@@ -269,6 +293,8 @@ pub async fn build_image(storage: &dyn Storage, max_bytes: usize) -> Result<Vec<
         anchors_unknown: false,
         crls,
         crls_known: CrlsKnown::All,
+        auto_unseal,
+        auto_unseal_unknown: false,
         from_v1: false,
     };
     encode_image(&image, max_bytes)
@@ -303,6 +329,24 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
         IMAGE_VERSION => codec
             .deserialize(rest)
             .map_err(|e| ImageError::Malformed(e.to_string()))?,
+        IMAGE_VERSION_5 => {
+            let v5: ImageV5 = codec
+                .deserialize(rest)
+                .map_err(|e| ImageError::Malformed(e.to_string()))?;
+            Image {
+                last_seal_index: v5.last_seal_index,
+                secrets: v5.secrets,
+                keyring: v5.keyring,
+                canary: v5.canary,
+                anchors: v5.anchors,
+                anchors_unknown: false,
+                crls: v5.crls,
+                crls_known: CrlsKnown::All,
+                auto_unseal: None,
+                auto_unseal_unknown: true,
+                from_v1: false,
+            }
+        }
         IMAGE_VERSION_4 => {
             let v4: ImageV4 = codec
                 .deserialize(rest)
@@ -320,6 +364,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
                     .into_iter()
                     .collect(),
                 crls_known: CrlsKnown::LegacyOnly,
+                auto_unseal: None,
+                auto_unseal_unknown: true,
                 from_v1: false,
             }
         }
@@ -336,6 +382,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
                 anchors_unknown: false,
                 crls: Vec::new(),
                 crls_known: CrlsKnown::None,
+                auto_unseal: None,
+                auto_unseal_unknown: true,
                 from_v1: false,
             }
         }
@@ -352,6 +400,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
                 anchors_unknown: true,
                 crls: Vec::new(),
                 crls_known: CrlsKnown::None,
+                auto_unseal: None,
+                auto_unseal_unknown: true,
                 from_v1: false,
             }
         }
@@ -368,6 +418,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, ImageError> {
                 anchors_unknown: true,
                 crls: Vec::new(),
                 crls_known: CrlsKnown::None,
+                auto_unseal: None,
+                auto_unseal_unknown: true,
                 from_v1: true,
             }
         }
@@ -448,6 +500,16 @@ pub async fn restore_image(storage: &dyn Storage, image: &Image) -> Result<(), S
         }
         for (key, value) in &image.anchors {
             storage.put(key, value.clone()).await?;
+        }
+    }
+    if !image.auto_unseal_unknown {
+        let key = crate::auto_unseal::AUTO_UNSEAL_KEY;
+        match &image.auto_unseal {
+            Some(armed) => storage.put(key, armed.clone()).await?,
+            None => match storage.delete(key).await {
+                Ok(()) | Err(StorageError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            },
         }
     }
     // Written before the stale ones go: at no point is a list missing.
@@ -661,9 +723,10 @@ mod tests {
         let image =
             decode_image(&build_image(&*source, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
         // Stale target: one key to update, one to delete, others missing.
-        // This restore makes 7 writes: one delete, three puts, the keyring,
-        // the canary and the seal marker.
-        for writes_allowed in 0..7 {
+        // This restore makes 8 writes: one delete, three puts, the keyring,
+        // the canary, the auto-unseal copy (removed: the source has none)
+        // and the seal marker.
+        for writes_allowed in 0..8 {
             let (target, _d2) = open();
             target.put("secrets/b", vec![99]).await.unwrap();
             target.put("secrets/extra", vec![5]).await.unwrap();
@@ -690,7 +753,7 @@ mod tests {
         target.put("secrets/extra", vec![5]).await.unwrap();
         let enough = FailAfter {
             inner: target.clone(),
-            writes_left: AtomicUsize::new(7),
+            writes_left: AtomicUsize::new(8),
         };
         restore_image(&enough, &image).await.unwrap();
         assert_eq!(secrets_of(&*target).await, secrets_of(&*source).await);
@@ -839,6 +902,57 @@ mod tests {
         };
         let bytes = encode_image(&evil, MAX_SNAPSHOT_BYTES).unwrap();
         assert!(decode_image(&bytes).is_err());
+    }
+
+    /// The armed auto-unseal copy travels in an image (version 6); an older
+    /// image says nothing about it and leaves it alone.
+    #[tokio::test]
+    async fn the_armed_auto_unseal_copy_travels_and_older_images_leave_it() {
+        let key = crate::auto_unseal::AUTO_UNSEAL_KEY;
+        let (source, _d1) = filled().await;
+        source.put(key, vec![1, 2, 3]).await.unwrap();
+        let image =
+            decode_image(&build_image(&*source, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
+        assert_eq!(image.auto_unseal, Some(vec![1, 2, 3]));
+        let (target, _d2) = open();
+        restore_image(&*target, &image).await.unwrap();
+        assert_eq!(target.get(key).await.unwrap(), vec![1, 2, 3]);
+
+        // Disarmed on the leader: the image deletes it here.
+        source.delete(key).await.unwrap();
+        let image =
+            decode_image(&build_image(&*source, MAX_SNAPSHOT_BYTES).await.unwrap()).unwrap();
+        restore_image(&*target, &image).await.unwrap();
+        assert!(target.get(key).await.is_err());
+
+        // A version-5 image knows nothing of it: left as it is.
+        target.put(key, vec![9]).await.unwrap();
+        #[derive(Serialize)]
+        struct V5 {
+            last_seal_index: u64,
+            secrets: Vec<(String, Vec<u8>)>,
+            keyring: Option<Vec<u8>>,
+            canary: Option<Vec<u8>>,
+            anchors: Vec<(String, Vec<u8>)>,
+            crls: Vec<(String, Vec<u8>)>,
+        }
+        let mut bytes = vec![IMAGE_VERSION_5];
+        bytes.extend(
+            codec(1 << 20)
+                .serialize(&V5 {
+                    last_seal_index: 1,
+                    secrets: vec![],
+                    keyring: None,
+                    canary: None,
+                    anchors: vec![],
+                    crls: vec![],
+                })
+                .unwrap(),
+        );
+        let old = decode_image(&bytes).unwrap();
+        assert!(old.auto_unseal_unknown);
+        restore_image(&*target, &old).await.unwrap();
+        assert_eq!(target.get(key).await.unwrap(), vec![9]);
     }
 
     #[test]

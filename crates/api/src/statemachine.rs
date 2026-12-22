@@ -206,6 +206,16 @@ pub enum Command {
         ca_key: Vec<u8>,
         crl: Vec<u8>,
     },
+    /// Arms auto-unseal for the whole cluster (`Some`: the root key as a KMS
+    /// key encrypted it), or disarms it (`None`). Stored under
+    /// `sys/auto-unseal` with the log index it was armed at (see
+    /// `auto_unseal`).
+    ///
+    /// Added in phase 55. A node from before it skips it, and notes it in its
+    /// audit log as undecodable: upgrade every node before arming.
+    SetAutoUnseal {
+        arming: Option<crate::auto_unseal::Arming>,
+    },
 }
 
 fn codec() -> sentinel_codec::Options {
@@ -572,6 +582,9 @@ async fn apply_entry(
         Some(Command::SetCaCrl { ca_key, crl }) => {
             crate::revocation::apply_ca_crl(storage, audit, &ca_key, &crl, entry.index).await?;
         }
+        Some(Command::SetAutoUnseal { arming }) => {
+            crate::auto_unseal::apply(storage, audit, arming, entry.index).await?;
+        }
         Some(Command::Seal { reason }) => {
             *kek.lock().await = None;
             audit.lock().await.append(format!(
@@ -629,6 +642,15 @@ mod tests {
                 ca_key: vec![7],
                 crl: vec![8, 9],
             },
+            Command::SetAutoUnseal {
+                arming: Some(crate::auto_unseal::Arming {
+                    key_id: "alias/k".into(),
+                    blob: vec![1, 2, 3],
+                    canary_digest: "ab".into(),
+                    by: "root".into(),
+                }),
+            },
+            Command::SetAutoUnseal { arming: None },
         ];
         for c in cmds {
             assert_eq!(Command::decode(&c.encode()), Some(c));

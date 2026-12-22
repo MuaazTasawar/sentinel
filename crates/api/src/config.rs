@@ -151,6 +151,28 @@ pub struct NodeConfig {
     /// How often the CRL file is read again. 0: only at startup.
     #[serde(default = "default_crl_reload_secs")]
     pub crl_reload_secs: u64,
+    /// How often this node copies the new entries of every other node's
+    /// audit log into `<audit_path>.replicas/` (see `audit_replica`). 0 turns
+    /// it off.
+    #[serde(default = "default_audit_replication_interval_secs")]
+    pub audit_replication_interval_secs: u64,
+    /// The AWS KMS key (id, ARN or alias) that wraps the root key for
+    /// auto-unseal (see `auto_unseal`). Unset: this node never unseals
+    /// itself, whatever the cluster holds.
+    #[serde(default)]
+    pub auto_unseal_kms_key_id: Option<String>,
+    /// The AWS region of that key. Unset: `AWS_REGION`, then
+    /// `AWS_DEFAULT_REGION`, then the instance's own region (EC2 metadata).
+    #[serde(default)]
+    pub aws_region: Option<String>,
+    /// Another KMS endpoint than `https://kms.<region>.amazonaws.com`: a VPC
+    /// endpoint, or a stand-in for tests. `http://` only on a loopback address.
+    #[serde(default)]
+    pub kms_endpoint: Option<String>,
+}
+
+fn default_audit_replication_interval_secs() -> u64 {
+    30
 }
 
 fn default_crl_reload_secs() -> u64 {
@@ -219,6 +241,13 @@ impl NodeConfig {
             Some(path) => std::path::PathBuf::from(path),
             None => std::path::PathBuf::from(format!("{}.audit.jsonl", self.storage_path)),
         }
+    }
+
+    /// Where copies of the other nodes' audit logs are kept.
+    pub fn audit_replica_dir(&self) -> std::path::PathBuf {
+        let mut name = self.audit_path().into_os_string();
+        name.push(".replicas");
+        std::path::PathBuf::from(name)
     }
 
     pub fn raft_dir(&self) -> std::path::PathBuf {

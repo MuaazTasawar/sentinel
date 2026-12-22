@@ -137,6 +137,21 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         u8::from(state.audit_anchor.mismatch().is_some()),
     );
 
+    metric(
+        &mut out,
+        "sentinel_audit_replica_problems",
+        "gauge",
+        "How many of this node's copies of other nodes' audit logs have a problem (the copy is left as it is).",
+        state.audit_replicas.problems(),
+    );
+    metric(
+        &mut out,
+        "sentinel_auto_unseal_problem",
+        "gauge",
+        "1 if this node is configured to unseal itself through KMS and its last attempt failed.",
+        u8::from(state.auto_unseal.problem().is_some()),
+    );
+
     let sealed = state.kek.lock().await.is_none();
     metric(
         &mut out,
@@ -305,6 +320,11 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
             "sentinel_rekeys_total",
             "Root-key replacements completed on this node.",
             &m.rekeys,
+        ),
+        (
+            "sentinel_auto_unseals_total",
+            "Times this node unsealed itself through KMS.",
+            &m.auto_unseals,
         ),
     ] {
         metric(&mut out, name, "counter", help, Metrics::get(counter));
@@ -486,6 +506,7 @@ mod tests {
             "sentinel_forwarded_reads_total",
             "sentinel_keyring_rotations_total",
             "sentinel_rekeys_total",
+            "sentinel_auto_unseals_total",
         ] {
             assert!(
                 text.contains(&format!("# TYPE {counter} counter")),

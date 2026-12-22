@@ -155,7 +155,7 @@ stateDiagram-v2
     Unsealed: Unsealed - KEK held in mlock-ed memory
 ```
 
-A node **always starts sealed** — nothing in the bootstrap path populates the KEK, deliberately, because a node that could unseal itself by starting up would defeat the purpose of the quorum. A node also refuses to start if its audit log fails verification, if its storage holds a different vault's canary than `canary_file`, or if its authorization policy would lock everyone out.
+A node **starts sealed** — nothing in the bootstrap path populates the KEK, deliberately, because a node that could unseal itself by starting up would defeat the purpose of the quorum. The one exception is opt-in: auto-unseal through AWS KMS (phase 55), which needs both a node configured with a KMS key and an admin's arming, and which any cluster-wide seal or rekey disarms ([§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55)). A node also refuses to start if its audit log fails verification, if its storage holds a different vault's canary than `canary_file`, or if its authorization policy would lock everyone out.
 
 
 ## 4. Request Lifecycles & State Machines

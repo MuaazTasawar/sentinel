@@ -304,33 +304,7 @@ impl AuditChain {
             return Ok(()); // an empty log is trivially valid
         }
 
-        let mut expected_prev = GENESIS_HASH;
-        for (i, entry) in self.entries.iter().enumerate() {
-            let expected_index = i as u64;
-            if entry.index != expected_index {
-                return Err(AuditError::NonSequentialIndex {
-                    expected: expected_index,
-                    found: entry.index,
-                });
-            }
-            if entry.prev_hash != expected_prev {
-                return Err(AuditError::BrokenLink {
-                    index: entry.index,
-                    index_minus_one: entry.index.saturating_sub(1),
-                });
-            }
-            let recomputed = compute_hash(
-                entry.index,
-                &entry.timestamp,
-                &entry.event,
-                &entry.prev_hash,
-            );
-            if recomputed != entry.hash {
-                return Err(AuditError::HashMismatch { index: entry.index });
-            }
-            expected_prev = entry.hash;
-        }
-        Ok(())
+        verify_extends(GENESIS_HASH, 0, &self.entries)
     }
 
     pub fn tip_hash(&self) -> [u8; 32] {
@@ -338,9 +312,80 @@ impl AuditChain {
     }
 }
 
+/// Checks that `entries` continue a chain whose last entry had hash `tip`
+/// and whose next index is `next_index` ([`GENESIS_HASH`] and 0 for a new
+/// chain): consecutive indices from there, each linked to the one before,
+/// each hash recomputed. Used to extend a copy of another node's log one
+/// piece at a time without re-reading what is already there.
+pub fn verify_extends(
+    tip: [u8; 32],
+    next_index: u64,
+    entries: &[AuditEntry],
+) -> Result<(), AuditError> {
+    let mut expected_prev = tip;
+    for (i, entry) in entries.iter().enumerate() {
+        let expected_index = next_index + i as u64;
+        if entry.index != expected_index {
+            return Err(AuditError::NonSequentialIndex {
+                expected: expected_index,
+                found: entry.index,
+            });
+        }
+        if entry.prev_hash != expected_prev {
+            return Err(AuditError::BrokenLink {
+                index: entry.index,
+                index_minus_one: entry.index.saturating_sub(1),
+            });
+        }
+        let recomputed = compute_hash(
+            entry.index,
+            &entry.timestamp,
+            &entry.event,
+            &entry.prev_hash,
+        );
+        if recomputed != entry.hash {
+            return Err(AuditError::HashMismatch { index: entry.index });
+        }
+        expected_prev = entry.hash;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log copied a piece at a time: each piece must continue exactly
+    /// from the tip and index already held.
+    #[test]
+    fn pieces_that_extend_the_tip_pass_and_anything_else_is_refused() {
+        let mut c = AuditChain::new();
+        for i in 0..6 {
+            c.append(format!("event {i}"));
+        }
+        let e = c.entries();
+        assert!(verify_extends(GENESIS_HASH, 0, &e[..3]).is_ok());
+        assert!(verify_extends(e[2].hash, 3, &e[3..]).is_ok());
+        assert!(verify_extends(e[2].hash, 3, &[]).is_ok());
+        // A gap, a piece from another tip, and a changed entry.
+        assert!(matches!(
+            verify_extends(e[2].hash, 3, &e[4..]),
+            Err(AuditError::NonSequentialIndex {
+                expected: 3,
+                found: 4
+            })
+        ));
+        assert!(matches!(
+            verify_extends(e[1].hash, 3, &e[3..]),
+            Err(AuditError::BrokenLink { index: 3, .. })
+        ));
+        let mut changed = e[3..].to_vec();
+        changed[1].event = "rewritten".into();
+        assert!(matches!(
+            verify_extends(e[2].hash, 3, &changed),
+            Err(AuditError::HashMismatch { index: 4 })
+        ));
+    }
 
     #[test]
     fn empty_chain_verifies() {

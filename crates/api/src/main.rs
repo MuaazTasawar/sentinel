@@ -1,4 +1,7 @@
 mod audit_anchor;
+mod audit_replica;
+mod auto_unseal;
+mod aws_kms;
 mod bootstrap;
 mod config;
 mod errors;
@@ -256,6 +259,7 @@ async fn main() -> anyhow::Result<()> {
     let raft_transport: Arc<dyn sentinel_consensus::Transport> = peer_transport.clone();
     let peer_directory: Arc<dyn transport::PeerDirectory> = peer_transport.clone();
     let leader_forwarder: Arc<dyn forward::LeaderForwarder> = peer_transport.clone();
+    let audit_fetcher: Arc<dyn audit_replica::AuditFetcher> = peer_transport.clone();
     let seal_forwarder: Arc<dyn transport::SealForwarder> = peer_transport;
 
     // Raft's term, vote and log live on disk and are fsync'd before this node
@@ -343,6 +347,13 @@ async fn main() -> anyhow::Result<()> {
         peers: peer_directory,
         leader_forwarder,
         audit_anchor: Default::default(),
+        audit_replicas: Arc::new(if cfg.audit_replication_interval_secs > 0 {
+            audit_replica::AuditReplicas::new(cfg.audit_replica_dir())
+        } else {
+            audit_replica::AuditReplicas::default()
+        }),
+        audit_fetcher,
+        auto_unseal: Arc::new(auto_unseal::AutoUnseal::from_config(&cfg)?),
         revocations,
         allow_canary_bootstrap: cfg.allow_canary_bootstrap,
         allow_legacy_envelopes: cfg.allow_legacy_envelopes,
@@ -358,6 +369,20 @@ async fn main() -> anyhow::Result<()> {
             "audit_anchor_interval_secs = 0: this node's audit tip is not anchored in the cluster"
         );
     }
+    if cfg.audit_replication_interval_secs > 0 {
+        let dir = cfg.audit_replica_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot create {} for copies of the other nodes' audit logs: {e}",
+                dir.display()
+            )
+        })?;
+        audit_replica::spawn(
+            app_state.clone(),
+            Duration::from_secs(cfg.audit_replication_interval_secs),
+        );
+    }
+    auto_unseal::spawn(app_state.clone());
     if cfg.crl_path.is_some() && cfg.crl_reload_secs > 0 {
         revocation::spawn(app_state.clone(), Duration::from_secs(cfg.crl_reload_secs));
     }
