@@ -35,7 +35,7 @@
 - [x] One cluster CRL per CA, told apart by key, and nodes and CLI that trust every CA in their CA file, so a running cluster can change its CA (phase 50, [§5.19](concepts.md#519-one-list-per-ca-phase-50)).
 - [ ] OCSP.
 - [x] Auto-unseal through AWS KMS for restarts, with its threat model; any cluster-wide seal disarms it (phase 55, [§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55)). Checked against a stand-in KMS only.
-- [ ] The same against real AWS KMS, on separate EC2 instances with instance roles (phase 56).
+- [ ] The same against real AWS KMS, on separate EC2 instances with instance roles (phase 56: the Terraform and the harness exist, [§11.11](testing.md#1111-three-hosts-on-aws-and-real-kms-phase-56); not yet run).
 - [x] Packaged releases: a tag builds Linux, Windows and macOS binaries with checksums (phase 38).
 - [x] First release, v0.1.0: built by the release workflow on its first run, checksums verified, Windows binaries pass the real-process cluster scenarios, Linux binaries checked on Ubuntu 24.04 (phase 39). The macOS archive has not been run.
 - [x] Documentation split into `docs/`, with the test count kept in one place and checked by CI (phase 38).

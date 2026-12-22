@@ -13,3 +13,8 @@ sentinel.db/
 /crates/crypto/fuzz/artifacts/
 # one-off installer scripts delivered alongside the phases
 phase*.ps1
+# Terraform for the AWS runs (deploy/aws): providers and state stay local.
+/deploy/aws/.terraform/
+/deploy/aws/*.tfstate
+/deploy/aws/*.tfstate.*
+/deploy/aws/*.tfvars
