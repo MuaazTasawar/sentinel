@@ -1468,6 +1468,23 @@ mod tests {
         );
     }
 
+    /// Before phase 55 a consistent read on a cluster that had taken no write
+    /// since its election waited for the leader's no-op, which the state
+    /// machine is never given, and timed out.
+    #[tokio::test]
+    async fn a_consistent_read_works_before_any_write() {
+        let (state, _dir) = test_state().await;
+        let router = app(state.clone());
+        let started = std::time::Instant::now();
+        let (status, body) = status_and_body(&router, "/secrets?consistent=true").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&body).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     /// A leader that has lost its majority still believes it leads. A plain
     /// read is served from its storage (and may be stale); a consistent one
     /// is refused, because it cannot prove no newer leader took a write.

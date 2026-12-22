@@ -205,6 +205,10 @@ pub enum Attempt {
     Unsealed,
     /// It should have worked and did not.
     Failed(String),
+    /// This node could not yet confirm that it has applied everything the
+    /// cluster committed (no leader yet, or no majority), so what it holds
+    /// may predate a seal or a disarm. Tried again shortly; not a problem.
+    Waiting(String),
 }
 
 pub async fn attempt(state: &AppState) -> Attempt {
@@ -214,6 +218,16 @@ pub async fn attempt(state: &AppState) -> Attempt {
     };
     if state.kek.lock().await.is_some() {
         return Attempt::AlreadyUnsealed;
+    }
+    // What this node holds may be behind the cluster: a node that was down
+    // or cut off while the cluster sealed or disarmed would otherwise act on
+    // the arming it still holds. So first catch up to the leader's commit
+    // index, confirmed with a majority (the read barrier of a consistent
+    // read). A node that cannot reach a majority does not unseal itself.
+    if let Err(e) = crate::handlers::secrets::read_barrier(state).await {
+        return Attempt::Waiting(format!(
+            "cannot yet confirm this node has caught up with the cluster: {e}"
+        ));
     }
     let armed = match load(&*state.storage).await {
         Ok(Some(a)) => a,
@@ -299,6 +313,11 @@ pub fn spawn(state: AppState) {
                 }
                 Attempt::AlreadyUnsealed | Attempt::NotConfigured => (None, true),
                 Attempt::NotArmed => (None, false),
+                Attempt::Waiting(why) => {
+                    tracing::debug!(reason = %why, "auto-unseal waits for the cluster");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 Attempt::Disarmed(why) | Attempt::Failed(why) => (Some(why.clone()), false),
             };
             let failed = matches!(result, Attempt::Failed(_));
@@ -652,6 +671,35 @@ mod tests {
         };
         assert!(why.contains("alias/other"), "{why}");
         assert!(state.kek.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_confirm_it_has_caught_up_does_not_unseal_itself() {
+        // Armed on a working node; then a node of a three-node cluster that
+        // reaches neither peer holds the same arming and canary (as a node
+        // restarted with a disarm or a seal not yet in its log would).
+        let (state, _d, _stub, _root) = setup("alias/test").await;
+        let _ = arm(State(state.clone()), admin()).await.unwrap();
+        let (mut cut_off, _d2) = crate::state::test_support::build_node(
+            1,
+            None,
+            crate::state::test_support::default_detector(),
+            crate::handlers::unseal::UnsealState::new(2),
+            vec![2, 3],
+            Arc::new(crate::state::test_support::NoopTransport),
+            std::time::Duration::from_millis(300),
+        )
+        .await;
+        for key in [AUTO_UNSEAL_KEY, CANARY_KEY] {
+            let v = state.storage.get(key).await.unwrap();
+            cut_off.storage.put(key, v).await.unwrap();
+        }
+        cut_off.auto_unseal = state.auto_unseal.clone();
+        let Attempt::Waiting(why) = attempt(&cut_off).await else {
+            panic!("a node that cannot reach a majority must not unseal itself");
+        };
+        assert!(why.contains("caught up"), "{why}");
+        assert!(cut_off.kek.lock().await.is_none());
     }
 
     #[tokio::test]
