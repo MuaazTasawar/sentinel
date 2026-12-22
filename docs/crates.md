@@ -14,7 +14,7 @@
 | `sentinel-anomaly` | `crates/anomaly` | Access-rate detection | `AnomalyDetector::{record_access, snapshot}`, `AnomalyReport`, `SealCommand` |
 | `sentinel-node` | `crates/api` | The server binary | mTLS listener, guarded Axum router, `Policy`, replicated state machine (`statemachine`), `HttpTransport`, `NodeConfig` |
 | `sentinel-sim` | `crates/sim` | Deterministic chaos harness | `SimWorld::{propose, crash, restart, check_all, ...}`, `NetworkConditions` |
-| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki` (issue, fingerprint), `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `bench`, `verify`, `audit` (checkpoint, merge), `unseal` |
+| `sentinel-cli` | `crates/cli` | Admin and provisioning tool | `init`, `pki` (issue, fingerprint), `unseal-file`, `submit-share`, `seal`, `reset-unseal`, `rewrap`, `rotate`, `rekey`, `bench`, `verify`, `audit` (checkpoint, merge, replicas), `auto-unseal` (arm, disarm, status), `unseal` |
 
 Test counts per crate are kept in one place: [Testing, tests by crate](testing.md#tests-by-crate).
 

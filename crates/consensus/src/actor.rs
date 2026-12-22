@@ -150,9 +150,30 @@ fn serve_reads(state: &RaftState, acks: &ReadAcks, reads: &mut Vec<PendingRead>)
         .into_iter()
         .filter(|r| !r.reply.is_closed())
         .collect();
+    let index = read_index_to_apply(state);
     for read in ready {
-        let _ = read.reply.send(Ok(state.commit_index));
+        let _ = read.reply.send(Ok(index));
     }
+}
+
+/// The read index handed out: the last committed entry the state machine is
+/// given, which is the commit index less any no-ops and configuration
+/// entries at its end. Those are never delivered (see [`drain_committed`]),
+/// so a state machine that tracks what it applied would wait for them
+/// forever: right after an election the commit index is the new leader's
+/// no-op. They change nothing a read can see, so leaving them out keeps the
+/// read linearizable. Never below the snapshot, which stands for everything
+/// up to it.
+fn read_index_to_apply(state: &RaftState) -> u64 {
+    let floor = state.log.snapshot_index();
+    let mut index = state.commit_index;
+    while index > floor {
+        match state.log.get(index) {
+            Some(e) if e.is_noop() || is_config_command(&e.command) => index -= 1,
+            _ => break,
+        }
+    }
+    index
 }
 
 enum RaftMessage {
@@ -344,9 +365,11 @@ impl RaftHandle {
 
     /// The **read index** for a linearizable read (Raft §6.4): this node
     /// confirms with a majority that it is still the leader (a heartbeat
-    /// round started after this call), and returns its commit index. A read
-    /// served after this node's state machine has applied that index sees
-    /// every write that was acknowledged before the call.
+    /// round started after this call), and returns its commit index, less
+    /// any no-ops and configuration entries at its end (the state machine is
+    /// never given those, so it could not wait for them). A read served after
+    /// this node's state machine has applied that index sees every write that
+    /// was acknowledged before the call.
     ///
     /// Errors: `NotLeader` (on a follower, or if leadership is lost while
     /// waiting), `ReadTimeout` (no majority confirmed in `timeout`), `Stopped`.
@@ -2150,6 +2173,30 @@ mod tests {
                 Err(ConsensusError::NotLeader)
             ));
         }
+    }
+
+    /// Right after an election the commit index is the new leader's no-op,
+    /// which no state machine is given. The read index must be one a state
+    /// machine can reach: the last write, or 0 when there is none.
+    #[tokio::test]
+    async fn the_read_index_leaves_out_no_ops_a_state_machine_never_sees() {
+        let ids = [1, 2, 3];
+        let cluster = spawn_cluster(&ids, Duration::from_millis(20), FAST).await;
+        let leader = cluster.wait_for_leader(&ids).await;
+        let quiet = cluster.handles[&leader]
+            .read_index(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            quiet, 0,
+            "nothing written: only the leader's no-op is committed"
+        );
+        let w = cluster.propose_ok(&ids, b"w1").await;
+        let after = cluster.handles[&leader]
+            .read_index(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(after, w);
     }
 
     #[tokio::test]

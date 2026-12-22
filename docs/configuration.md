@@ -30,6 +30,10 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `allow_cn_identities` | `true` | Whether role entries may match by Common Name (`name`, `cn:name`). Off: every entry must be `uri:` or `sha256:` ([§5.8](concepts.md#58-mutual-tls-mtls)) |
 | `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |
 | `audit_anchor_interval_secs` | `60` | How often a node records its audit tip in the cluster, when its log has grown, so that entries cut off the end show up ([§5.16](concepts.md#516-audit-tip-anchoring-phase-47)). `0` turns it off (do so while nodes from before phase 47 run: they cannot decode the anchor and note each one in their audit log) |
+| `audit_replication_interval_secs` | `30` | How often a node copies the new entries of every other node's audit log into `<audit_path>.replicas/` ([§5.23](concepts.md#523-copies-of-every-nodes-audit-log-phase-55)). `0` turns it off |
+| `auto_unseal_kms_key_id` | none | The AWS KMS key (id, ARN or alias) for auto-unseal ([§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55)). Unset: this node never unseals itself. Set: it does once an admin arms it, until a cluster-wide seal or rekey disarms it |
+| `aws_region` | none | The key's region. Unset: `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the instance's region from the EC2 metadata service |
+| `kms_endpoint` | `https://kms.<region>.amazonaws.com` | Another KMS endpoint: a VPC endpoint, or `scripts/kms-standin.py` for tests. `http://` only on a loopback address |
 | `canary_file` | none | The `canary.bin` from `init`, installed into storage at startup |
 | `allow_canary_bootstrap` | `false` | **Dev only**: let the first unseal of an empty vault define the canary |
 | `allow_legacy_envelopes` | `true` | Read secrets stored before values were bound to their names ([§5.1](concepts.md#51-envelope-encryption)). Turn off once `sentinel_secret_legacy_envelope_reads_total` stays at zero; a legacy value is then refused with 500 until rewritten |

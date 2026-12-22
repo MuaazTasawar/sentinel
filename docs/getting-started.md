@@ -144,7 +144,7 @@ docker run -d --name node1 --read-only --cap-drop ALL --security-opt no-new-priv
 docker run --rm --entrypoint sentinel-cli sentinel:release --help     # the CLI is in the same image
 ```
 
-`/data` is the only place the node writes. A new named volume there belongs to user 10001; a directory of the host must be made writable for that user, and the certificate files readable. `docker stop` ends a node at once (SIGTERM, phase 53). A restarted container starts sealed, like any node.
+`/data` is the only place the node writes. A new named volume there belongs to user 10001; a directory of the host must be made writable for that user, and the certificate files readable. `docker stop` ends a node at once (SIGTERM, phase 53). A restarted container starts sealed, like any node, unless auto-unseal is configured and armed ([§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55)).
 
 ### 10.7 Check the audit log
 

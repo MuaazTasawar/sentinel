@@ -121,6 +121,12 @@ enum Commands {
     /// a file you keep elsewhere, or merge the nodes' logs into one view.
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Auto-unseal through AWS KMS: arm it for the whole cluster (on an
+    /// unsealed node configured with auto_unseal_kms_key_id), disarm it, or
+    /// see where it stands. A restarted node then unseals itself, until the
+    /// next cluster-wide seal or rekey disarms it.
+    #[command(subcommand, name = "auto-unseal")]
+    AutoUnseal(AutoUnsealCommand),
     /// Provision a new vault: generate the root key, split it into shares, and
     /// write the canary and one protected share file per holder.
     Init {
@@ -185,6 +191,12 @@ enum AuditCommand {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Show this node's copies of the other nodes' audit logs: how far each
+    /// reaches, and any problem (a copy with a problem is left as it is).
+    Replicas {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
     /// Verify every node's audit log and write all their entries as one
     /// stream in time order (JSON lines: node, index, timestamp, event, hash).
     Merge {
@@ -200,6 +212,26 @@ enum AuditCommand {
         /// Where to write the merged view (standard output if not given).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutoUnsealCommand {
+    /// Have KMS encrypt the root key and store the result in the cluster.
+    Arm {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
+    /// Remove it from the cluster: restarted nodes wait for the key holders.
+    Disarm {
+        #[command(flatten)]
+        node: NodeArgs,
+    },
+    /// Whether it is armed, whether a seal has disarmed it, and this node's
+    /// last attempt.
+    Status {
+        #[command(flatten)]
+        node: NodeArgs,
     },
 }
 
@@ -611,6 +643,95 @@ fn main() -> anyhow::Result<()> {
                 "checkpoint appended to {} (from node {from}). Its hash, worth keeping somewhere else too: {hash}",
                 out.display()
             );
+            Ok(())
+        }
+        Commands::Audit(AuditCommand::Replicas { node }) => {
+            let r = NodeClient::connect(&node)?.audit_replicas()?;
+            if r["enabled"] != serde_json::Value::Bool(true) {
+                outln!(
+                    "audit log copies are off on this node (audit_replication_interval_secs = 0)"
+                );
+                return Ok(());
+            }
+            let copies = r["copies"].as_array().cloned().unwrap_or_default();
+            if copies.is_empty() {
+                outln!("no copies yet");
+            }
+            let mut problems = 0;
+            for c in &copies {
+                let tip = c["tip"].as_str().unwrap_or("-");
+                outln!(
+                    "node {}: {} entries, tip {}{}",
+                    c["node"],
+                    c["entries"],
+                    tip,
+                    match c["archived"].as_u64() {
+                        Some(n) if n > 0 => format!(" ({n} earlier log(s) kept)"),
+                        _ => String::new(),
+                    }
+                );
+                if let Some(p) = c["problem"].as_str() {
+                    problems += 1;
+                    outln!("  PROBLEM: {p}");
+                }
+            }
+            if problems > 0 {
+                anyhow::bail!("{problems} copy(ies) have a problem");
+            }
+            Ok(())
+        }
+        Commands::AutoUnseal(cmd) => {
+            let (node, method) = match cmd {
+                AutoUnsealCommand::Arm { node } => (node, reqwest::Method::POST),
+                AutoUnsealCommand::Disarm { node } => (node, reqwest::Method::DELETE),
+                AutoUnsealCommand::Status { node } => (node, reqwest::Method::GET),
+            };
+            let get = method == reqwest::Method::GET;
+            let r = NodeClient::connect(&node)?.auto_unseal(method)?;
+            if !get {
+                outln!(
+                    "{}",
+                    if r["armed"] == serde_json::Value::Bool(true) {
+                        format!(
+                            "auto-unseal armed with KMS key {}",
+                            r["key_id"].as_str().unwrap_or("?")
+                        )
+                    } else {
+                        "auto-unseal disarmed".to_string()
+                    }
+                );
+                return Ok(());
+            }
+            outln!(
+                "node {}: configured key {}",
+                r["node"],
+                r["configured_key_id"]
+                    .as_str()
+                    .unwrap_or("(none: this node never unseals itself)")
+            );
+            match r["armed"].as_object() {
+                None => outln!("not armed"),
+                Some(a) => {
+                    outln!(
+                        "armed with KMS key {} at log index {} by {}",
+                        a["key_id"].as_str().unwrap_or("?"),
+                        a["armed_at"],
+                        a["by"].as_str().unwrap_or("?")
+                    );
+                    if a["disarmed_by_seal"] == serde_json::Value::Bool(true) {
+                        outln!(
+                            "DISARMED by the seal or rekey at log index {}: unseal with the shares, then arm it again",
+                            r["last_seal_index"]
+                        );
+                    }
+                }
+            }
+            if let Some(u) = r["unsealed_automatically"].as_str() {
+                outln!("{u}");
+            }
+            if let Some(p) = r["problem"].as_str() {
+                outln!("PROBLEM: {p}");
+            }
             Ok(())
         }
         Commands::Audit(AuditCommand::Merge {

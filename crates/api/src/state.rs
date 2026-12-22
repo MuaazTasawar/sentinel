@@ -58,6 +58,13 @@ pub struct AppState {
     /// Whether this node's audit log matches the anchor the cluster holds
     /// for it (see `audit_anchor`).
     pub audit_anchor: Arc<crate::audit_anchor::AnchorStatus>,
+    /// This node's copies of the other nodes' audit logs (see `audit_replica`).
+    pub audit_replicas: Arc<crate::audit_replica::AuditReplicas>,
+    /// How this node asks a peer for part of its audit log.
+    pub audit_fetcher: Arc<dyn crate::audit_replica::AuditFetcher>,
+    /// Auto-unseal through a KMS, if this node is configured for it (see
+    /// `auto_unseal`).
+    pub auto_unseal: Arc<crate::auto_unseal::AutoUnseal>,
     /// The certificate revocation list in force, if `crl_path` is set (see
     /// `revocation`).
     pub revocations: Arc<crate::revocation::Revocations>,
@@ -227,6 +234,9 @@ pub mod test_support {
             peers: Arc::new(crate::transport::NoForwarder),
             leader_forwarder: Arc::new(crate::transport::NoForwarder),
             audit_anchor: Default::default(),
+            audit_replicas: Default::default(),
+            audit_fetcher: Arc::new(crate::transport::NoForwarder),
+            auto_unseal: Default::default(),
             revocations: Default::default(),
             allow_canary_bootstrap: true,
             allow_legacy_envelopes: true,

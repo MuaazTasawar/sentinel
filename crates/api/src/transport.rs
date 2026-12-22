@@ -123,6 +123,19 @@ impl crate::forward::LeaderForwarder for NoForwarder {
 }
 
 #[cfg(test)]
+#[async_trait::async_trait]
+impl crate::audit_replica::AuditFetcher for NoForwarder {
+    async fn fetch_audit(
+        &self,
+        peer: u64,
+        _from: u64,
+        _max: u64,
+    ) -> Result<crate::audit_replica::AuditPage, String> {
+        Err(format!("no transport to node {peer}"))
+    }
+}
+
+#[cfg(test)]
 impl PeerDirectory for NoForwarder {
     fn set_peer_addr(&self, _id: u64, _url: &str) {}
     fn peer_addr(&self, _id: u64) -> Option<String> {
@@ -173,6 +186,31 @@ impl SealForwarder for HttpTransport {
 impl<T: SealForwarder + ?Sized> SealForwarder for Arc<T> {
     async fn forward_seal(&self, reason: &str) -> usize {
         (**self).forward_seal(reason).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::audit_replica::AuditFetcher for HttpTransport {
+    async fn fetch_audit(
+        &self,
+        peer: u64,
+        from: u64,
+        max: u64,
+    ) -> Result<crate::audit_replica::AuditPage, String> {
+        let base = self
+            .base_url(peer)
+            .map_err(|_| format!("no address known for node {peer}"))?;
+        let resp = self
+            .client
+            .get(format!("{base}/raft/audit-log?from={from}&max={max}"))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("node {peer} answered {}", resp.status()));
+        }
+        resp.json().await.map_err(|e| e.to_string())
     }
 }
 

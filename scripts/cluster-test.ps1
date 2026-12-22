@@ -14,11 +14,16 @@
              once) while the node keeps serving; `sentinel-cli audit checkpoint` twice, every log checked against
              the checkpoints, `audit merge` of all three, and a cut log, a swapped log and an edited checkpoint
              file refused
+    replicas every node keeps a copy of the others' audit logs; a copy matches the log line for line; a node whose
+             log is lost starts on a copy; a log cut back is reported by the nodes holding copies, which keep theirs
     restart  kill -9 a follower, write past a snapshot while it is down, restart it: caught up by snapshot
     pause    suspend an unsealed follower, seal the whole cluster, trim the log past the seal, resume it:
              it must seal itself from the snapshot
     chaos    timed run of writes with random kills and pauses, then a cold restart of all three nodes and a
              check that every acknowledged write is on every node
+    autounseal  arms auto-unseal through scripts/kms-standin.py (needs Python); a killed node, a node using
+             instance-metadata credentials and a cold restart of all three unseal themselves; a cluster seal
+             disarms it; KMS down leaves a node sealed until it is back; disarm. Runs last and disarms at its end
     all      all of the above in this order (default)
     members  not part of 'all': starts a fourth node with join = true, adds it with `sentinel-cli members add`
              (the leader catches it up by snapshot first), checks it serves every value, then removes the leader
@@ -35,7 +40,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'outside', 'restart', 'pause', 'chaos', 'all', 'bench', 'members')]
+    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -380,10 +385,21 @@ function Initialize-Environment {
             ('snapshot_threshold = {0}' -f $script:SnapshotThreshold),
             'anomaly_min_burst = 100000',
             'audit_anchor_interval_secs = 2',
+            'audit_replication_interval_secs = 2',
+            "auto_unseal_kms_key_id = 'alias/sentinel-test'",
+            "aws_region = 'eu-west-1'",
+            ("kms_endpoint = 'http://127.0.0.1:{0}'" -f $script:KmsPort),
             ('join = {0}' -f $(if ($i -gt $script:N) { 'true' } else { 'false' }))
         ) -join "`n"
         Write-Utf8NoBom (P $dir '.env.toml') ($toml + "`n")
+        # Node 3 takes AWS credentials from the (stand-in) instance metadata service, the others from the environment.
+        $envs = @{ 'AWS_ACCESS_KEY_ID' = 'AKIDSTANDIN'; 'AWS_SECRET_ACCESS_KEY' = 'standin-secret'; 'AWS_SESSION_TOKEN' = '' }
+        if ($i -eq 3) {
+            $envs = @{ 'AWS_ACCESS_KEY_ID' = ''; 'AWS_SECRET_ACCESS_KEY' = ''; 'AWS_SESSION_TOKEN' = ''
+                'AWS_EC2_METADATA_SERVICE_ENDPOINT' = ('http://127.0.0.1:{0}' -f $script:KmsPort) }
+        }
         $script:Nodes[$i] = @{
+            Env = $envs
             Index = $i; Port = ($BasePort + $i - 1); Dir = $dir; Proc = $null; Paused = $false; Starts = 0
             Audit = ((P $dir 'data') + '.audit.jsonl')
         }
@@ -408,7 +424,14 @@ function Start-Node([int]$i) {
         PassThru               = $true
     }
     if ($script:IsWin) { $sp['WindowStyle'] = 'Hidden' }
-    $n.Proc = Start-Process @sp
+    # A child inherits the environment at the moment it starts: set this node's variables just for that moment.
+    $saved = @{}
+    foreach ($k in $n.Env.Keys) {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k)
+        [Environment]::SetEnvironmentVariable($k, $(if ($n.Env[$k] -eq '') { $null } else { $n.Env[$k] }))
+    }
+    try { $n.Proc = Start-Process @sp }
+    finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
     $n.Paused = $false
 }
 
@@ -1351,6 +1374,226 @@ function Scenario-Outside {
     Check 'a checkpoint file with a line taken out is refused' (($r3.Code -eq 0) -and ($ve.Code -ne 0) -and ($ve.Out + $ve.Err -match 'line 2')) ($ve.Out + $ve.Err).Trim()
 }
 
+# ---------------------------------------------------------------- phase 55
+function Get-Json([int]$i, [string]$Path) {
+    $r = Invoke-Sentinel $i 'GET' $Path 'alice-admin' $null 'application/json' 5000
+    if ($r.Status -ne 200) { return $null }
+    return ($r.Body | ConvertFrom-Json)
+}
+
+function Invoke-NodeCli([int]$Node, [string[]]$Words) {
+    $a = $Words + @('--node', ('https://127.0.0.1:{0}' -f $script:Nodes[$Node].Port), '--cert', (P $script:PkiDir 'alice-admin.crt'),
+        '--key', (P $script:PkiDir 'alice-admin.key'), '--ca', (P $script:PkiDir 'ca.crt'))
+    $r = Invoke-Native $script:Cli $a $null $script:Run 60
+    Log ('sentinel-cli {0} against node {1}: exit {2}: {3}' -f ($Words -join ' '), $Node, $r.Code, (($r.Out + ' ' + $r.Err).Trim()))
+    return $r
+}
+
+function Get-CopyLength([int]$Holder, [int]$Of) {
+    $j = Get-Json $Holder '/sys/audit-replicas'
+    if ($null -eq $j) { return -1 }
+    $c = @($j.copies) | Where-Object { $_.node -eq $Of }
+    if ($null -eq $c) { return 0 }
+    return [int64]$c.entries
+}
+
+# The lines of a file a node may have open (Windows refuses ReadAllLines on it then).
+function Read-SharedLines([string]$Path) {
+    return @((Read-SharedText $Path) -split "`n" | Where-Object { $_.Trim() -ne '' } | ForEach-Object { $_.TrimEnd("`r") })
+}
+
+function Scenario-Replicas {
+    Section 'replicas: every node keeps a copy of every other node''s audit log; a lost log comes back from a copy'
+    Ensure-ClusterReady
+    foreach ($k in 1..5) { [void](Put-SecretRetry ('replica-' + $k) ('v' + $k)) }
+    $all = Wait-Until {
+        foreach ($h in 1..3) { foreach ($o in 1..3) { if (($h -ne $o) -and ((Get-CopyLength $h $o) -lt 3)) { return $false } } }
+        return $true
+    } 30
+    Check 'within seconds every node holds a copy of both other nodes'' audit logs' $all
+    $ok = $true; $detail = ''
+    foreach ($h in 1..3) {
+        $r = Invoke-NodeCli $h @('audit', 'replicas')
+        if (($r.Code -ne 0) -or (@([regex]::Matches($r.Out, 'node \d: \d+ entries')).Count -ne 2)) { $ok = $false; $detail += (' node {0}: {1}' -f $h, $r.Out.Trim()) }
+    }
+    Check 'sentinel-cli audit replicas lists two copies on every node, with no problem' $ok $detail.Trim()
+
+    # A copy is the peer's own log as far as it reaches: same entries, and it verifies like one.
+    $leader = Find-Leader
+    $f = Pick-Follower $leader
+    $o = Pick-Follower $f; if ($o -eq $f) { $o = $leader }
+    if ($o -eq $f) { $o = $leader }
+    $copy = P ($script:Nodes[$o].Audit + '.replicas') ('node-{0}.jsonl' -f $f)
+    $copyLines = @(Read-SharedLines ($copy))
+    $ownLines = @(Read-SharedLines ($script:Nodes[$f].Audit))
+    $prefix = ($copyLines.Count -le $ownLines.Count)
+    for ($k = 0; $prefix -and ($k -lt $copyLines.Count); $k++) { if ($copyLines[$k] -ne $ownLines[$k]) { $prefix = $false } }
+    $v = Invoke-Native $script:Cli @('verify', $copy)
+    Check ('node {0}''s copy of node {1}''s log is that log, line for line ({2} of {3} lines), and verifies' -f $o, $f, $copyLines.Count, $ownLines.Count) ($prefix -and ($v.Code -eq 0)) $v.Out.Trim()
+
+    # Node f loses its audit log; it is put back from node o's copy. Stopped once the copy has caught up with it,
+    # so the copy holds everything the cluster anchored.
+    $caught = Wait-Until { (Get-CopyLength $o $f) -eq @(Read-SharedLines ($script:Nodes[$f].Audit)).Count } 20
+    Stop-NodeHard $f
+    $copyLen = Get-CopyLength $o $f
+    $anchor = @((Get-Json $o '/sys/audit-anchors').anchors) | Where-Object { $_.node -eq $f }
+    Move-Item -Force $script:Nodes[$f].Audit ($script:Nodes[$f].Audit + '.lost')
+    Copy-Item -LiteralPath $copy -Destination $script:Nodes[$f].Audit
+    Start-Node $f
+    [void](Wait-Until { $null -ne (Get-NodeStatus $f) } 30)
+    [void](Unseal-Node $f)
+    $script:Mismatch = 'not read'
+    $agree = Wait-Until { $j = Get-Json $f '/sys/audit-anchors'; if ($null -eq $j) { return $false }; $script:Mismatch = $j.mismatch; return $null -eq $j.mismatch } 15
+    $chain = Test-AuditChain $f
+    Check ('node {0} starts on its log put back from node {1}''s copy ({2} entries; the cluster had anchored {3}); it verifies and matches its anchor' -f $f, $o, $copyLen, $anchor.length) ($caught -and $chain.Ok -and $agree -and ($copyLen -ge [int64]$anchor.length)) ('mismatch: {0}' -f $script:Mismatch)
+    Ensure-ClusterReady
+
+    # A node whose log is cut back: the copies on the other nodes report it and keep what they had.
+    $victim = Pick-Follower (Find-Leader)
+    $holder = Pick-Follower $victim; if ($holder -eq $victim) { $holder = Find-Leader }
+    [void](Wait-Until { (Get-CopyLength $holder $victim) -ge 4 } 20)
+    $held = Get-CopyLength $holder $victim
+    $af = $script:Nodes[$victim].Audit
+    Stop-NodeHard $victim
+    Copy-Item -LiteralPath $af -Destination ($af + '.full')
+    $lines = @(Read-SharedLines ($af))
+    Write-Utf8NoBom $af ((($lines | Select-Object -First 2) -join "`n") + "`n")
+    Start-Node $victim
+    [void](Wait-Until { $null -ne (Get-NodeStatus $victim) } 30)
+    $script:CopyProblem = ''
+    $seen = Wait-Until {
+        $j = Get-Json $holder '/sys/audit-replicas'
+        if ($null -eq $j) { return $false }
+        $c = @($j.copies) | Where-Object { $_.node -eq $victim }
+        if ($null -eq $c -or $null -eq $c.problem) { return $false }
+        $script:CopyProblem = [string]$c.problem
+        return $true
+    } 30
+    $r = Invoke-NodeCli $holder @('audit', 'replicas')
+    $kept = Get-CopyLength $holder $victim
+    $metric = Get-Metric $holder 'sentinel_audit_replica_problems'
+    Check ('node {0} reports that node {1}''s log was cut, keeps its copy ({2} entries), and says so in the CLI and the metric' -f $holder, $victim, $kept) ($seen -and ($kept -ge $held) -and ($r.Code -ne 0) -and ($r.Out -match 'PROBLEM') -and ($metric -ge 1)) $script:CopyProblem
+    $audited = (Read-SharedText $script:Nodes[$holder].Audit) -match ('audit log copy of node {0}' -f $victim)
+    Check 'and records it in its own audit log' $audited
+    # Put the full log back: the copies are in order again.
+    Stop-NodeHard $victim
+    Copy-Item -Force -LiteralPath ($af + '.full') -Destination $af
+    Ensure-ClusterReady
+    $clear = Wait-Until { ((Get-Metric $holder 'sentinel_audit_replica_problems') -eq 0) } 30
+    Check 'with the full log back, the problem clears' $clear
+}
+
+function Start-KmsStandin {
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -eq $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
+    if ($null -eq $py) { throw 'python is needed for the KMS stand-in (scripts/kms-standin.py)' }
+    $script:KmsStarts = $script:KmsStarts + 1
+    $sp = @{
+        FilePath               = $py.Source
+        ArgumentList           = @((Quote-Arg (Join-Path $PSScriptRoot 'kms-standin.py')), '--port', [string]$script:KmsPort, '--region', 'eu-west-1',
+            '--key', 'alias/sentinel-test', '--access-key-id', 'AKIDSTANDIN', '--secret-access-key', 'standin-secret',
+            '--state', (Quote-Arg (P $script:Run 'kms-standin.state')))
+        RedirectStandardOutput = (P $script:Run ('kms-standin-{0}.log' -f $script:KmsStarts))
+        RedirectStandardError  = (P $script:Run ('kms-standin-err-{0}.log' -f $script:KmsStarts))
+        PassThru               = $true
+    }
+    if ($script:IsWin) { $sp['WindowStyle'] = 'Hidden' }
+    $script:Kms = Start-Process @sp
+    $up = Wait-Until {
+        try { $null = Invoke-RestMethod -Uri ('http://127.0.0.1:{0}/_stats' -f $script:KmsPort) -TimeoutSec 2; return $true } catch { return $false }
+    } 15
+    if (-not $up) { throw 'the KMS stand-in did not start; see kms-standin-err-*.log' }
+}
+
+function Stop-KmsStandin {
+    if (($null -ne $script:Kms) -and (-not $script:Kms.HasExited)) { Stop-Process -Id $script:Kms.Id -Force; [void]$script:Kms.WaitForExit(10000) }
+}
+
+function Get-KmsStats { return (Invoke-RestMethod -Uri ('http://127.0.0.1:{0}/_stats' -f $script:KmsPort) -TimeoutSec 3) }
+
+function Test-UnsealedOnItsOwn([int]$i, [int]$TimeoutSec = 30) {
+    return (Wait-Until { (Get-Sealed $i) -eq 0 } $TimeoutSec)
+}
+
+function Scenario-AutoUnseal {
+    Section 'autounseal: arm auto-unseal through a KMS stand-in; restarted nodes unseal themselves until a seal disarms it'
+    Ensure-ClusterReady
+    Start-KmsStandin
+    try {
+        $r = Invoke-NodeCli 1 @('auto-unseal', 'status')
+        Check 'before arming: configured with the key, not armed' (($r.Code -eq 0) -and ($r.Out -match 'configured key alias/sentinel-test') -and ($r.Out -match 'not armed')) $r.Out.Trim()
+        $r = Invoke-NodeCli 1 @('auto-unseal', 'arm')
+        $armedEverywhere = Wait-Until { foreach ($i in 1..3) { if ((Read-SharedText $script:Nodes[$i].Audit) -notmatch 'auto-unseal ARMED by alice-admin') { return $false } }; return $true } 15
+        Check 'sentinel-cli auto-unseal arm arms it, and every node records it' (($r.Code -eq 0) -and ($r.Out -match 'armed with KMS key alias/sentinel-test') -and $armedEverywhere) $r.Out.Trim()
+
+        # A follower killed and started again comes back unsealed, with no share submitted.
+        $f = Pick-Follower (Find-Leader)
+        if ($f -eq 3) { $f = Pick-Follower 3 }
+        $before = (Get-KmsStats).decrypt
+        Stop-NodeHard $f
+        Start-Node $f
+        $own = Test-UnsealedOnItsOwn $f
+        $auto = Get-Metric $f 'sentinel_auto_unseals_total'
+        Check ("node $f, killed and restarted, unseals itself through KMS (no shares submitted)") ($own -and ($auto -eq 1) -and ((Get-KmsStats).decrypt -gt $before)) ('sealed: {0}, auto unseals: {1}' -f (Get-Sealed $f), $auto)
+        Check 'and records it in its audit log' ((Read-SharedText $script:Nodes[$f].Audit) -match 'vault UNSEALED automatically through KMS key alias/sentinel-test')
+        $t = Get-KeyList $f
+        Check "it serves secrets right away" ($null -ne $t)
+
+        # Node 3 has no keys in its environment: it takes the instance role's credentials from the metadata service.
+        $imdsBefore = (Get-KmsStats).imds
+        Stop-NodeHard 3
+        Start-Node 3
+        $own3 = Test-UnsealedOnItsOwn 3
+        Check 'node 3, with credentials from the (stand-in) instance metadata service, unseals itself too' ($own3 -and ((Get-KmsStats).imds -gt $imdsBefore)) ('sealed: {0}' -f (Get-Sealed 3))
+
+        # All three at once: a cold restart needs nobody.
+        foreach ($i in 1..3) { Stop-NodeHard $i }
+        foreach ($i in 1..3) { Start-Node $i }
+        $allOwn = Wait-Until { foreach ($i in 1..3) { if ((Get-Sealed $i) -ne 0) { return $false } }; return ((Find-Leader) -ne 0) } 45
+        Check 'after a cold restart of all three nodes, every node unseals itself and a leader is elected' $allOwn
+        Check 'and every node still holds the secrets' ((Test-NodeHasKeys 1 @{} @() 20) -and ($null -ne (Get-KeyList 2)))
+
+        # A cluster-wide seal disarms it: a restart after it waits for the key holders.
+        $leader = Find-Leader
+        $s = Invoke-Sentinel $leader 'POST' '/raft/seal-request' 'node1' '{"reason":"cluster-test: seal disarms auto-unseal"}' 'application/json' 6000
+        $sealed = Wait-Until { foreach ($i in 1..3) { if ((Get-Sealed $i) -ne 1) { return $false } }; return $true } 20
+        $f = Pick-Follower $leader
+        Stop-NodeHard $f
+        Start-Node $f
+        [void](Wait-Until { $null -ne (Get-NodeStatus $f) } 30)
+        Start-Sleep -Seconds 12
+        $r = Invoke-NodeCli $f @('auto-unseal', 'status')
+        Check "after a cluster-wide seal, node $f restarted stays sealed: the seal disarmed auto-unseal" ($sealed -and ((Get-Sealed $f) -eq 1) -and ($r.Out -match 'DISARMED by the seal')) ('seal http {0}; {1}' -f $s.Status, $r.Out.Trim())
+        Ensure-ClusterReady
+        $r = Invoke-NodeCli 1 @('auto-unseal', 'arm')
+        Stop-NodeHard $f
+        Start-Node $f
+        Check "unsealed with the shares and armed again, node $f restarted unseals itself again" (($r.Code -eq 0) -and (Test-UnsealedOnItsOwn $f))
+
+        # KMS down: the node stays sealed, says why, and unseals once KMS is back.
+        Stop-KmsStandin
+        Stop-NodeHard $f
+        Start-Node $f
+        $problem = Wait-Until { (Get-Metric $f 'sentinel_auto_unseal_problem') -eq 1 } 30
+        Check "with KMS down, node $f stays sealed and reports the problem" ($problem -and ((Get-Sealed $f) -eq 1) -and ((Read-SharedText $script:Nodes[$f].Audit) -match 'auto-unseal FAILED'))
+        Start-KmsStandin
+        $back = Test-UnsealedOnItsOwn $f 40
+        Check 'once KMS is back, it unseals itself on its next try' ($back -and ((Get-Metric $f 'sentinel_auto_unseal_problem') -eq 0))
+
+        # Disarmed: restarts wait for the key holders again.
+        $r = Invoke-NodeCli 1 @('auto-unseal', 'disarm')
+        Stop-NodeHard $f
+        Start-Node $f
+        [void](Wait-Until { $null -ne (Get-NodeStatus $f) } 30)
+        Start-Sleep -Seconds 12
+        Check "sentinel-cli auto-unseal disarm: node $f restarted stays sealed" (($r.Code -eq 0) -and ($r.Out -match 'disarmed') -and ((Get-Sealed $f) -eq 1))
+        Check 'the stand-in refused nothing the nodes sent (every signature checked by its own implementation)' ((Get-KmsStats).refused -eq 0) ('refused: {0}' -f (Get-KmsStats).refused)
+        Ensure-ClusterReady
+    } finally {
+        Stop-KmsStandin
+    }
+}
+
 function Scenario-Members {
     Section 'members: add a fourth node while the cluster runs, then remove the leader'
     Ensure-ClusterReady
@@ -1432,6 +1675,9 @@ if (($NodeCount -ne 3) -and ($Scenario -ne 'bench')) { throw '-NodeCount 1 is on
 $script:N = $NodeCount
 # Nodes with a config: the members scenario prepares a fourth one that starts with join = true.
 $script:AllN = $NodeCount
+$script:KmsPort = $BasePort + 50
+$script:KmsStarts = 0
+$script:Kms = $null
 if ($Scenario -eq 'members') { $script:AllN = 4 }
 # The other scenarios want snapshots to happen constantly; a benchmark wants the default behaviour of a real node.
 $script:SnapshotThreshold = 10
@@ -1466,12 +1712,14 @@ try {
     catch { Log ('could not change the console input encoding (' + $_.Exception.Message + ')') }
     Remove-Item Env:RUST_LOG -ErrorAction SilentlyContinue
     $plan = @($Scenario)
-    if ($Scenario -eq 'all') { $plan = @('smoke', 'outside', 'restart', 'pause', 'chaos') }
+    if ($Scenario -eq 'all') { $plan = @('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal') }
     foreach ($s in $plan) {
         try {
             switch ($s) {
                 'smoke'   { Scenario-Smoke }
                 'outside' { Scenario-Outside }
+                'replicas' { Scenario-Replicas }
+                'autounseal' { Scenario-AutoUnseal }
                 'restart' { Scenario-Restart }
                 'pause'   { Scenario-Pause }
                 'chaos'   { Scenario-Chaos }

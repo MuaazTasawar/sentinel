@@ -57,6 +57,17 @@ pub fn build_router(state: AppState) -> Router {
             get(members::list_members).post(members::change_members),
         )
         .route("/sys/audit-anchors", get(crate::audit_anchor::list_anchors))
+        .route(
+            "/sys/audit-replicas",
+            get(crate::audit_replica::list_replicas),
+        )
+        // Auto-unseal through a KMS: arm it, disarm it, or see where it stands.
+        .route(
+            "/sys/auto-unseal",
+            get(crate::auto_unseal::status)
+                .post(crate::auto_unseal::arm)
+                .delete(crate::auto_unseal::disarm),
+        )
         // The cluster's certificate revocation list: push one, or see both lists.
         .route(
             "/sys/crl",
@@ -91,6 +102,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/raft/forward/read-index",
             post(crate::forward::forwarded_read_index),
+        )
+        .route(
+            "/raft/audit-log",
+            get(crate::audit_replica::serve_audit_log),
         )
         .route_layer(from_fn_with_state(state.clone(), require_cluster_rpc));
 
@@ -294,6 +309,11 @@ mod tests {
             (Method::POST, "/raft/seal-request"),
             (Method::POST, "/raft/forward/propose"),
             (Method::POST, "/raft/forward/read-index"),
+            (Method::GET, "/raft/audit-log"),
+            (Method::GET, "/sys/audit-replicas"),
+            (Method::GET, "/sys/auto-unseal"),
+            (Method::POST, "/sys/auto-unseal"),
+            (Method::DELETE, "/sys/auto-unseal"),
         ] {
             assert_eq!(
                 call(&state, Some("watcher"), method.clone(), path, "{}").await,

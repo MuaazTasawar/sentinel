@@ -45,6 +45,8 @@ pub struct Metrics {
     /// Connections and requests refused because the client certificate is
     /// revoked (by `revoked_serials` or by the CRL).
     pub revoked_refusals: AtomicU64,
+    /// Times this node unsealed itself through KMS (auto-unseal).
+    pub auto_unseals: AtomicU64,
 }
 
 impl Metrics {
