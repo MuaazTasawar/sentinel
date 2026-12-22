@@ -7,5 +7,5 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-sentinel-codec = { version = "0.1.0", path = "../codec" }
+sentinel-codec = { version = "0.2.0", path = "../codec" }
 serde = { version = "1.0.229", features = ["derive"] }

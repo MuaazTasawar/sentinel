@@ -268,3 +268,23 @@ After both fixes, `autounseal` (14 of 14), `replicas` (7 of 7) and `smoke` passe
 **With real processes** (`cluster-test.ps1`, scenarios `replicas` and `autounseal`, both part of `all`). `replicas`, 7 of 7: within seconds every node holds copies of both others' logs and `audit replicas` lists them; a copy is its node's log line for line and verifies; a node whose log was removed starts on a copy from another node, which verifies and matches its anchor; a log cut back to 2 lines is reported by the node holding its copy (CLI exits non-zero, gauge 1, its own audit log), the copy keeps its 5 entries, and the problem clears when the full log is back. A first run failed on the harness itself: Windows refused `ReadAllLines` on a log a node had open, so it reads with shared access now. `autounseal`, 14 of 14, against `scripts/kms-standin.py` (Python, standard library only; its own SigV4 check, KMS errors, IMDSv2): arming through the CLI reaches every node's audit log; a killed node starts and unseals itself with no shares; node 3, whose credentials come from the stand-in metadata service, does too; after a cold restart of all three, every node unseals itself and elects a leader with the secrets intact; a cluster-wide seal disarms it (a node restarted after it stays sealed and says so) until it is unsealed with shares and armed again; with KMS stopped a restarted node stays sealed, reports the problem and audits it, then unseals itself within one try of KMS coming back; disarmed, a restarted node stays sealed; the stand-in refused none of the 3 nodes' requests.
 
 **Not verified:** real AWS KMS, a real EC2 metadata service and IAM role, KMS over a real network (phase 56, on three EC2 instances); copies across machines and disks; the copy of a node that is unreachable for long (it only catches up later, and nothing reports it as late).
+
+### 11.11 Three hosts on AWS, and real KMS (phase 56)
+
+**Status: written, not yet run.** `deploy/aws/` and `scripts/aws-cluster-test.sh` ([§10.10](getting-started.md#1010-three-nodes-on-aws-with-auto-unseal-through-kms)) put three nodes on three EC2 instances in three availability zones, running the signed v0.2.0 release, with auto-unseal through a real KMS key and instance-role credentials. The results will be recorded here after the first run. Until then, everything in [§11.3](#113-what-has-not-been-executed) about several hosts, and in §11.10 about real KMS, still stands.
+
+What `run` checks, in this order:
+
+- **release**: every node runs v0.2.0, and the archive each installed is the one whose provenance `gh attestation verify` accepted on the operator's machine.
+- **smoke**: the nodes start sealed; two of three shares unseal them; one leader; 20 writes reach all three zones.
+- **replicas**: every node holds copies of the other two nodes' audit logs, and none reports a problem.
+- **kms**: arming encrypts and decrypts the root key with KMS through the instance role; a follower killed with SIGKILL, and restarted by systemd, unseals itself and audits it.
+- **reboot**: all three instances rebooted at once come back unsealed, with a leader and every secret, and nobody submits a share.
+- **seal**: a cluster-wide seal disarms it; a node restarted afterwards stays sealed until the shares are used and it is armed again.
+- **disabled**: with the key disabled (`aws kms disable-key`), a restarted node stays sealed, reports the problem and audits it; with the key enabled again, it unseals itself.
+- **cutoff**: a node firewalled off from both others and restarted stays sealed and reports no problem, because it cannot confirm it has caught up; reconnected, it unseals itself. This is the case CI caught in phase 55.
+- **lostlog**: a node's audit log is replaced with another node's copy of it, fetched from another host; the node starts, and its log matches the tip the cluster anchored for it.
+- **partition**: the leader is firewalled off; the other two elect a leader and take writes; reconnected, the old leader has every write.
+- **bench**: `sentinel-cli bench` on node 1 against the leader, across zones (numbers in `target/aws-cluster-test/bench.json`).
+
+At the end, every node's audit chain verifies, no node panicked, and every log is checked against the checkpoints taken during the run with `audit merge`.

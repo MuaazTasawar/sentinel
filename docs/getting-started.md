@@ -16,21 +16,21 @@ Each [release](https://github.com/MuaazTasawar/sentinel/releases) carries `senti
 
 ```bash
 # Linux / macOS (any directory)
-gh release download v0.1.0 -R MuaazTasawar/sentinel     # or download from the release page
+gh release download v0.2.0 -R MuaazTasawar/sentinel     # or download from the release page
 sha256sum -c SHA256SUMS.txt --ignore-missing             # macOS: shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf sentinel-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf sentinel-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ```powershell
 # Windows
-gh release download v0.1.0 -R MuaazTasawar/sentinel -p "*windows*" -p SHA256SUMS.txt
-Get-FileHash .\sentinel-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
-Expand-Archive .\sentinel-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+gh release download v0.2.0 -R MuaazTasawar/sentinel -p "*windows*" -p SHA256SUMS.txt
+Get-FileHash .\sentinel-v0.2.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
+Expand-Archive .\sentinel-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .
 ```
 
 Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux both need nothing beyond glibc; release archives built before phase 43 still need `libpcsclite1` for `sentinel-cli`.
 
-**Check who built it.** Releases after v0.1.0 are signed (phase 53): every archive, and `SHA256SUMS.txt`, has a provenance attestation that says which workflow built it, in which repository, from which tag. The checksums alone only show that a download is intact: whoever could replace an archive on the release page could replace the checksums too. With the [GitHub CLI](https://cli.github.com):
+**Check who built it.** Releases after v0.2.0 are signed (phase 53): every archive, and `SHA256SUMS.txt`, has a provenance attestation that says which workflow built it, in which repository, from which tag. The checksums alone only show that a download is intact: whoever could replace an archive on the release page could replace the checksums too. With the [GitHub CLI](https://cli.github.com):
 
 ```bash
 TAG=v0.2.0        # the release you downloaded
@@ -38,9 +38,9 @@ gh attestation verify sentinel-$TAG-x86_64-unknown-linux-gnu.tar.gz --repo Muaaz
   --source-ref refs/tags/$TAG --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
 ```
 
-It must exit with 0. Add `--bundle sentinel-$TAG.sigstore.jsonl` (a file of the release) to use that copy of the signature instead of asking GitHub for it. v0.1.0 has checksums only, so this command fails for it.
+It must exit with 0. Add `--bundle sentinel-$TAG.sigstore.jsonl` (a file of the release) to use that copy of the signature instead of asking GitHub for it. v0.2.0 has checksums only, so this command fails for it.
 
-What has been checked for v0.1.0 (phase 39): the checksums of all three archives; the Windows binaries pass every real-process cluster scenario in `scripts/cluster-test.ps1` (44 of 44 checks, including 60 s of kills and pauses, a cold restart and 1,480 acknowledged writes found on all three nodes) (run with `-BinDir` pointing at the extracted release); on Ubuntu 24.04 (WSL) `sentinel-node` loads with no missing libraries and `sentinel-cli` refuses to start without `libpcsclite1`, as documented. The macOS archive has not been run.
+What has been checked for v0.2.0 (phase 39): the checksums of all three archives; the Windows binaries pass every real-process cluster scenario in `scripts/cluster-test.ps1` (44 of 44 checks, including 60 s of kills and pauses, a cold restart and 1,480 acknowledged writes found on all three nodes) (run with `-BinDir` pointing at the extracted release); on Ubuntu 24.04 (WSL) `sentinel-node` loads with no missing libraries and `sentinel-cli` refuses to start without `libpcsclite1`, as documented. The macOS archive has not been run.
 
 ### 10.2 Build and test
 
@@ -128,7 +128,7 @@ Unseal the new node too. The other nodes learn its address from the cluster conf
 
 **Or in containers:** `deploy/docker/` holds a Dockerfile for the node and the CLI and a Compose file for three nodes on one Docker network. `scripts/docker-cluster-test.sh --keep` builds the image, provisions a vault inside Docker, starts and unseals the nodes, runs the fault scenarios ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)) and leaves the cluster running (`docker compose -f deploy/docker/compose.yml down -v` removes it). That image (`--target harness`) includes a shell, `tc` and `iptables` for those tests; it is not meant for production.
 
-**The production image** is the Dockerfile's default stage: the two binaries on a distroless base, with no shell or package manager, running as user 10001. From the first release after v0.1.0 on, it is published for linux/amd64 as `ghcr.io/muaaztasawar/sentinel:<version>` (no `latest`), signed like the archives; until then, or to build your own:
+**The production image** is the Dockerfile's default stage: the two binaries on a distroless base, with no shell or package manager, running as user 10001. From the first release after v0.2.0 on, it is published for linux/amd64 as `ghcr.io/muaaztasawar/sentinel:<version>` (no `latest`), signed like the archives; until then, or to build your own:
 
 ```bash
 docker build -f deploy/docker/Dockerfile -t sentinel:release .
@@ -205,3 +205,22 @@ scrape_configs:
 Notes: every request needs a client certificate, so a plain HTTP probe (such as a Kubernetes `httpGet`) cannot call these routes; use a probe that can present a certificate. `/readyz` says whether *this node* should receive traffic (unsealed, audit log writable, Raft responding); it does not prove that the cluster has a leader. Useful alerts: `sentinel_sealed == 1`, `sentinel_audit_healthy == 0`, `sentinel_raft_responsive == 0`, an increase in `sentinel_auto_seals_total` or `sentinel_unseal_failures_total`, any increase in `sentinel_secret_legacy_envelope_reads_total` after legacy values were thought gone, a rapid increase in `sentinel_authz_denials_total`, any increase in `sentinel_revoked_refusals_total` (a revoked certificate is still in use), and `sentinel_crl_problem == 1` (a new revocation list was refused, or the one in force needs renewing).
 
 Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log index the Raft log is trimmed to, 0 = never) and the counters `sentinel_raft_snapshots_taken_total`, `sentinel_raft_snapshots_installed_total` and `sentinel_raft_snapshots_sent_total`.
+
+### 10.10 Three nodes on AWS, with auto-unseal through KMS
+
+`deploy/aws/` is Terraform for a test cluster: three EC2 instances (Ubuntu 24.04, x86-64), one per availability zone, in their own VPC; a KMS key; and an IAM role that lets the instances call `kms:Encrypt` and `kms:Decrypt` on that key only, and only with Sentinel's encryption context. The instances get credentials from that role through the metadata service, IMDSv2 only, so no AWS key is stored on them. Only one address, yours, can reach their API and SSH. On first boot each instance downloads the release named by `release_tag`, checks it against `SHA256SUMS.txt`, and installs it with a systemd unit. `scripts/aws-cluster-test.sh` does the rest from your machine:
+
+```bash
+cargo build -p sentinel-cli                 # the CLI the harness uses here, from the same commit as the release
+scripts/aws-cluster-test.sh up              # terraform apply: shows the plan and asks before creating anything
+scripts/aws-cluster-test.sh setup           # certificates (naming each node's addresses), vault, configuration; starts the nodes
+scripts/aws-cluster-test.sh run             # the scenarios of testing.md 11.11
+scripts/aws-cluster-test.sh logs            # every node's journal and audit log, into target/aws-cluster-test/logs
+scripts/aws-cluster-test.sh down            # terraform destroy
+```
+
+It needs Terraform, the AWS CLI with credentials for the account, `ssh`, Python and `gh`. The SSH key, the PKI and the unseal shares stay in `target/aws-cluster-test/` on your machine. The shares are in plain format, so this setup is for tests only. Admin commands run from your machine over the nodes' public addresses; reads and writes of secrets run on node 1 with the application certificates, as they would on an application host.
+
+**What it costs.** Three `t3.small` instances, their disks and their public IPv4 addresses, about $0.09 an hour together in eu-north-1; the KMS key, $1 a month, prorated (after `down` it is scheduled for deletion in 7 days and costs nothing more); no NAT gateway or load balancer. Run `down` when you are done.
+
+**In production**, keep the key policy and the IAM policy as narrow as these, add a condition on `kms:EncryptionContext:sentinel-purpose`, turn on CloudTrail for the key (`scripts/aws-cluster-test.sh cloudtrail` lists the calls it recorded), keep the shares as passphrase-protected files with their holders, and read [§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55) and [security.md](security.md) item 22 before arming auto-unseal.
