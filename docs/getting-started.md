@@ -30,7 +30,7 @@ Expand-Archive .\sentinel-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .
 
 Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux both need nothing beyond glibc; release archives built before phase 43 still need `libpcsclite1` for `sentinel-cli`.
 
-**Check who built it.** Releases after v0.2.0 are signed (phase 53): every archive, and `SHA256SUMS.txt`, has a provenance attestation that says which workflow built it, in which repository, from which tag. The checksums alone only show that a download is intact: whoever could replace an archive on the release page could replace the checksums too. With the [GitHub CLI](https://cli.github.com):
+**Check who built it.** Releases from v0.2.0 on are signed (phase 53): every archive, and `SHA256SUMS.txt`, has a provenance attestation that says which workflow built it, in which repository, from which tag. The checksums alone only show that a download is intact: whoever could replace an archive on the release page could replace the checksums too. With the [GitHub CLI](https://cli.github.com):
 
 ```bash
 TAG=v0.2.0        # the release you downloaded
@@ -38,9 +38,9 @@ gh attestation verify sentinel-$TAG-x86_64-unknown-linux-gnu.tar.gz --repo Muaaz
   --source-ref refs/tags/$TAG --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
 ```
 
-It must exit with 0. Add `--bundle sentinel-$TAG.sigstore.jsonl` (a file of the release) to use that copy of the signature instead of asking GitHub for it. v0.2.0 has checksums only, so this command fails for it.
+It must exit with 0. Add `--bundle sentinel-$TAG.sigstore.jsonl` (a file of the release) to use that copy of the signature instead of asking GitHub for it. v0.1.0 has checksums only, so this command fails for it. For v0.2.0 it was checked on the Linux archive, and a copy with one byte appended is refused ([§11.11](testing.md#1111-three-hosts-on-aws-and-real-kms-phase-56)).
 
-What has been checked for v0.2.0 (phase 39): the checksums of all three archives; the Windows binaries pass every real-process cluster scenario in `scripts/cluster-test.ps1` (44 of 44 checks, including 60 s of kills and pauses, a cold restart and 1,480 acknowledged writes found on all three nodes) (run with `-BinDir` pointing at the extracted release); on Ubuntu 24.04 (WSL) `sentinel-node` loads with no missing libraries and `sentinel-cli` refuses to start without `libpcsclite1`, as documented. The macOS archive has not been run.
+What has been checked for v0.1.0 (phase 39): the checksums of all three archives; the Windows binaries pass every real-process cluster scenario in `scripts/cluster-test.ps1` (44 of 44 checks, including 60 s of kills and pauses, a cold restart and 1,480 acknowledged writes found on all three nodes) (run with `-BinDir` pointing at the extracted release); on Ubuntu 24.04 (WSL) `sentinel-node` loads with no missing libraries and `sentinel-cli` refuses to start without `libpcsclite1`, as documented. The macOS archive has not been run.
 
 ### 10.2 Build and test
 
@@ -128,7 +128,7 @@ Unseal the new node too. The other nodes learn its address from the cluster conf
 
 **Or in containers:** `deploy/docker/` holds a Dockerfile for the node and the CLI and a Compose file for three nodes on one Docker network. `scripts/docker-cluster-test.sh --keep` builds the image, provisions a vault inside Docker, starts and unseals the nodes, runs the fault scenarios ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)) and leaves the cluster running (`docker compose -f deploy/docker/compose.yml down -v` removes it). That image (`--target harness`) includes a shell, `tc` and `iptables` for those tests; it is not meant for production.
 
-**The production image** is the Dockerfile's default stage: the two binaries on a distroless base, with no shell or package manager, running as user 10001. From the first release after v0.2.0 on, it is published for linux/amd64 as `ghcr.io/muaaztasawar/sentinel:<version>` (no `latest`), signed like the archives; until then, or to build your own:
+**The production image** is the Dockerfile's default stage: the two binaries on a distroless base, with no shell or package manager, running as user 10001. From v0.2.0 on, it is published for linux/amd64 as `ghcr.io/muaaztasawar/sentinel:<version>` (no `latest`), signed like the archives (`gh attestation verify oci://ghcr.io/muaaztasawar/sentinel:0.2.0 --repo MuaazTasawar/sentinel` accepts it). To build your own:
 
 ```bash
 docker build -f deploy/docker/Dockerfile -t sentinel:release .
