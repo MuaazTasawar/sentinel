@@ -112,7 +112,7 @@ Everything below is implemented and tested, and the cluster behaviour is also ex
 |---|---|
 | A deterministic simulator runs the same Raft code through partitions, crashes, loss, duplication and reordering | [§11.2](docs/testing.md#112-the-simulator) |
 | Real-process scenarios with kills, pauses, a cold restart and network faults; the same kind of run on AWS | [§11.6](docs/testing.md#116-the-real-process-scenarios-as-a-script-phase-21a), [§11.7](docs/testing.md#117-the-multi-container-scenarios-phase-41), [§11.12](docs/testing.md#1112-large-values-and-a-replaced-node-phase-57) |
-| CI on Linux and Windows, with formatting, clippy and minimum-Rust gates. macOS is built and tested too, but does not block | [`ci.yml`](.github/workflows/ci.yml) |
+| CI on Linux and Windows, with formatting, clippy and minimum-Rust gates; macOS is built and tested weekly | [`ci.yml`](.github/workflows/ci.yml), [`scheduled.yml`](.github/workflows/scheduled.yml) |
 | Dependencies checked against RustSec on every lockfile change and daily, with no advisory ignored; fuzzing weekly | [`audit.yml`](.github/workflows/audit.yml), [`scheduled.yml`](.github/workflows/scheduled.yml) |
 | Signed releases for Linux, Windows and macOS, and a signed container image that is not root and has no shell | [§11.8](docs/testing.md#118-the-production-image-and-signed-releases-phase-53) |
 

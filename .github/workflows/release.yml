@@ -28,7 +28,7 @@ name: Release
 #
 #   gh workflow run release.yml --ref v0.2.0
 #
-# macOS has never been tested by the author (see ci.yml); its archive is built
+# macOS has never been tested by the author (see scheduled.yml); its archive is built
 # but labelled untested in the release notes.
 
 on:
