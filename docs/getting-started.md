@@ -161,6 +161,14 @@ $CLI verify data/node1.audit.jsonl --checkpoints checkpoints.jsonl --node-id 1
 $CLI audit merge --log 1=data/node1.audit.jsonl --log 2=data/node2.audit.jsonl --log 3=data/node3.audit.jsonl --checkpoints checkpoints.jsonl --out merged.jsonl
 ```
 
+To keep the checkpoint file itself honest, publish each checkpoint to a transparency log ([§5.25](concepts.md#525-checkpoints-in-a-public-transparency-log-phase-58)). **This is public and permanent**: a hash, a signature and your public key stay in Sigstore's log for good (not the checkpoint's contents). Run `audit publish` after every `audit checkpoint`; if the log is briefly unavailable, just run it again.
+
+```bash
+$CLI audit log-key --out log.key          # once; keep log.key off the cluster
+$CLI audit publish --checkpoints checkpoints.jsonl --key log.key
+$CLI audit check-published --checkpoints checkpoints.jsonl --key log.key.pub --online
+```
+
 ### 10.8 Fuzzing and Miri (nightly)
 
 ```bash

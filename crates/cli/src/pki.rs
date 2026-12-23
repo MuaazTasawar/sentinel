@@ -50,7 +50,7 @@ fn validity(params: &mut CertificateParams, days: u32) {
     params.not_after = now + time::Duration::days(days as i64);
 }
 
-fn write_new(path: &Path, contents: &str, private: bool) -> anyhow::Result<()> {
+pub(crate) fn write_new(path: &Path, contents: &str, private: bool) -> anyhow::Result<()> {
     if path.exists() {
         bail!("{} already exists; refusing to overwrite", path.display());
     }

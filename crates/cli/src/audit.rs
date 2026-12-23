@@ -53,11 +53,11 @@ pub struct Checkpoint {
 
 const NO_PREVIOUS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn line_hash(line: &str) -> String {
+pub(crate) fn line_hash(line: &str) -> String {
     hex(&Sha256::digest(line.as_bytes()))
 }
 
@@ -86,13 +86,24 @@ pub fn anchors_from_response(body: &Value) -> anyhow::Result<(u64, Vec<Anchor>)>
     Ok((node, anchors))
 }
 
-/// Reads and checks a checkpoint file: every line parses, and names the line
-/// before it. Returns the checkpoints and the hash of the last line.
+/// Reads and checks a checkpoint file (see [`checkpoint_lines`]). Returns the
+/// checkpoints and the hash of the last line.
 pub fn read_checkpoints(path: &Path) -> anyhow::Result<(Vec<Checkpoint>, String)> {
+    let lines = checkpoint_lines(path)?;
+    let last = lines
+        .last()
+        .map_or_else(|| NO_PREVIOUS.into(), |(_, line)| line_hash(line));
+    Ok((lines.into_iter().map(|(cp, _)| cp).collect(), last))
+}
+
+/// Reads and checks a checkpoint file: every line parses, and names the line
+/// before it. Returns each checkpoint with its line as written. A file that
+/// does not exist holds none.
+pub(crate) fn checkpoint_lines(path: &Path) -> anyhow::Result<Vec<(Checkpoint, String)>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), NO_PREVIOUS.into()));
+            return Ok(Vec::new());
         }
         Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
     };
@@ -115,9 +126,9 @@ pub fn read_checkpoints(path: &Path) -> anyhow::Result<(Vec<Checkpoint>, String)
             );
         }
         prev = line_hash(line);
-        out.push(cp);
+        out.push((cp, line.to_string()));
     }
-    Ok((out, prev))
+    Ok(out)
 }
 
 /// Appends a checkpoint of `anchors` to the file at `path`, after checking

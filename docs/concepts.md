@@ -533,3 +533,18 @@ A node starts sealed and waits for a quorum of key holders. That is the point of
 
 **Upgrading:** a node from before phase 55 cannot decode the arming command (it notes it as undecodable) and cannot read a version-6 snapshot. Upgrade every node before arming.
 
+### 5.25 Checkpoints in a public transparency log (phase 58)
+
+A checkpoint file ([§5.21](#521-audit-checkpoints-outside-the-cluster-and-one-merged-view-phase-54)) moves the problem: whoever holds the file can cut its newest lines off, or write a new one. A transparency log takes that away. It is an append-only log run by somebody else, whose every state is signed, so an entry cannot be removed or backdated without the log itself cheating in public. [Rekor](https://docs.sigstore.dev/logging/overview/), Sigstore's log, is the default; it already holds this project's release signatures.
+
+- **Publishing.** `sentinel-cli audit publish --checkpoints checkpoints.jsonl --key log.key` signs the newest line (ECDSA P-256) and sends the log three things: the line's SHA-256, the signature and the public key. **Not the checkpoint**, so no node ids, log lengths or tips. Each line names the one before it, so one entry covers every line up to it.
+- **Checking the answer.** The log's answer is not trusted as it comes. The CLI checks the log's signature on the entry and its time, its signature on the tree's head, and the inclusion proof that leads from the entry to that head (RFC 9162), against a key built into the CLI. Only then is the answer kept, in `checkpoints.jsonl.receipts`.
+- **Checking later, offline.** `audit check-published --key log.key.pub` repeats all of that from the receipts and requires every published line to still be in the file. A file cut back or replaced fails. So does `audit publish`, which will not continue such a file.
+- **Checking later, online.** With `--online` it also searches the log for everything signed with the key. That catches the file **and** the receipts cut back together, and makes up for lost receipts. Whoever checks needs only the checkpoint file and the public key.
+- **Another log.** `--log-url` and `--log-key` name any log that speaks Rekor's v1 API, a private one for example.
+
+The signing key belongs with whoever takes the checkpoints, not on a node, and should sign nothing else: `--online` treats anything else signed with it as a missing checkpoint. If it is changed, give `check-published` both public keys.
+
+**What it cannot show:** anything before the first publication or after the newest one. A search comes from the log unsigned, so a log that hides an entry from it is not noticed (the CLI warns when receipts are missing from it, and receipts themselves need no search). The CLI also does not check that the log's tree today extends the tree it saw before; other people monitor Rekor for that. A stolen key lets the thief add entries, never remove any.
+
+**Why Rekor v1.** Version 2 runs beside it, but has no search, and its address changes from time to time. Version 1 is still the default log, and Sigstore has promised a year's notice before it stops taking entries. Receipts stay checkable offline after that.

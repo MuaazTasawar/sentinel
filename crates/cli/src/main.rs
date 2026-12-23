@@ -4,6 +4,7 @@ mod audit;
 mod bench;
 mod init;
 mod pki;
+mod translog;
 mod unseal;
 mod verify;
 
@@ -213,6 +214,72 @@ enum AuditCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Make a key for `audit publish`: the private key at OUT, the public one
+    /// at OUT.pub. Keep the private key off the cluster, and use it for
+    /// nothing else; give the public one to whoever checks.
+    LogKey {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Enter the newest checkpoint in a public transparency log (Sigstore's
+    /// Rekor unless --log-url says otherwise), so that cutting the checkpoint
+    /// file back later shows. PUBLIC AND PERMANENT: the checkpoint's SHA-256, a
+    /// signature and the public key can be read by anybody and never removed.
+    /// The checkpoint itself is not sent.
+    Publish {
+        /// The checkpoint file written by `audit checkpoint`.
+        #[arg(long)]
+        checkpoints: PathBuf,
+        /// The private key made by `audit log-key`.
+        #[arg(long)]
+        key: PathBuf,
+        #[command(flatten)]
+        log: LogArgs,
+    },
+    /// Check a checkpoint file against what was published of it: every receipt
+    /// is proven to be in the log and to name a line the file still has. Needs
+    /// no network, unless --online.
+    CheckPublished {
+        /// The checkpoint file written by `audit checkpoint`.
+        #[arg(long)]
+        checkpoints: PathBuf,
+        /// The public key (OUT.pub of `audit log-key`). Repeat it for every
+        /// key used, if it was changed.
+        #[arg(long = "key", required = true)]
+        keys: Vec<PathBuf>,
+        /// Also ask the log for everything signed with the key. Catches lines
+        /// removed from the checkpoint file and from the receipts together.
+        #[arg(long)]
+        online: bool,
+        #[command(flatten)]
+        log: LogArgs,
+    },
+}
+
+/// Which transparency log, and where its receipts are.
+#[derive(clap::Args)]
+struct LogArgs {
+    /// The receipts file (CHECKPOINTS.receipts if not given). Keep it with the
+    /// checkpoint file.
+    #[arg(long)]
+    receipts: Option<PathBuf>,
+    /// Another log that speaks Rekor's v1 API.
+    #[arg(long, requires = "log_key")]
+    log_url: Option<String>,
+    /// That log's public key (PEM, ECDSA P-256).
+    #[arg(long)]
+    log_key: Option<PathBuf>,
+}
+
+impl LogArgs {
+    fn open(&self, checkpoints: &std::path::Path) -> anyhow::Result<(PathBuf, translog::Log)> {
+        Ok((
+            self.receipts
+                .clone()
+                .unwrap_or_else(|| translog::default_receipts(checkpoints)),
+            translog::Log::new(self.log_url.as_deref(), self.log_key.as_deref())?,
+        ))
+    }
 }
 
 #[derive(Subcommand)]
@@ -731,6 +798,78 @@ fn main() -> anyhow::Result<()> {
             }
             if let Some(p) = r["problem"].as_str() {
                 outln!("PROBLEM: {p}");
+            }
+            Ok(())
+        }
+        Commands::Audit(AuditCommand::LogKey { out }) => {
+            let public = translog::create_key(&out)?;
+            outln!(
+                "private key: {} (keep it off the cluster)\npublic key:  {} (for whoever checks)",
+                out.display(),
+                public.display()
+            );
+            Ok(())
+        }
+        Commands::Audit(AuditCommand::Publish {
+            checkpoints,
+            key,
+            log,
+        }) => {
+            let (receipts, log) = log.open(&checkpoints)?;
+            match translog::publish(&checkpoints, &key, &receipts, &log)? {
+                translog::Outcome::Published(f) => outln!(
+                    "checkpoint {} (taken {}) published {} as log entry {}; receipt appended to {}",
+                    f.line,
+                    f.taken_at,
+                    f.logged_at,
+                    f.log_index,
+                    receipts.display()
+                ),
+                translog::Outcome::Already(f) => outln!(
+                    "checkpoint {}, the newest, was already published {} as log entry {}; nothing sent",
+                    f.line,
+                    f.logged_at,
+                    f.log_index
+                ),
+            }
+            Ok(())
+        }
+        Commands::Audit(AuditCommand::CheckPublished {
+            checkpoints,
+            keys,
+            online,
+            log,
+        }) => {
+            let (receipts, log) = log.open(&checkpoints)?;
+            let r = translog::check_published(&checkpoints, &keys, &receipts, &log, online)?;
+            for f in &r.found {
+                outln!(
+                    "checkpoint {} (taken {}): in the log since {}, entry {}",
+                    f.line,
+                    f.taken_at,
+                    f.logged_at,
+                    f.log_index
+                );
+            }
+            let last = r.found.last().map_or(0, |f| f.line);
+            outln!(
+                "OK: checkpoints 1 to {last} of {} are covered by the log",
+                r.checkpoints
+            );
+            if last < r.checkpoints {
+                outln!("not published yet: the newest {}", r.checkpoints - last);
+            }
+            match r.searched {
+                Some(n) => outln!(
+                    "the log's search returned {n} entries for the key, all of them in the file"
+                ),
+                None => outln!("the log itself was not asked (--online)"),
+            }
+            if r.not_found_by_search > 0 {
+                outln!(
+                    "warning: the log's search did not return {} of the receipts (they are proven to be in the log; the search may lag or be incomplete)",
+                    r.not_found_by_search
+                );
             }
             Ok(())
         }
