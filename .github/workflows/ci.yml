@@ -3,6 +3,7 @@ name: CI
 # Runs on Linux AND Windows on purpose: the audit-log crash-recovery bug found in
 # development passed on Linux and failed on Windows (an append-only file handle
 # cannot be truncated there). Platform-specific behaviour is a real risk here.
+# macOS is checked weekly instead (scheduled.yml).
 
 on:
   push:
@@ -72,21 +73,6 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
-
-  # NOT a gate yet (continue-on-error). macOS has never been built or tested by
-  # the author, so a failure here is information, not a verdict. Once it has
-  # been green for a while, delete `continue-on-error` to make it a gate.
-  macos:
-    name: build and test (macos-latest, non-blocking)
-    runs-on: macos-latest
-    continue-on-error: true
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --all-targets
-      - run: cargo test --workspace --no-fail-fast
 
   # A gate since phase 27 (it was non-blocking, `continue-on-error`, in phases 24
   # to 26). Cargo.toml declares rust-version = 1.88 and every crate inherits it;

@@ -30,12 +30,12 @@ sentinel/
 ├── .env.toml.example             # every setting, commented
 ├── .github/workflows/
 │   ├── ci.yml                    # Linux + Windows build/test, MSRV 1.88 check, rustfmt and clippy gates, server-has-no-PC/SC guard;
-│   │                             # non-blocking: macOS, 45 s fuzz smoke,
+│   │                             # non-blocking: 45 s fuzz smoke,
 │   │                             # real 3-node cluster scenarios on Windows (§11.6)
 │   │                             # multi-container cluster with network faults on Linux (§11.7)
 │   ├── audit.yml                 # cargo audit: on dependency changes and daily
 │   ├── release.yml               # on a v* tag: test, build Linux/Windows/macOS binaries and the container image, sign and publish them
-│   └── scheduled.yml             # weekly: 10-minute-per-target fuzzing
+│   └── scheduled.yml             # weekly: 10-minute-per-target fuzzing, build and tests on macOS
 ├── .cargo/audit.toml             # advisories accepted on purpose, each with its reason
 ├── README.md                     # overview, status, quick start
 ├── LICENSE                       # MIT
