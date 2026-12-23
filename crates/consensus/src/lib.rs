@@ -20,7 +20,8 @@ pub use rpc::{
     RequestVoteRequest, RequestVoteResponse,
 };
 pub use state::{
-    MAX_ENTRIES_PER_APPEND, RaftState, ReplicationOutcome, Role, SnapshotDecision, SnapshotError,
+    MAX_BYTES_PER_APPEND, MAX_ENTRIES_PER_APPEND, RaftState, ReplicationOutcome, Role,
+    SnapshotDecision, SnapshotError,
 };
 
 #[derive(thiserror::Error, Debug)]

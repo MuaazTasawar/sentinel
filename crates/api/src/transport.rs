@@ -312,16 +312,23 @@ impl Transport for HttpTransport {
         peer_id: u64,
         req: AppendEntriesRequest,
     ) -> Result<AppendEntriesResponse, TransportError> {
+        let unreachable = |_| TransportError::Unreachable(peer_id);
         let url = format!("{}/raft/append-entries", self.base_url(peer_id)?);
-        self.client
+        let body = serde_json::to_vec(&req).map_err(|_| TransportError::Unreachable(peer_id))?;
+        let size = body.len();
+        let mut post = self
+            .client
             .post(&url)
-            .json(&req)
-            .send()
-            .await
-            .map_err(|_| TransportError::Unreachable(peer_id))?
-            .json()
-            .await
-            .map_err(|_| TransportError::Unreachable(peer_id))
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(allowance) = large_append_timeout(size) {
+            post = post.timeout(allowance);
+        }
+        let resp = post.body(body).send().await.map_err(unreachable)?;
+        if !resp.status().is_success() {
+            tracing::warn!(peer = peer_id, status = %resp.status(), bytes = size, "peer refused an append");
+            return Err(TransportError::Unreachable(peer_id));
+        }
+        resp.json().await.map_err(unreachable)
     }
 
     async fn send_install_snapshot(
@@ -350,6 +357,19 @@ impl Transport for HttpTransport {
         }
         resp.json().await.map_err(unreachable)
     }
+}
+
+/// The largest `/raft/append-entries` body a node accepts: the largest command
+/// there is, at JSON's worst case of four characters a byte, plus room for the
+/// rest of the message.
+pub const MAX_APPEND_BODY: usize = 4 * crate::forward::MAX_FORWARDED_COMMAND + 64 * 1024;
+
+/// The shared client gives a request five seconds. An append above 2 MiB (one
+/// large secret) gets another second for every further 256 KiB, so that a slow
+/// link delays it instead of making it fail the same way for ever.
+fn large_append_timeout(body: usize) -> Option<Duration> {
+    let extra = body.checked_sub(2 * 1024 * 1024)?;
+    Some(Duration::from_secs(5 + extra.div_ceil(256 * 1024) as u64))
 }
 
 /// How long one snapshot upload may take before it is abandoned.
@@ -547,6 +567,60 @@ mod tests {
                 .send_install_snapshot(8, snapshot_request(10))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_largest_append_reaches_the_real_route_and_there_is_a_ceiling() {
+        let (url, _state, _dir) = serve_real_node().await;
+        let transport = HttpTransport::new(reqwest::Client::new(), HashMap::from([(1, url)]));
+        // 0xFF is JSON's worst case ("255,").
+        let append = |bytes: usize| AppendEntriesRequest {
+            term: 0,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![sentinel_consensus::LogEntry {
+                term: 1,
+                index: 1,
+                command: vec![0xFF; bytes],
+            }],
+            leader_commit: 0,
+        };
+        for bytes in [1, 1024 * 1024, crate::forward::MAX_FORWARDED_COMMAND] {
+            // Any answer from the node's Raft will do: the body got through.
+            let answer = transport.send_append_entries(1, append(bytes)).await;
+            assert!(answer.is_ok(), "{bytes} bytes: {answer:?}");
+        }
+        let over = append(crate::forward::MAX_FORWARDED_COMMAND + 64 * 1024);
+        assert!(transport.send_append_entries(1, over).await.is_err());
+    }
+
+    #[test]
+    fn a_full_batch_fits_nodes_with_the_old_limit_and_large_appends_get_longer() {
+        let per_entry =
+            sentinel_consensus::MAX_BYTES_PER_APPEND / sentinel_consensus::MAX_ENTRIES_PER_APPEND;
+        let entry = |i: usize| sentinel_consensus::LogEntry {
+            term: u64::MAX,
+            index: u64::MAX - i as u64,
+            command: vec![0xFF; per_entry],
+        };
+        let req = AppendEntriesRequest {
+            term: u64::MAX,
+            leader_id: u64::MAX,
+            prev_log_index: u64::MAX,
+            prev_log_term: u64::MAX,
+            entries: (0..sentinel_consensus::MAX_ENTRIES_PER_APPEND)
+                .map(entry)
+                .collect(),
+            leader_commit: u64::MAX,
+        };
+        let size = serde_json::to_vec(&req).unwrap().len();
+        assert!(size < 2 * 1024 * 1024, "{size}");
+        assert_eq!(large_append_timeout(size), None);
+        assert_eq!(
+            large_append_timeout(3 * 1024 * 1024),
+            Some(Duration::from_secs(9))
         );
     }
 

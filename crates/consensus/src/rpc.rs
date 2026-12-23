@@ -37,6 +37,10 @@ pub struct AppendEntriesRequest {
 pub struct AppendEntriesResponse {
     pub term: u64,
     pub success: bool,
+    /// On success, the last entry known to match the leader's log. On a
+    /// refusal because the entry before the batch is missing or different,
+    /// the follower's last index: where the leader should continue. (`None`
+    /// from a node older than phase 57, or when the term was stale.)
     pub match_index: Option<u64>,
 }
 

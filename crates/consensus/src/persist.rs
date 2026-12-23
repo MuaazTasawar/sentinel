@@ -297,14 +297,28 @@ const RECORD_HEADER: usize = 8; // u32 length + u32 crc
 pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (!(crc & 1)).wrapping_add(1);
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ byte as u32) & 0xFF) as usize];
     }
     !crc
 }
+
+/// One step of eight bits for every byte value. A snapshot is checksummed
+/// inside the Raft actor, which answers nobody meanwhile, so speed matters.
+static CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 fn codec() -> sentinel_codec::Options {
     sentinel_codec::Options::new()
@@ -645,6 +659,17 @@ mod tests {
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
+        // Every table entry is used, against the bit-by-bit definition that
+        // wrote the files of earlier versions.
+        let data: Vec<u8> = (0..=255u8).chain((0..=255).rev()).collect();
+        let mut crc = !0u32;
+        for &b in &data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 == 1 { 0xEDB8_8320 } else { 0 };
+            }
+        }
+        assert_eq!(crc32(&data), !crc);
     }
 
     #[test]

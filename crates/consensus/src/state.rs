@@ -13,6 +13,11 @@ use crate::rpc::{
 /// far-behind follower is caught up in bounded chunks rather than one
 /// enormous request.
 pub const MAX_ENTRIES_PER_APPEND: usize = 64;
+/// Most command bytes in one AppendEntries message, unless a single entry is
+/// larger (it then travels alone). `HttpTransport` sends JSON, where a byte
+/// takes up to four characters, so a full batch stays under 2 MiB: the most
+/// that nodes from before phase 57 accept.
+pub const MAX_BYTES_PER_APPEND: usize = 448 * 1024;
 
 /// Why a local snapshot could not be taken.
 #[derive(thiserror::Error, Debug)]
@@ -330,6 +335,12 @@ impl RaftState {
             )));
         }
         if !self.membership.is_voter(node) && self.learners.insert(node) {
+            // A node removed earlier may still be tracked here, if it never
+            // confirmed its removal (its disk was lost, say). The one that
+            // comes back under its id may hold nothing: start from scratch.
+            self.retiring.remove(&node);
+            self.next_index.remove(&node);
+            self.match_index.remove(&node);
             self.sync_progress();
         }
         Ok(())
@@ -559,7 +570,7 @@ impl RaftState {
             Err(_) => AppendEntriesResponse {
                 term: self.current_term,
                 success: false,
-                match_index: None,
+                match_index: Some(self.log.last_index()),
             },
         }
     }
@@ -669,7 +680,11 @@ impl RaftState {
             leader_id: self.node_id,
             prev_log_index,
             prev_log_term: self.log.term_at(prev_log_index),
-            entries: self.log.entries_range(next, MAX_ENTRIES_PER_APPEND),
+            entries: self.log.entries_range_within(
+                next,
+                MAX_ENTRIES_PER_APPEND,
+                MAX_BYTES_PER_APPEND,
+            ),
             leader_commit: self.commit_index,
         })
     }
@@ -719,9 +734,11 @@ impl RaftState {
             outcome.retry_now = self.role == Role::Leader && self.log.last_index() > matched_now;
         } else if sent_prev_index + 1 == *next && *next > 1 {
             // The follower's log doesn't contain our prev entry: back up one
-            // step and try again. (Only if this reply answers the request we
+            // step, or straight to the end of its log if that is further
+            // back, and try again. (Only if this reply answers the request we
             // most recently built, so duplicates don't over-decrement.)
-            *next -= 1;
+            let end = resp.match_index.unwrap_or(u64::MAX);
+            *next = (*next - 1).min(end.saturating_add(1));
             outcome.retry_now = true;
         }
         outcome
@@ -1468,6 +1485,27 @@ mod tests {
         let out = s.handle_append_entries_response(2, 1, 3, 0, rejected(1));
         assert!(!out.retry_now);
         assert_eq!(s.replication_progress(2).unwrap().0, 3);
+    }
+
+    #[test]
+    fn an_append_is_bounded_in_bytes_but_always_carries_one_entry() {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        let half = MAX_BYTES_PER_APPEND / 2;
+        let first = s.log.last_index() + 1;
+        for size in [half, half, 1, MAX_BYTES_PER_APPEND * 3, 1] {
+            s.append_as_leader(vec![7; size]).unwrap();
+        }
+        let mut batches = Vec::new();
+        let mut next = first;
+        while next <= s.log.last_index() {
+            s.next_index.insert(2, next);
+            let n = s.build_append_entries(2).unwrap().entries.len() as u64;
+            assert!(n > 0, "an entry that is too large alone must still go");
+            batches.push(n);
+            next += n;
+        }
+        // Two halves fill a batch; the large one travels by itself.
+        assert_eq!(batches, vec![2, 1, 1, 1]);
     }
 
     #[test]
@@ -2240,6 +2278,73 @@ mod tests {
         let mut back = RaftState::restore(1, persisted).unwrap();
         back.set_bootstrap_membership(Membership::from_ids([1, 2, 3]).unwrap());
         assert_eq!(back.membership(), &want);
+    }
+
+    /// Delivers appends from `leader` to `peer` until nothing is missing, and
+    /// returns how many it took.
+    fn deliver_until_caught_up(leader: &mut RaftState, peer: &mut RaftState) -> usize {
+        for sent in 0..2000 {
+            let id = peer.node_id;
+            if leader.match_index[&id] == leader.log.last_index() {
+                return sent;
+            }
+            let req = leader.build_append_entries(id).expect("no snapshot needed");
+            let (term, prev, len) = (req.term, req.prev_log_index, req.entries.len() as u64);
+            let resp = peer.handle_append_entries(req);
+            leader.handle_append_entries_response(id, term, prev, len, resp);
+        }
+        panic!("never caught up");
+    }
+
+    #[test]
+    fn a_node_added_back_with_an_empty_disk_is_caught_up_from_scratch() {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        for _ in 0..500 {
+            s.append_as_leader(b"x".to_vec()).unwrap();
+        }
+        let last = s.log.last_index();
+        for peer in [2, 3] {
+            s.handle_append_entries_response(peer, 1, 0, last, ok(last, 1));
+        }
+        // Node 3 dies, so it never confirms the entry that removes it.
+        s.propose_membership(members(&[1, 2])).unwrap();
+        while s.membership.is_joint() || s.commit_index < s.log.last_index() {
+            let last = s.log.last_index();
+            s.handle_append_entries_response(2, 1, 0, last, ok(last, 1));
+        }
+        assert!(s.retiring.contains(&3));
+
+        s.add_learner(3).unwrap();
+        assert!(!s.retiring.contains(&3));
+        assert_eq!(s.match_index[&3], 0, "the new disk holds nothing");
+        let mut empty = RaftState::new(3);
+        let sent = deliver_until_caught_up(&mut s, &mut empty);
+        // One refusal, then full batches.
+        assert_eq!(
+            sent,
+            1 + (s.log.last_index() as usize).div_ceil(MAX_ENTRIES_PER_APPEND)
+        );
+    }
+
+    #[test]
+    fn a_refusal_without_a_hint_backs_up_one_step_and_a_hint_never_moves_forward() {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        for _ in 0..10 {
+            s.append_as_leader(b"x".to_vec()).unwrap();
+        }
+        for (hint, expected) in [(None, 7), (Some(3), 4), (Some(7), 7), (Some(90), 7)] {
+            s.next_index.insert(2, 8);
+            let refused = AppendEntriesResponse {
+                term: 1,
+                success: false,
+                match_index: hint,
+            };
+            assert!(
+                s.handle_append_entries_response(2, 1, 7, 3, refused)
+                    .retry_now
+            );
+            assert_eq!(s.next_index[&2], expected, "{hint:?}");
+        }
     }
 
     #[test]
