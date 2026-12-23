@@ -8,10 +8,12 @@ authors.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.22"
 clap = { version = "4.6.6", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rand = "0.8"
 rcgen = { version = "0.13", features = ["x509-parser"] }
+ring = "0.17"
 rpassword = "7.5.4"
 rustls = "0.23.43"
 sentinel-audit = { version = "0.2.1", path = "../audit" }

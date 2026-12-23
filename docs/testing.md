@@ -35,10 +35,10 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-anomaly` | 18 |
 | `sentinel-node` | 243 |
 | `sentinel-sim` | 26 + 8 + 4 + 2 + 7 + 8 |
-| `sentinel-cli` | 60 + 2 |
+| `sentinel-cli` | 75 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 656 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 671 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -345,3 +345,17 @@ Six new tests; 13 mutation checks, each fault caught. One was missed at first: a
 A first run stopped in `replace`: the harness asked for a new certificate for node 3 under the file name of the old one, and `sentinel-cli pki` does not overwrite. The harness now removes the old one, and [§10.11](getting-started.md#1011-replace-a-node-that-lost-its-disk) says to move it away. Before that, reading the script showed that the final check would compare the new node's audit log with checkpoints of the lost one; those are now set aside. `down` destroyed all 23 resources; every instance was terminated, and no volume or VPC of the cluster was left.
 
 **Not verified:** a cluster of mixed versions; large values over a slow or lossy link; state near the 64 MiB snapshot limit; a value above 1 MiB through the whole cluster (the route is tested up to 4 MiB); passphrase-protected shares on AWS; a long run.
+
+### 11.13 Checkpoints in a public transparency log (phase 58)
+
+What it does is in [§5.25](concepts.md#525-checkpoints-in-a-public-transparency-log-phase-58).
+
+**Tests.** Fifteen, most against a stand-in log that keeps a real Merkle tree and signs as Rekor does: the newest checkpoint is published once and checks offline; a file cut back or replaced is caught, and is not published on; a file and its receipts cut back together pass offline and are caught by the search; lost receipts are made up for by the search, across several requests; a proof that comes late is asked for; an answer that is genuine but not ours, or signed by another log, leaves no receipt; wrong keys, foreign signatures and torn files are refused. Inclusion proofs are checked for every leaf of every tree of up to 33 leaves, and at every wrong position.
+
+**Published to the real Rekor (2026-12-23).** One made-up checkpoint, signed with a throwaway key, was accepted on the first try as [entry 4564940583](https://search.sigstore.dev/?logIndex=4564940583). Publishing again sent nothing. It checks offline from its receipt and with `--online`, and with the receipt lost `--online` still finds it. A checkpoint file replaced by another, with no receipts, is caught by `--online`; a receipt with its time changed is refused.
+
+**Entries already in Rekor (2026-12-23).** The entry of this project's v0.2.1 release is a test fixture: its proof, tree head, signature and time verify with the built-in key, and nine ways of changing it are refused. The search was asked in the CLI's format for keys of other people's entries: it found them (174 and 810,485 entries), and answered 502 for two others, one of them on every try.
+
+**Mutation checks:** 21 breakages of the module, all caught. The first run missed three (the log's id, the proof's stated root, the entry's kind); two tests were added or extended for them.
+
+**Not verified:** publishing on a schedule over weeks, a real cluster's checkpoints in the real log (the test one was made up), another log than Rekor (`--log-url` has met only the stand-in), and Rekor version 2, which is not supported.
