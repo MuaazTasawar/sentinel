@@ -8,7 +8,7 @@
 
 Rust 1.88 or newer (edition 2024; `rust-toolchain.toml` selects `stable`). A CI job (`msrv`) checks that 1.88 really builds the workspace; it was non-blocking in phases 24 to 26 and has been a gate since phase 27. The minimum was 1.87 until phase 24: the locked dependencies (`time` 0.3.55 and the `icu_*` 2.3 crates, among others) need 1.88, and an earlier version of that CI job did not test what its name said (see the comment above the `msrv` job in `ci.yml`). Until phase 26 no crate inherited the workspace's `rust-version`, so cargo enforced nothing for this workspace; now every crate (eight since phase 43) declares 1.88 and an older compiler is refused up front, with a list of the packages that need a newer one. No `openssl` is needed: the CLI creates the PKI.
 
-No system libraries are needed on any platform. (Until phase 43 `sentinel-cli` linked the PC/SC smart-card library on Linux for its YubiKey support; that path was removed.) macOS is untested.
+A C compiler is needed (`ring` and `aws-lc-sys` contain C); no system libraries are, on any platform. (Until phase 43 `sentinel-cli` linked the PC/SC smart-card library on Linux for its YubiKey support; that path was removed.) On macOS, CI builds everything and runs the tests, but nobody has run a cluster there.
 
 #### Or use a prebuilt release
 
