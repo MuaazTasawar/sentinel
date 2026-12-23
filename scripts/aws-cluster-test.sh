@@ -47,6 +47,9 @@
 #   partition   the leader is cut off: the other two elect a leader and take
 #               writes; reconnected, the old leader catches up
 #   bench       sentinel-cli bench on node 1 against the leader across zones
+#   large       a 1 MiB secret; a follower catches up on 80 values of 100 kB
+#   replace     node 3's instance is destroyed and made anew: removed, added
+#               back empty at its new address, caught up by a snapshot
 # then every node's audit chain is verified, no node panicked, and every log is
 # checked against the checkpoints taken during the run (audit merge).
 
@@ -284,6 +287,7 @@ cmd_down() {
 # ---------------------------------------------------------------- setup
 # The certificate naming node $1's addresses.
 issue_node_cert() {
+  rm -f "$PKI/node$1.crt" "$PKI/node$1.key" # a replaced node's: pki does not overwrite
   "$CLI" pki issue --ca "$PKI" --out "$PKI" --cn "node$1" --kind node --san "${PRIV[$1]}" --san "${PUB[$1]}" >> "$LOG" || die "pki node$1"
 }
 # Installs node $1's configuration on an empty data folder and starts it.
@@ -350,7 +354,7 @@ cmd_setup() {
     wait_for 600 on "$i" 'test -f /usr/local/share/sentinel-installed' || die "node $i: the release is not installed; see /var/log/sentinel-install.log there"
   done
 
-  rm -rf "$PKI" "$VAULT"
+  rm -rf "$PKI" "$VAULT" "$OUT/checkpoints.jsonl" # checkpoints of an earlier vault's logs would not match
   "$CLI" pki ca --out "$PKI" --cn "sentinel-aws-test-ca" >> "$LOG" || die "pki ca"
   for i in 1 2 3; do
     issue_node_cert "$i"
@@ -661,6 +665,8 @@ scenario_replace() {
   check "and node 2, back, has them too" $?
   wait_for 40 audit_has 1 "audit log of node $v started over"
   check "the others record that node $v's audit log started over" $?
+  # The checkpoints so far name the log that is gone; the final checks take new ones.
+  mv "$OUT/checkpoints.jsonl" "$OUT/checkpoints-before-replace.jsonl"
 }
 
 final_checks() {

@@ -16,7 +16,7 @@
 - [x] Snapshots in the node: `InstallSnapshot` route and `HttpTransport` method, state machine producing and restoring images (carrying cluster-wide seals), `snapshot_threshold`, metrics (phase 20b, step 3).
 - [x] A real multi-node run with the real binaries that kills nodes around a snapshot (phase 20b, step 4; [§11.5](testing.md#115-a-real-process-run-of-snapshots-phase-20b-step-4)).
 - [x] The same run with the default threshold and larger state, and a node replaced after losing its disk, on one machine (phase 57, [§11.12](testing.md#1112-large-values-and-a-replaced-node-phase-57)).
-- [ ] The same across hosts: the scenarios `large` and `replace` of `scripts/aws-cluster-test.sh` are written, not yet run.
+- [x] The same across hosts: three EC2 instances in three availability zones, one of them destroyed and replaced (phase 57, [§11.12](testing.md#1112-large-values-and-a-replaced-node-phase-57)).
 - [x] Bind every stored value to its secret name with AES-GCM associated data (phase 31).
 - [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).
 - [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).

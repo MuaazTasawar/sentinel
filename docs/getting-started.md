@@ -232,7 +232,8 @@ A node whose disk or machine is gone must leave the cluster before an empty one 
 ```bash
 # 1. On the leader: remove the dead node.
 sentinel-cli members remove --id 3 --node https://host1:8443 $A
-# 2. If its address changed: a new certificate that names the new one.
+# 2. If its address changed: a new certificate that names the new one. Move the old
+#    pki/node3.crt and pki/node3.key away first: `pki issue` does not overwrite.
 sentinel-cli pki issue --ca ca --out pki --cn node3 --kind node --san new-host3
 # 3. On the new machine: the same configuration as before, an EMPTY storage_path, and
 #        join = true
