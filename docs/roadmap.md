@@ -4,7 +4,7 @@
 
 ## 14. Roadmap
 
-**Next, in rough priority order:**
+Everything planned is done except OCSP, which was left out on purpose: revocation is by CRL ([§5.17](concepts.md#517-certificate-revocation-without-a-restart-phase-48)).
 
 - [x] Remove the unverified hardware-key (YubiKey PIV) path, the `sentinel-hardware` crate, the PC/SC dependency and the two advisories it brought in (phase 43, [§13.2-1](security.md#132-remaining)). Hardware-protected shares would be a new design, tested on a real device from the start.
 - [x] Replace the `sled` backend with `redb`, migrating existing data on the first start (phase 37).
@@ -34,8 +34,8 @@
 - [x] Revocation without a restart: a CA-signed CRL (`sentinel-cli pki crl`), re-read while the node runs, checked on every request, never rolled back (phase 48, [§5.17](concepts.md#517-certificate-revocation-without-a-restart-phase-48)).
 - [x] The cluster's CRL: pushed once (`sentinel-cli crl push`), committed through Raft, carried in snapshots, verified and enforced by every node (phase 49).
 - [x] One cluster CRL per CA, told apart by key, and nodes and CLI that trust every CA in their CA file, so a running cluster can change its CA (phase 50, [§5.19](concepts.md#519-one-list-per-ca-phase-50)).
-- [ ] OCSP.
-- [x] Auto-unseal through AWS KMS for restarts, with its threat model; any cluster-wide seal disarms it (phase 55, [§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55)). Checked against a stand-in KMS only.
+- [ ] OCSP (left out on purpose).
+- [x] Auto-unseal through AWS KMS for restarts, with its threat model; any cluster-wide seal disarms it (phase 55, [§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55)). Checked against a stand-in KMS first.
 - [x] The same against real AWS KMS, on three EC2 instances in three availability zones with instance roles: 39 of 39 checks (phase 56, [§11.11](testing.md#1111-three-hosts-on-aws-and-real-kms-phase-56)). The nodes ran the archive the release workflow built for v0.2.0. Once the release was published, its provenance was verified, and its sha256 matches.
 - [x] Packaged releases: a tag builds Linux, Windows and macOS binaries with checksums (phase 38).
 - [x] First release, v0.1.0: built by the release workflow on its first run, checksums verified, Windows binaries pass the real-process cluster scenarios, Linux binaries checked on Ubuntu 24.04 (phase 39). The macOS archive has not been run.
