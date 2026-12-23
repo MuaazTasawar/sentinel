@@ -86,10 +86,16 @@ pub fn build_router(state: AppState) -> Router {
     // Cluster-internal RPCs: peers only.
     let cluster_rpc = Router::new()
         .route("/raft/vote", post(raft::raft_vote))
-        .route("/raft/append-entries", post(raft::raft_append_entries))
+        .route(
+            "/raft/append-entries",
+            // Must take the largest command: a leader whose appends are
+            // refused cannot send heartbeats either, and loses its followers.
+            post(raft::raft_append_entries)
+                .layer(DefaultBodyLimit::max(crate::transport::MAX_APPEND_BODY)),
+        )
         .route(
             "/raft/install-snapshot",
-            // The one route whose body may exceed axum's 2 MiB default.
+            // Holds the whole state, so it has the largest limit.
             post(raft::raft_install_snapshot)
                 .layer(DefaultBodyLimit::max(crate::snapshot::MAX_REQUEST_BODY)),
         )

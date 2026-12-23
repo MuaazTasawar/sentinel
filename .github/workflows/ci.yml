@@ -180,6 +180,22 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario members -WorkDir "$PWD\cluster-out\members" -BasePort 18641
           exit $LASTEXITCODE
 
+      # Large values, and a node that lost its disk (docs/testing.md 11.12). Not
+      # part of the default run: about 28 MB of secrets, at the default threshold.
+      - name: Run the large-value scenario (PowerShell 7)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario large -WorkDir "$PWD\cluster-out\large" -BasePort 18741
+          exit $LASTEXITCODE
+
+      - name: Run the node replacement scenario (PowerShell 7)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario replace -WorkDir "$PWD\cluster-out\replace" -BasePort 18841
+          exit $LASTEXITCODE
+
       # Only the text logs (harness and node output, audit logs); not the throw-away
       # test keys or the storage data.
       - name: Keep the logs

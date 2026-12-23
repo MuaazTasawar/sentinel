@@ -28,6 +28,11 @@
     members  not part of 'all': starts a fourth node with join = true, adds it with `sentinel-cli members add`
              (the leader catches it up by snapshot first), checks it serves every value, then removes the leader
              with `sentinel-cli members remove` and checks a new leader takes over and the removed node stays out
+    large    not part of 'all': with the default snapshot threshold (1000), a 1 MiB secret reaches every node and
+             does not hold up the writes after it; a follower that missed 80 values of 100 kB gets them from the log
+    replace  not part of 'all': with about 28 MB of secrets, node 3's disk is lost for good. It is removed, set up again
+             empty under the same id at another address (join = true) and added back: the leader sends it the whole
+             state in one snapshot, it votes again, and nodes restarted with the old address still reach it
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
              (-BinDir target\release) for numbers worth quoting.
@@ -40,7 +45,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members')]
+    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -1669,6 +1674,116 @@ function Scenario-Members {
     Check 'the audit logs record both changes and who asked for them' (($auditText -match 'membership changed \(add node 4') -and ($auditText -match ('membership changed \(remove node {0}' -f $old)) -and ($auditText -match 'requested by alice-admin'))
 }
 
+# A value of $Bytes characters that no other key has.
+function New-BigValue([string]$Tag, [int]$Bytes) {
+    $unit = $Tag + '-' + [guid]::NewGuid().ToString('N') + '-'
+    return ($unit * ([math]::Ceiling($Bytes / $unit.Length))).Substring(0, $Bytes)
+}
+
+function Scenario-Large {
+    Section 'large: a 1 MiB secret, and a follower far behind on 100 kB values, at the default snapshot threshold'
+    Ensure-ClusterReady
+    $exp = @{ 'lg-one' = (New-BigValue 'one' 1048576) }
+    Check 'a 1 MiB secret is acknowledged' (Put-SecretRetry 'lg-one' $exp['lg-one'] 20)
+    $exp['lg-after'] = 'small'
+    Check 'a small write after it is acknowledged' (Put-SecretRetry 'lg-after' 'small' 20)
+    $ok = $true; $why = ''
+    foreach ($i in 1..3) { $t = Test-NodeHasKeys $i $exp; if (-not $t.Ok) { $ok = $false; $why = "node $i " + $t.Sample } }
+    Check 'both are on every node' $ok $why
+
+    $f = Pick-Follower (Wait-ForLeader)
+    [void](Wait-Until { Test-CaughtUp $f } 20)
+    Stop-NodeHard $f
+    $n = 0
+    foreach ($k in 1..80) {
+        $key = 'lg-{0:D3}' -f $k; $val = New-BigValue $key 100000
+        if (Put-SecretRetry $key $val) { $exp[$key] = $val; $n++ }
+    }
+    Check '80 values of 100 kB acknowledged while a follower is down' ($n -eq 80) "$n"
+    Start-Node $f
+    Check "node $f answers again" (Wait-Until { $null -ne (Get-NodeStatus $f) } 30)
+    Check 'it catches up' (Wait-Until { Test-CaughtUp $f } 60)
+    Check 'from the log, not a snapshot' ((Get-Metric $f 'sentinel_raft_snapshots_installed_total') -eq 0)
+    Check 'it can be unsealed again' (Unseal-Node $f)
+    $t = Test-NodeHasKeys $f $exp @() 60
+    Check 'and serves every value' $t.Ok $t.Sample
+}
+
+function Scenario-Replace {
+    Section 'replace: a node whose disk is lost comes back empty, under the same id, at another address'
+    Ensure-ClusterReady
+    $exp = @{}
+    # About 28 MB of state, then enough small writes for the log to be trimmed past all of it.
+    foreach ($k in 1..280) {
+        $key = 'rp-{0:D3}' -f $k; $val = New-BigValue $key 100000
+        if (Put-SecretRetry $key $val) { $exp[$key] = $val }
+    }
+    Check '280 values of 100 kB acknowledged' ($exp.Count -eq 280) "$($exp.Count)"
+    $filled = Get-AppliedIndex (Wait-ForLeader)
+    foreach ($round in 1..6) {
+        $l = Wait-ForLeader
+        $b = Invoke-Native $script:Cli @('bench', '--node', ('https://127.0.0.1:{0}' -f $script:Nodes[$l].Port),
+            '--cert', (P $script:PkiDir 'app-writer.crt'), '--key', (P $script:PkiDir 'app-writer.key'),
+            '--ca', (P $script:PkiDir 'ca.crt'), '--phases', 'write', '--keys', '50', '--seconds', '10', '--json') $null '' 60
+        Log ('filler writes: exit {0}: {1}' -f $b.Code, ($b.Out + $b.Err).Trim())
+        if (Test-LogTrimmedPast $filled) { break }
+    }
+    Check 'the log was trimmed past all of them, at the default threshold' (Test-LogTrimmedPast $filled) "values end at index $filled"
+
+    $v = 3
+    # Copies follow a few seconds behind; what a node wrote just before it died may be missing from them.
+    [void](Wait-Until {
+        (Read-SharedLines (P ($script:Nodes[1].Audit + '.replicas') "node-$v.jsonl")).Count -ge (Read-SharedLines $script:Nodes[$v].Audit).Count
+    } 30)
+    if ((Wait-ForLeader) -eq $v) { Stop-NodeHard $v; [void](Wait-Until { $l = Find-Leader; ($l -ne 0) -and ($l -ne $v) } 30) }
+    else { Stop-NodeHard $v }
+    $node = $script:Nodes[$v]
+    $oldLines = (Read-SharedLines $node.Audit).Count
+    Get-ChildItem -LiteralPath $node.Dir -Force | Where-Object { $_.Name -like 'data*' } | Remove-Item -Recurse -Force
+    $r = Invoke-Members (Wait-ForLeader) @('remove', '--id', [string]$v)
+    Check 'the dead node is removed' ($r.Code -eq 0) (($r.Out + $r.Err).Trim())
+
+    $oldPort = $node.Port; $node.Port = $BasePort + 40
+    $cfg = P $node.Dir '.env.toml'
+    $t = [IO.File]::ReadAllText($cfg)
+    $t = $t.Replace("127.0.0.1:$oldPort'", "127.0.0.1:$($node.Port)'").Replace('join = false', 'join = true')
+    Write-Utf8NoBom $cfg $t
+    Start-Node $v
+    Check 'it starts empty at its new address' (Wait-Until { $null -ne (Get-NodeStatus $v) } 30)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-Members (Wait-ForLeader) @('add', '--id', [string]$v, '--addr', ('https://127.0.0.1:{0}' -f $node.Port))
+    Check 'and is added back under the same id' ($r.Code -eq 0) ('{0:N1} s; {1}' -f $sw.Elapsed.TotalSeconds, ($r.Out + $r.Err).Trim())
+    $inst = Get-Metric $v 'sentinel_raft_snapshots_installed_total'
+    Check 'it got the state as a snapshot' ($inst -ge 1) "installed $inst"
+    Check 'it can be unsealed with the same shares' (Unseal-Node $v)
+    $t = Test-NodeHasKeys $v $exp @() 90
+    Check 'it serves every value' $t.Ok $t.Sample
+    $m = Get-Members $v
+    Check 'it is a voter again' (($null -ne $m) -and ($m.Ids -eq '1,2,3') -and $m.Committed -and (-not $m.Joint)) ($m | ConvertTo-Json -Compress)
+
+    # The others' configuration still names the old address: after a restart they must use the one from the log.
+    foreach ($i in 1, 2) {
+        Stop-NodeHard $i; Start-Node $i
+        [void](Wait-Until { $null -ne (Get-NodeStatus $i) } 30)
+        if (-not (Unseal-Node $i)) { throw "could not unseal node $i" }
+        [void](Wait-ForLeader)
+    }
+    Stop-NodeHard 2
+    $val = [guid]::NewGuid().ToString('N')
+    Check 'nodes 1 and 3 alone, both restarted since, take a write' (Put-SecretRetry 'rp-two' $val 40)
+    $t = Test-NodeHasKeys $v @{ 'rp-two' = $val }
+    Check 'and the replaced node holds it' $t.Ok $t.Sample
+    Start-Node 2
+    [void](Wait-Until { $null -ne (Get-NodeStatus 2) } 30)
+    [void](Unseal-Node 2)
+
+    $noted = Wait-Until { (Read-SharedText $script:Nodes[1].Audit) -match "audit log of node $v started over" } 30
+    Check "the others record that its audit log started over" $noted
+    $kept = @(Get-ChildItem -LiteralPath ($script:Nodes[1].Audit + '.replicas') | Where-Object { $_.Name -like "node-$v*" } |
+        Where-Object { (Read-SharedLines $_.FullName).Count -ge ($oldLines - 5) })
+    Check 'and still hold a copy of the lost one' ($kept.Count -ge 1) ("lost log: $oldLines lines; copies: " + (($kept | ForEach-Object { $_.Name }) -join ', '))
+}
+
 # ---------------------------------------------------------------- main
 $script:SeedValue = $Seed
 if (($NodeCount -ne 3) -and ($Scenario -ne 'bench')) { throw '-NodeCount 1 is only for -Scenario bench; the other scenarios need three nodes' }
@@ -1682,6 +1797,7 @@ if ($Scenario -eq 'members') { $script:AllN = 4 }
 # The other scenarios want snapshots to happen constantly; a benchmark wants the default behaviour of a real node.
 $script:SnapshotThreshold = 10
 if ($Scenario -eq 'bench') { $script:SnapshotThreshold = 10000 }
+if (@('large', 'replace') -contains $Scenario) { $script:SnapshotThreshold = 1000 }
 if ($script:SeedValue -eq 0) { $script:SeedValue = [Environment]::TickCount }
 if ($BinDir -ne '') { $script:Bin = $BinDir }
 else { $script:Bin = P (P (Split-Path -Parent $PSScriptRoot) 'target') 'debug' }
@@ -1725,6 +1841,8 @@ try {
                 'chaos'   { Scenario-Chaos }
                 'bench'   { Scenario-Bench }
                 'members' { Scenario-Members }
+                'large'   { Scenario-Large }
+                'replace' { Scenario-Replace }
             }
         } catch {
             Check "scenario $s ran to the end" $false $_.Exception.Message

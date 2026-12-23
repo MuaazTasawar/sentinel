@@ -196,12 +196,15 @@ enum RaftMessage {
         sent_round: u64,
         sent_prev_index: u64,
         sent_len: u64,
+        /// It carried a large batch ([`LARGE_BATCH_BYTES`]).
+        large: bool,
         resp: AppendEntriesResponse,
     },
     /// An AppendEntries this leader sent got no answer (the peer was
     /// unreachable or too slow): it no longer counts as in flight.
     AppendFailed {
         peer: u64,
+        large: bool,
     },
     Inspect(oneshot::Sender<(Role, u64, u64)>),
     /// Who leads the current term, as far as this node knows.
@@ -758,6 +761,13 @@ struct SnapshotSender {
 /// peer is sent what it is missing at once.
 pub const MAX_APPENDS_IN_FLIGHT: usize = 4;
 
+/// From this many command bytes on, only one batch at a time travels to a
+/// peer. An append is also the heartbeat: if every one repeated a batch that
+/// takes longer than an election timeout to arrive, the follower would hear
+/// nothing meanwhile and depose the leader. So while a large batch is on its
+/// way, the peer gets appends without entries.
+pub const LARGE_BATCH_BYTES: usize = 64 * 1024;
+
 /// The most proposals a leader appends together and makes durable with one
 /// write to its log ("group commit"): every `ProposeAndWait` already waiting
 /// in the actor's inbox when one is handled, up to this many.
@@ -769,12 +779,17 @@ pub const MAX_PROPOSAL_BATCH: usize = 128;
 struct AppendFlow {
     in_flight: HashMap<u64, usize>,
     held_back: HashSet<u64>,
+    /// Peers a large batch is on its way to.
+    large: HashSet<u64>,
 }
 
 impl AppendFlow {
     /// An AppendEntries to `peer` finished (answered or failed). Returns
     /// whether a send was held back meanwhile and should go out now.
-    fn finished(&mut self, peer: u64) -> bool {
+    fn finished(&mut self, peer: u64, large: bool) -> bool {
+        if large {
+            self.large.remove(&peer);
+        }
         if let Some(n) = self.in_flight.get_mut(&peer) {
             *n = n.saturating_sub(1);
         }
@@ -834,7 +849,7 @@ fn replicate_to(
     snapshots: &mut SnapshotSender,
     flow: &mut AppendFlow,
 ) {
-    let Some(req) = state.build_append_entries(peer) else {
+    let Some(mut req) = state.build_append_entries(peer) else {
         send_snapshot(state, peer, transport, self_tx, held, snapshots);
         return;
     };
@@ -844,6 +859,12 @@ fn replicate_to(
         return;
     }
     *in_flight += 1;
+    let bytes: usize = req.entries.iter().map(|e| e.command.len()).sum();
+    let mut large = bytes >= LARGE_BATCH_BYTES;
+    if large && !flow.large.insert(peer) {
+        req.entries.clear();
+        large = false;
+    }
     let transport = transport.clone();
     let reply_tx = self_tx.clone();
     tokio::spawn(async move {
@@ -857,9 +878,10 @@ fn replicate_to(
                 sent_round: round,
                 sent_prev_index,
                 sent_len,
+                large,
                 resp,
             },
-            Err(_) => RaftMessage::AppendFailed { peer },
+            Err(_) => RaftMessage::AppendFailed { peer, large },
         };
         let _ = reply_tx.send(msg).await;
     });
@@ -1184,7 +1206,7 @@ fn spawn_inner(
                                 }
                             }
                         }
-                        RaftMessage::AppendResult { peer, sent_term, sent_round, sent_prev_index, sent_len, resp } => {
+                        RaftMessage::AppendResult { peer, sent_term, sent_round, sent_prev_index, sent_len, large, resp } => {
                             // Any answer in this leader's own term, success or
                             // not, says the peer still follows it.
                             if state.role == Role::Leader
@@ -1204,13 +1226,16 @@ fn spawn_inner(
                             if outcome.commit_advanced {
                                 drain_committed(&mut state, &apply_tx, &mut pending);
                             }
-                            let held_back = append_flow.finished(peer);
-                            if outcome.retry_now || (held_back && state.role == Role::Leader) {
+                            let held_back = append_flow.finished(peer, large);
+                            // A heartbeat sent beside a large batch: that
+                            // batch's own answer moves things on.
+                            let beside_large = sent_len == 0 && append_flow.large.contains(&peer);
+                            if (outcome.retry_now && !beside_large) || (held_back && state.role == Role::Leader) {
                                 replicate!(peer);
                             }
                         }
-                        RaftMessage::AppendFailed { peer } => {
-                            if append_flow.finished(peer) && state.role == Role::Leader {
+                        RaftMessage::AppendFailed { peer, large } => {
+                            if append_flow.finished(peer, large) && state.role == Role::Leader {
                                 replicate!(peer);
                             }
                         }
@@ -3338,6 +3363,115 @@ mod tests {
         );
         c.propose_ok(&ids, b"after").await;
         c.wait_until_everyone_applied(&ids, 2).await;
+    }
+
+    /// `Net`, except that an append with a large batch takes `delay` to
+    /// arrive.
+    struct SlowForLargeBatches {
+        inner: NodeTransport,
+        delay: Duration,
+        open: Arc<AtomicUsize>,
+        most_open: Arc<AtomicUsize>,
+        sent: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for SlowForLargeBatches {
+        async fn send_request_vote(
+            &self,
+            peer: u64,
+            req: RequestVoteRequest,
+        ) -> Result<RequestVoteResponse, TransportError> {
+            self.inner.send_request_vote(peer, req).await
+        }
+        async fn send_append_entries(
+            &self,
+            peer: u64,
+            req: AppendEntriesRequest,
+        ) -> Result<AppendEntriesResponse, TransportError> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            let bytes: usize = req.entries.iter().map(|e| e.command.len()).sum();
+            if bytes >= LARGE_BATCH_BYTES {
+                let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most_open.fetch_max(open, Ordering::SeqCst);
+                tokio::time::sleep(self.delay).await;
+                self.open.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.inner.send_append_entries(peer, req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_entry_that_travels_longer_than_an_election_does_not_cost_the_leader() {
+        let net = Arc::new(Net {
+            handles: Mutex::new(HashMap::new()),
+            isolated: StdMutex::new(HashSet::new()),
+        });
+        let (open, most_open, sent) =
+            <(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+        let mut nodes = HashMap::new();
+        let mut applied = Vec::new();
+        for id in 1..=2u64 {
+            let transport = SlowForLargeBatches {
+                inner: NodeTransport {
+                    from: id,
+                    net: net.clone(),
+                },
+                delay: Duration::from_millis(2500),
+                open: open.clone(),
+                most_open: most_open.clone(),
+                sent: sent.clone(),
+            };
+            let (node, rx) = spawn_raft_actor_persistent(
+                id,
+                vec![3 - id],
+                Arc::new(transport),
+                Duration::from_millis(50),
+                ElectionTimeoutRange {
+                    min_ms: 500,
+                    max_ms: 900,
+                },
+                Box::new(MemoryStore::new()),
+            )
+            .unwrap();
+            net.handles.lock().await.insert(id, node.clone());
+            nodes.insert(id, node);
+            applied.push(rx);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (leader, term) = loop {
+            let mut found = None;
+            for node in nodes.values() {
+                let (role, term, _) = node.inspect().await;
+                if role == Role::Leader {
+                    found = Some((node.clone(), term));
+                }
+            }
+            if let Some(f) = found {
+                break f;
+            }
+            assert!(Instant::now() < deadline, "no leader");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        sent.store(0, Ordering::SeqCst);
+        leader
+            .propose_and_wait(vec![7; 1024 * 1024], Duration::from_secs(10))
+            .await
+            .expect("the large entry commits");
+        let (role, now, _) = leader.inspect().await;
+        assert_eq!((role, now), (Role::Leader, term), "no election meanwhile");
+        assert_eq!(
+            most_open.load(Ordering::SeqCst),
+            1,
+            "sent once, not again and again"
+        );
+        // About one heartbeat per 50 ms, not one per answer.
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(sent < 120, "{sent} appends");
+        leader
+            .propose_and_wait(vec![8; 1024 * 1024], Duration::from_secs(10))
+            .await
+            .expect("and so does the next one");
     }
 
     /// Node 2 is a perfect follower; node 3 never answers an AppendEntries

@@ -16,16 +16,16 @@ Each [release](https://github.com/MuaazTasawar/sentinel/releases) carries `senti
 
 ```bash
 # Linux / macOS (any directory)
-gh release download v0.2.0 -R MuaazTasawar/sentinel     # or download from the release page
+gh release download v0.2.1 -R MuaazTasawar/sentinel     # or download from the release page
 sha256sum -c SHA256SUMS.txt --ignore-missing             # macOS: shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf sentinel-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf sentinel-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ```powershell
 # Windows
-gh release download v0.2.0 -R MuaazTasawar/sentinel -p "*windows*" -p SHA256SUMS.txt
-Get-FileHash .\sentinel-v0.2.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
-Expand-Archive .\sentinel-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+gh release download v0.2.1 -R MuaazTasawar/sentinel -p "*windows*" -p SHA256SUMS.txt
+Get-FileHash .\sentinel-v0.2.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
+Expand-Archive .\sentinel-v0.2.1-x86_64-pc-windows-msvc.zip -DestinationPath .
 ```
 
 Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux both need nothing beyond glibc; release archives built before phase 43 still need `libpcsclite1` for `sentinel-cli`.
@@ -33,7 +33,7 @@ Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, an
 **Check who built it.** Releases from v0.2.0 on are signed (phase 53): every archive, and `SHA256SUMS.txt`, has a provenance attestation that says which workflow built it, in which repository, from which tag. The checksums alone only show that a download is intact: whoever could replace an archive on the release page could replace the checksums too. With the [GitHub CLI](https://cli.github.com):
 
 ```bash
-TAG=v0.2.0        # the release you downloaded
+TAG=v0.2.1        # the release you downloaded
 gh attestation verify sentinel-$TAG-x86_64-unknown-linux-gnu.tar.gz --repo MuaazTasawar/sentinel \
   --source-ref refs/tags/$TAG --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
 ```
@@ -134,8 +134,8 @@ Unseal the new node too. The other nodes learn its address from the cluster conf
 docker build -f deploy/docker/Dockerfile -t sentinel:release .
 
 # Check a published image's signature, and use the digest it was checked at
-gh attestation verify oci://ghcr.io/muaaztasawar/sentinel:0.2.0 --repo MuaazTasawar/sentinel \
-  --source-ref refs/tags/v0.2.0 --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
+gh attestation verify oci://ghcr.io/muaaztasawar/sentinel:0.2.1 --repo MuaazTasawar/sentinel \
+  --source-ref refs/tags/v0.2.1 --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
 
 docker run -d --name node1 --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 8443:8443 -v node1-data:/data -v "$PWD/pki:/pki:ro" \
@@ -214,7 +214,7 @@ Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log 
 cargo build -p sentinel-cli                 # the CLI the harness uses here, from the same commit as the release
 bash scripts/aws-cluster-test.sh up         # terraform apply: shows the plan and asks before creating anything
 bash scripts/aws-cluster-test.sh setup      # certificates (naming each node's addresses), vault, configuration; starts the nodes
-bash scripts/aws-cluster-test.sh run        # the scenarios of testing.md 11.11 (SCENARIOS="seal lostlog" runs only those)
+bash scripts/aws-cluster-test.sh run        # the scenarios of testing.md 11.11 and 11.12 (SCENARIOS="seal lostlog" runs only those)
 bash scripts/aws-cluster-test.sh logs       # every node's journal and audit log, into target/aws-cluster-test/logs
 bash scripts/aws-cluster-test.sh down       # terraform destroy
 ```
@@ -224,3 +224,22 @@ It needs Terraform, the AWS CLI with credentials for the account, `ssh`, Python 
 **What it costs.** Three `t3.small` instances, their disks and their public IPv4 addresses, about $0.09 an hour together in eu-north-1; the KMS key, $1 a month, prorated (after `down` it is scheduled for deletion in 7 days and costs nothing more); no NAT gateway or load balancer. Run `down` when you are done.
 
 **In production**, keep the key policy and the IAM policy as narrow as these, add a condition on `kms:EncryptionContext:sentinel-purpose`, turn on CloudTrail for the key (`scripts/aws-cluster-test.sh cloudtrail` lists the calls it recorded), keep the shares as passphrase-protected files with their holders, and read [§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55) and [security.md](security.md) item 22 before arming auto-unseal.
+
+### 10.11 Replace a node that lost its disk
+
+A node whose disk or machine is gone must leave the cluster before an empty one takes its place ([why](concepts.md#56-raft-consensus)). The other nodes must still be a majority. For node 3 of three, with `$A` standing for the admin's `--cert`, `--key` and `--ca` options:
+
+```bash
+# 1. On the leader: remove the dead node.
+sentinel-cli members remove --id 3 --node https://host1:8443 $A
+# 2. If its address changed: a new certificate that names the new one.
+sentinel-cli pki issue --ca ca --out pki --cn node3 --kind node --san new-host3
+# 3. On the new machine: the same configuration as before, an EMPTY storage_path, and
+#        join = true
+#    then start it. It has no vote yet.
+# 4. On the leader: add it back. This waits until it holds everything.
+sentinel-cli members add --id 3 --addr https://new-host3:8443 --node https://host1:8443 $A
+# 5. Unseal it with the shares (with auto-unseal armed, it does that itself).
+```
+
+Then set the new address in the other nodes' `peers` when convenient; until then they use the one in the Raft log. To keep the lost node's audit log, fetch another node's copy of it ([§5.23](concepts.md#523-copies-of-every-nodes-audit-log-phase-55)): the new node starts a log of its own, and the others record that it started over.

@@ -256,8 +256,26 @@ impl ReplicatedLog {
     /// compacted prefix starts at the first retained entry; callers that
     /// care (the leader) check [`first_index`](Self::first_index) first.
     pub fn entries_range(&self, index: u64, max: usize) -> Vec<LogEntry> {
+        self.entries_range_within(index, max, usize::MAX)
+    }
+
+    /// Like [`entries_range`](Self::entries_range), but stops before the
+    /// commands add up to more than `max_bytes`. The first entry is always
+    /// included, however large: otherwise it could never be sent at all.
+    pub fn entries_range_within(&self, index: u64, max: usize, max_bytes: usize) -> Vec<LogEntry> {
         let start = (index.max(self.first_index()) - self.first_index()) as usize;
-        self.entries.iter().skip(start).take(max).cloned().collect()
+        let mut bytes = 0usize;
+        self.entries
+            .iter()
+            .skip(start)
+            .take(max)
+            .enumerate()
+            .take_while(|(i, e)| {
+                bytes = bytes.saturating_add(e.command.len());
+                *i == 0 || bytes <= max_bytes
+            })
+            .map(|(_, e)| e.clone())
+            .collect()
     }
 
     /// Follower-side: the Raft AppendEntries consistency check (section 5.3) -

@@ -213,6 +213,34 @@ for k in "$@"; do
 done
 EOF
 }
+# Large values: "KEY-KEY-...", cut to BYTES, so that they can be made again to
+# compare. big_write NODE PREFIX COUNT BYTES -> the keys acknowledged
+big_write() {
+  on 1 bash -s -- "${PRIV[$1]}" "$PORT" "$2" "$3" "$4" 2>/dev/null <<'EOF'
+c=/home/ubuntu/client
+for i in $(seq 1 "$4"); do
+  k="$3-$i"
+  code=$(yes "$k-" | tr -d '\n' | head -c "$5" | curl -sS -o /dev/null -w "%{http_code}" --max-time 20 --cacert $c/ca.crt \
+    --cert $c/app-writer.crt --key $c/app-writer.key -X PUT --data-binary @- "https://$1:$2/secrets/$k" 2>/dev/null)
+  case "$code" in 2??) echo "$k" ;; esac
+done
+EOF
+}
+# big_wrong_on NODE PREFIX COUNT BYTES -> the keys absent or wrong there, then "done"
+big_wrong_on() {
+  on 1 bash -s -- "${PRIV[$1]}" "$PORT" "$2" "$3" "$4" 2>/dev/null <<'EOF'
+c=/home/ubuntu/client
+for i in $(seq 1 "$4"); do
+  k="$3-$i"
+  want=$(yes "$k-" | tr -d '\n' | head -c "$5" | sha256sum)
+  got=$(curl -sS --max-time 20 --cacert $c/ca.crt --cert $c/app-reader.crt --key $c/app-reader.key \
+    "https://$1:$2/secrets/$k" 2>/dev/null | sha256sum)
+  [ "$got" = "$want" ] || echo "$k"
+done
+echo done
+EOF
+}
+big_on() { [ "$(big_wrong_on "$@")" = "done" ]; } # "done" shows that the check itself ran
 present_everywhere() { local n; for n in 1 2 3; do [ -z "$(missing_on "$n" "$@")" ] || return 1; done; }
 
 restart_node() { on "$1" 'sudo systemctl restart sentinel-node'; }
@@ -236,13 +264,14 @@ ensure_ready() { # every node answers, is unsealed, and there is a leader
 }
 
 # ---------------------------------------------------------------- up / down
+operator_ip() {
+  [ -n "${OPERATOR_IP:-}" ] && { echo "$OPERATOR_IP"; return; }
+  curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]' || die "cannot find this machine's public address: set OPERATOR_IP"
+}
 cmd_up() {
   command -v terraform >/dev/null || die "terraform is needed"
   [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C sentinel-aws-test -f "$KEY"
-  local ip=${OPERATOR_IP:-}
-  if [ -z "$ip" ]; then
-    ip=$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || die "cannot find this machine's public address: set OPERATOR_IP"
-  fi
+  local ip; ip=$(operator_ip) || exit 2
   echo "operator address: $ip (only it can reach the nodes' API and SSH)"
   "${TF[@]}" init -input=false || exit 1
   "${TF[@]}" apply -var "operator_cidr=$ip/32" -var "ssh_public_key=$(cat "$KEY.pub")" "$@"
@@ -253,32 +282,17 @@ cmd_down() {
 }
 
 # ---------------------------------------------------------------- setup
-cmd_setup() {
-  [ -n "$CLI" ] || die "no sentinel-cli: cargo build -p sentinel-cli, or set SENTINEL_CLI"
-  load_outputs
-  : > "$LOG"
-  local i
-  for i in 1 2 3; do
-    log "node $i: ${IID[$i]} in ${AZ[$i]}, ${PUB[$i]} / ${PRIV[$i]}"
-    wait_for 600 on "$i" 'test -f /usr/local/share/sentinel-installed' || die "node $i: the release is not installed; see /var/log/sentinel-install.log there"
-  done
-
-  rm -rf "$PKI" "$VAULT"
-  "$CLI" pki ca --out "$PKI" --cn "sentinel-aws-test-ca" >> "$LOG" || die "pki ca"
-  for i in 1 2 3; do
-    "$CLI" pki issue --ca "$PKI" --out "$PKI" --cn "node$i" --kind node --san "${PRIV[$i]}" --san "${PUB[$i]}" >> "$LOG" || die "pki node$i"
-  done
-  for who in alice-admin app-writer app-reader ops-monitor; do
-    "$CLI" pki issue --ca "$PKI" --out "$PKI" --cn "$who" --kind client >> "$LOG" || die "pki $who"
-  done
-  "$CLI" init --holder alice --holder bob --holder carol --threshold 2 --out "$VAULT" --format plain >> "$LOG" || die "init"
-
-  local peers peers_toml
-  for i in 1 2 3; do
-    peers=()
-    for j in 1 2 3; do [ "$j" != "$i" ] && peers+=("'$j=https://${PRIV[$j]}:$PORT'"); done
-    peers_toml=$(IFS=,; echo "${peers[*]}")
-    cat > "$OUT/node$i.toml" <<EOF
+# The certificate naming node $1's addresses.
+issue_node_cert() {
+  "$CLI" pki issue --ca "$PKI" --out "$PKI" --cn "node$1" --kind node --san "${PRIV[$1]}" --san "${PUB[$1]}" >> "$LOG" || die "pki node$1"
+}
+# Installs node $1's configuration on an empty data folder and starts it.
+# $2: true for a node that joins a running cluster.
+install_node() {
+  local i=$1 join=${2:-false} j peers=() peers_toml
+  for j in 1 2 3; do [ "$j" != "$i" ] && peers+=("'$j=https://${PRIV[$j]}:$PORT'"); done
+  peers_toml=$(IFS=,; echo "${peers[*]}")
+  cat > "$OUT/node$i.toml" <<EOF
 node_id = $i
 api_bind_addr = '0.0.0.0:$PORT'
 storage_path = '/var/lib/sentinel/data'
@@ -293,37 +307,63 @@ reader_cns = ['app-reader']
 monitor_cns = ['ops-monitor']
 peers = [$peers_toml]
 peer_cns = ['node1', 'node2', 'node3']
-snapshot_threshold = 500
+join = $join
+snapshot_threshold = 1000
 anomaly_min_burst = 100000
 audit_anchor_interval_secs = 5
 audit_replication_interval_secs = 5
 auto_unseal_kms_key_id = '$KEY_ARN'
 EOF
-    # No aws_region: the node takes it from the instance metadata service.
-    on "$i" 'mkdir -p /tmp/sentinel-setup' || die "ssh node $i"
-    put_file "$i" "$OUT/node$i.toml" /tmp/sentinel-setup/.env.toml
-    put_file "$i" "$PKI/node$i.crt" /tmp/sentinel-setup/node.crt
-    put_file "$i" "$PKI/node$i.key" /tmp/sentinel-setup/node.key
-    put_file "$i" "$PKI/ca.crt" /tmp/sentinel-setup/ca.crt
-    put_file "$i" "$VAULT/canary.bin" /tmp/sentinel-setup/canary.bin
-    on "$i" 'set -e
-      sudo systemctl stop sentinel-node 2>/dev/null || true
-      sudo sh -c "rm -rf /var/lib/sentinel/data*" # expanded by root: the folder is not readable for ubuntu
-      cd /tmp/sentinel-setup
-      sudo install -o root -g sentinel -m 0640 .env.toml node.crt node.key ca.crt canary.bin /etc/sentinel/
-      rm -rf /tmp/sentinel-setup
-      command -v iptables >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q iptables
-      sudo systemctl enable --now sentinel-node' >> "$LOG" 2>&1 || die "node $i: could not install the configuration"
-  done
-  # The application certificates go to node 1 only, where the harness reads and
-  # writes secrets; the monitoring one to every node, so that a node cut off
-  # from the others can still be asked about itself.
+  # No aws_region: the node takes it from the instance metadata service.
+  on "$i" 'mkdir -p /tmp/sentinel-setup' || die "ssh node $i"
+  put_file "$i" "$OUT/node$i.toml" /tmp/sentinel-setup/.env.toml
+  put_file "$i" "$PKI/node$i.crt" /tmp/sentinel-setup/node.crt
+  put_file "$i" "$PKI/node$i.key" /tmp/sentinel-setup/node.key
+  put_file "$i" "$PKI/ca.crt" /tmp/sentinel-setup/ca.crt
+  put_file "$i" "$VAULT/canary.bin" /tmp/sentinel-setup/canary.bin
+  on "$i" 'set -e
+    sudo systemctl stop sentinel-node 2>/dev/null || true
+    sudo sh -c "rm -rf /var/lib/sentinel/data*" # expanded by root: the folder is not readable for ubuntu
+    cd /tmp/sentinel-setup
+    sudo install -o root -g sentinel -m 0640 .env.toml node.crt node.key ca.crt canary.bin /etc/sentinel/
+    rm -rf /tmp/sentinel-setup
+    command -v iptables >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q iptables
+    sudo systemctl enable --now sentinel-node' >> "$LOG" 2>&1 || die "node $i: could not install the configuration"
+}
+# The monitoring certificate, on every node: a node cut off from the others can
+# still be asked about itself.
+install_monitor() {
+  on "$1" 'mkdir -p /home/ubuntu/client && chmod 700 /home/ubuntu/client'
+  put_file "$1" "$PKI/ops-monitor.crt" /home/ubuntu/client/ops-monitor.crt
+  put_file "$1" "$PKI/ops-monitor.key" /home/ubuntu/client/ops-monitor.key
+  put_file "$1" "$PKI/ca.crt" /home/ubuntu/client/ca.crt
+}
+release_installed() { on "$1" 'test -f /usr/local/share/sentinel-installed'; }
+
+cmd_setup() {
+  [ -n "$CLI" ] || die "no sentinel-cli: cargo build -p sentinel-cli, or set SENTINEL_CLI"
+  load_outputs
+  : > "$LOG"
+  local i
   for i in 1 2 3; do
-    on "$i" 'mkdir -p /home/ubuntu/client && chmod 700 /home/ubuntu/client'
-    put_file "$i" "$PKI/ops-monitor.crt" /home/ubuntu/client/ops-monitor.crt
-    put_file "$i" "$PKI/ops-monitor.key" /home/ubuntu/client/ops-monitor.key
-    put_file "$i" "$PKI/ca.crt" /home/ubuntu/client/ca.crt
+    log "node $i: ${IID[$i]} in ${AZ[$i]}, ${PUB[$i]} / ${PRIV[$i]}"
+    wait_for 600 on "$i" 'test -f /usr/local/share/sentinel-installed' || die "node $i: the release is not installed; see /var/log/sentinel-install.log there"
   done
+
+  rm -rf "$PKI" "$VAULT"
+  "$CLI" pki ca --out "$PKI" --cn "sentinel-aws-test-ca" >> "$LOG" || die "pki ca"
+  for i in 1 2 3; do
+    issue_node_cert "$i"
+  done
+  for who in alice-admin app-writer app-reader ops-monitor; do
+    "$CLI" pki issue --ca "$PKI" --out "$PKI" --cn "$who" --kind client >> "$LOG" || die "pki $who"
+  done
+  "$CLI" init --holder alice --holder bob --holder carol --threshold 2 --out "$VAULT" --format plain >> "$LOG" || die "init"
+
+  for i in 1 2 3; do install_node "$i"; done
+  # The application certificates go to node 1 only, where the harness reads and
+  # writes secrets.
+  for i in 1 2 3; do install_monitor "$i"; done
   for who in app-writer app-reader; do
     put_file 1 "$PKI/$who.crt" "/home/ubuntu/client/$who.crt"
     put_file 1 "$PKI/$who.key" "/home/ubuntu/client/$who.key"
@@ -533,6 +573,96 @@ scenario_bench() {
   check "sentinel-cli bench from node 1 against the leader (node $leader) ran" $? "$OUT/bench.json"
 }
 
+scenario_large() {
+  section "large: a 1 MiB secret, and a follower far behind on 100 kB values"
+  local leader f n i ok=0
+  leader=$(find_leader)
+  n=$(big_write "$leader" lgone 1 1048576 | grep -c .)
+  check "a 1 MiB secret is acknowledged" "$([ "$n" = 1 ] && echo 0 || echo 1)"
+  mapfile -t LARGE < <(bulk_write "$(find_leader)" lgafter 5)
+  check "small writes after it are acknowledged" "$([ "${#LARGE[@]}" = 5 ] && echo 0 || echo 1)" "${#LARGE[@]} of 5"
+  for i in 1 2 3; do wait_for 30 big_on "$i" lgone 1 1048576 || ok=1; done
+  check "it is on all three nodes, in three zones" "$ok"
+
+  leader_not_on_1
+  leader=$(find_leader); f=$([ "$leader" = 2 ] && echo 3 || echo 2)
+  on "$f" 'sudo systemctl stop sentinel-node'
+  n=$(big_write "$leader" lg 80 100000 | grep -c .)
+  check "80 values of 100 kB acknowledged while node $f is down" "$([ "$n" = 80 ] && echo 0 || echo 1)" "$n of 80"
+  on "$f" 'sudo systemctl start sentinel-node'
+  wait_for 90 unsealed "$f"
+  check "node $f comes back and unseals itself" $?
+  wait_for 60 big_on "$f" lg 80 100000
+  check "and catches up on all 80" $? "snapshots installed since it started: $(metric "$f" sentinel_raft_snapshots_installed_total)"
+}
+
+log_trimmed_past() { # INDEX (none given: not known, so no)
+  [ -n "$1" ] || return 1
+  local v; v=$(metric "$(find_leader)" sentinel_raft_snapshot_index)
+  [ "${v:-0}" -gt "$1" ]
+}
+voter_ids() { # NODE -> "1,2,3"
+  cli "$1" members list 2>/dev/null | sed -n '/^voters:/,$p' | grep -oE '^ +(node )?[0-9]+' | grep -oE '[0-9]+' | sort -n | paste -sd, -
+}
+scenario_replace() {
+  section "replace: an instance is destroyed; a new, empty one takes its id"
+  # Node 1 is where the harness reads and writes, so the victim is node 3, leader or not.
+  local v=3 i n out last t0 round old_iid=${IID[3]} old_priv=${PRIV[3]} keep1=${IID[1]} keep2=${IID[2]}
+  n=$(big_write "$(find_leader)" rp 280 100000 | grep -c .)
+  check "280 values of 100 kB acknowledged" "$([ "$n" = 280 ] && echo 0 || echo 1)" "$n of 280"
+  last=$(metric "$(find_leader)" sentinel_raft_commit_index)
+  for round in 1 2 3 4 5 6; do
+    log "filler writes, round $round"
+    on 1 "sentinel-cli bench --workers 16 --seconds 5 --phases write --keys 50 --prefix filler- --json --node https://${PRIV[$(find_leader)]}:$PORT \
+      --cert client/app-writer.crt --key client/app-writer.key --ca client/ca.crt" >> "$LOG" 2>&1
+    log_trimmed_past "$last" && break
+  done
+  check "the log is trimmed past them all, at the default threshold" "$(log_trimmed_past "$last" && echo 0 || echo 1)" "they end at index $last"
+
+  "${TF[@]}" apply -auto-approve -no-color -input=false -replace="aws_instance.node[\"$v\"]" \
+    -var "operator_cidr=$(operator_ip)/32" -var "ssh_public_key=$(cat "$KEY.pub")" >> "$LOG" 2>&1
+  check "terraform destroyed node $v's instance and made another" $?
+  load_outputs
+  check "and left the other two alone" "$([ "${IID[$v]}" != "$old_iid" ] && [ "${IID[1]}" = "$keep1" ] && [ "${IID[2]}" = "$keep2" ] && echo 0 || echo 1)" "$old_iid -> ${IID[$v]}, $old_priv -> ${PRIV[$v]}"
+  # AWS may hand the new instance the old public address, with a new host key.
+  ssh-keygen -R "${PUB[$v]}" -f "$OUT/known_hosts" >> "$LOG" 2>&1
+  wait_for 60 has_leader 1 2
+  out=$(cli "$(find_leader 1 2)" members remove --id "$v" 2>&1)
+  check "the lost node is removed" $? "$out"
+
+  wait_for 600 release_installed "$v"
+  check "the new instance downloaded, checked and installed the release by itself" $?
+  issue_node_cert "$v"
+  install_monitor "$v"
+  install_node "$v" true
+  wait_for 60 answers "$v"
+  check "it starts, empty, with join = true" $?
+  t0=$SECONDS
+  out=$(cli "$(find_leader 1 2)" members add --id "$v" --addr "https://${PRIV[$v]}:$PORT" 2>&1)
+  check "and is added back under the same id" $? "$((SECONDS - t0)) s; $out"
+  n=$(metric "$v" sentinel_raft_snapshots_installed_total)
+  check "it got the state as a snapshot, from another host" "$([ "${n:-0}" -ge 1 ] && echo 0 || echo 1)" "installed ${n:-?}"
+  wait_for 90 unsealed "$v"
+  check "it unsealed itself through KMS: nobody submitted a share" $?
+  wait_for 120 big_on "$v" rp 280 100000
+  check "it serves all 280 values" $?
+  check "every node lists voters 1, 2 and 3" "$([ "$(voter_ids 1)$(voter_ids 2)$(voter_ids 3)" = "1,2,31,2,31,2,3" ] && echo 0 || echo 1)" "$(voter_ids 1) / $(voter_ids 2) / $(voter_ids 3)"
+
+  # Nodes 1 and 2 still have the old address in their files: after a restart
+  # they must use the one from the log. Then node 3's vote has to count.
+  for i in 1 2; do restart_node "$i"; wait_for 90 unsealed "$i"; wait_for 30 has_leader; done
+  on 2 'sudo systemctl stop sentinel-node'
+  wait_for 60 has_leader 1 3
+  mapfile -t PAIR < <(bulk_write "$(find_leader 1 3)" pair 5)
+  check "nodes 1 and 3 alone take writes" "$([ "${#PAIR[@]}" = 5 ] && echo 0 || echo 1)" "${#PAIR[@]} of 5"
+  on 2 'sudo systemctl start sentinel-node'
+  wait_for 90 unsealed 2
+  wait_for 30 present_everywhere "${PAIR[@]}"
+  check "and node 2, back, has them too" $?
+  wait_for 40 audit_has 1 "audit log of node $v started over"
+  check "the others record that node $v's audit log started over" $?
+}
+
 final_checks() {
   section "final checks"
   local i ok
@@ -562,7 +692,7 @@ cmd_run() {
   log "run against ${IID[*]} in ${AZ[*]} ($REGION), release $TAG"
   KEYS=()
   local s
-  for s in ${SCENARIOS:-release smoke replicas kms reboot seal disabled cutoff lostlog partition bench}; do
+  for s in ${SCENARIOS:-release smoke replicas kms reboot seal disabled cutoff lostlog partition bench large replace}; do
     if [ "$s" != release ] && [ "$s" != smoke ]; then
       ensure_ready || { check "the cluster is ready before $s" 1; continue; }
     fi

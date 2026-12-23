@@ -206,5 +206,10 @@ resource "aws_instance" "node" {
   })
   user_data_replace_on_change = true
 
+  # A newer Ubuntu image must not replace running nodes on a later apply.
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   tags = { Name = "${var.name}-node${each.key}", SentinelNode = each.key }
 }

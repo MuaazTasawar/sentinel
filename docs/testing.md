@@ -31,14 +31,14 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-codec` | 7 |
 | `sentinel-storage` | 10 |
 | `sentinel-audit` | 31 + 5 |
-| `sentinel-consensus` | 172 |
+| `sentinel-consensus` | 176 |
 | `sentinel-anomaly` | 18 |
-| `sentinel-node` | 241 |
+| `sentinel-node` | 243 |
 | `sentinel-sim` | 26 + 8 + 4 + 2 + 7 + 8 |
 | `sentinel-cli` | 60 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 650 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 656 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -113,7 +113,7 @@ Two findings from building it, neither a mutation result: a hang in my own HTTP 
 | macOS | The **non-blocking** CI job built and tested phase 20a green, checked step by step on the pull request (not just the overall tick). It has been seen on one change only, and nobody has run the node on a Mac |
 | Real power loss and the fsync-before-rename ordering of snapshot and WAL replacement | The crash tests copy the data directory between the steps; they cannot cut power or reorder disk writes. The ordering is correct by construction (and was reviewed), but not something a test here can prove |
 | The weekly 10-minute `fuzz-long` workflow | Has never run |
-| Snapshots between real `sentinel-node` processes across **several hosts** | The real-process runs ([§11.5](#115-a-real-process-run-of-snapshots-phase-20b-step-4) on Linux, [§11.6](#116-the-real-process-scenarios-as-a-script-phase-21a) on Windows) used three nodes on one machine over loopback. Nothing about snapshots has been run with the real binaries over a real network, with real latency or a firewall, or with passphrase-protected shares instead of plain ones |
+| Snapshots between real `sentinel-node` processes across **several hosts** | The real-process runs ([§11.5](#115-a-real-process-run-of-snapshots-phase-20b-step-4) on Linux, [§11.6](#116-the-real-process-scenarios-as-a-script-phase-21a) on Windows) used three nodes on one machine over loopback, as did the larger runs of phase 57 ([§11.12](#1112-large-values-and-a-replaced-node-phase-57)). Nothing about sending a snapshot has been run with the real binaries over a real network, with real latency or a firewall, or with passphrase-protected shares instead of plain ones |
 | A cluster of mixed versions during an upgrade | Not tried; see [§5.13](concepts.md#513-log-compaction-and-snapshots-library-level-not-yet-in-the-node) |
 
 
@@ -317,3 +317,23 @@ What `run` checks, in this order:
 - **bench**: `sentinel-cli bench` on node 1 against the leader, across zones (numbers in `target/aws-cluster-test/bench.json`).
 
 At the end, every node's audit chain verifies, no node panicked, and every log is checked against the checkpoints taken during the run with `audit merge`.
+
+### 11.12 Large values, and a replaced node (phase 57)
+
+Two more scenarios of `scripts/cluster-test.ps1`, at the default `snapshot_threshold` of 1000. They are not in the default run; CI runs each in a step of its own.
+
+- **`large`** (13 checks): a 1 MiB secret is acknowledged and reaches every node; a follower is killed, 80 values of 100 kB are written, and it catches up from the log, not by a snapshot, and serves them all.
+- **`replace`** (17 checks): 280 values of 100 kB (about 28 MB), then small writes until the log is trimmed past them. Node 3 is killed and its data deleted. It is removed, started empty at another address with `join = true`, and added back under the same id. It must get the state by snapshot, unseal with the same shares, serve every value and vote: the other two are restarted with its old address in their configuration, one is stopped, and the remaining pair must take a write. The others must record that its audit log started over and still hold a copy of the lost one.
+
+**Four bugs they found, all in the node, all fixed in this phase** ([§5.6](concepts.md#56-raft-consensus)). v0.2.0 has all four; v0.2.1 is the first release without them.
+
+1. **A large secret could not be written, and a follower behind on medium ones could not catch up.** Appends had no byte limit, were sent as JSON, and met a 2 MiB body limit; the refusal was not logged. `large` failed 4 of 13 checks on the old code: the 1 MiB secret was never acknowledged, the leader changed about every 3 seconds, and the follower stayed at log index 16 while the leader was past 100.
+2. **A node added back under its old id caught up very slowly, or not at all.** The leader kept the progress of a removed node that never confirmed its own removal, as a dead one never does, and used it for the empty disk. After every batch it started again from the old position and went back one entry at a time. `replace` passed twice before this showed: with about 540 entries to replay after the snapshot, the node missed the 60-second limit and was not added. The add took 10 to 60 seconds before, and 6 to 8 in five runs after.
+3. **Every refusal moved the leader back by one entry only**, sending a whole batch each time. A follower now says where its log ends.
+4. **A large entry could cost the leader its place.** Each heartbeat sent another copy of the outstanding batch, so on a loaded machine the followers heard nothing for longer than an election timeout. One `large` run went through eight terms and lost the 1 MiB write; the three runs after the fix had one election each.
+
+Also changed: the checksum of a snapshot, which is computed while the Raft actor answers nobody, uses a table instead of going bit by bit (same result). In a debug build, writes stalled for over 5 seconds during a 28 MB snapshot and eight failed; in a release build, measured before the change, the slowest write of that phase took 0.45 seconds and none failed.
+
+Six new tests; 13 mutation checks, each fault caught. One was missed at first: a large batch never marked as finished, which would have blocked every later large value. The test now writes a second one.
+
+**Not verified:** any of this across hosts. `scripts/aws-cluster-test.sh` has the same two scenarios (`replace` there destroys an EC2 instance and has Terraform make another), checked by shellcheck only, never run. Nor: a cluster of mixed versions; a slow or lossy link; state near the 64 MiB snapshot limit; a value above 1 MiB through the whole cluster (the route is tested up to 4 MiB).
