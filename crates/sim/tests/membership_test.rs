@@ -176,6 +176,85 @@ fn a_removed_node_cut_off_before_it_learns_of_it_cannot_keep_disrupting_the_clus
     assert_converged(&w, &rest);
 }
 
+/// Advances one millisecond at a time and checks after each.
+fn advance_checked(w: &mut SimWorld, ms: u64, seed: u64) {
+    for _ in 0..ms {
+        advance(w, 1);
+        w.check_all().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
+/// Removes a node and, the moment the removal has committed, replaces it with
+/// an empty one under the same id: answers of the old one are often still on
+/// their way. Returns how many nodes were replaced.
+fn replace_run(seed: u64) -> u32 {
+    let ids = [1u64, 2, 3, 4];
+    let mut w = SimWorld::new(&ids, seed, ELECTION_RANGE, HEARTBEAT_MS, LATENCY_MS);
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x5EED);
+    advance(&mut w, 500);
+    w.network.loss_percent = [0, 10][rng.gen_range(0..2)];
+    w.network.duplicate_percent = [0, 25][rng.gen_range(0..2)];
+    let mut replaced = 0;
+    for round in 0..8 {
+        for i in 0..rng.gen_range(0..4) {
+            w.propose_to_leader(cmd(&format!("s{seed}-{round}-{i}")));
+        }
+        let Some(&l) = w.current_leaders().first() else {
+            advance_checked(&mut w, 200, seed);
+            continue;
+        };
+        if rng.gen_bool(0.3) {
+            // The empty node will need a snapshot.
+            let _ = w.snapshot(l, 0);
+        }
+        let out = *ids.iter().filter(|&&n| n != l).collect::<Vec<_>>()[rng.gen_range(0..3)];
+        let rest: Vec<u64> = ids.into_iter().filter(|&n| n != out).collect();
+        if w.change_membership(l, &rest).is_err() {
+            advance_checked(&mut w, 200, seed);
+            continue;
+        }
+        for _ in 0..400 {
+            advance_checked(&mut w, 1, seed);
+            let state = w.state_of(l);
+            if state.role != Role::Leader {
+                break;
+            }
+            if state.membership().is_joint() || state.commit_index < state.membership_index() {
+                continue;
+            }
+            w.replace_node(out);
+            // Through a learner, as the node does it, or straight away.
+            if rng.gen_bool(0.5) {
+                w.state_mut_for_tests(l).add_learner(out).unwrap();
+                advance_checked(&mut w, 60, seed);
+            }
+            let _ = w.change_membership(l, &ids);
+            replaced += 1;
+            break;
+        }
+        advance_checked(&mut w, 300, seed);
+    }
+
+    w.network.loss_percent = 0;
+    w.network.duplicate_percent = 0;
+    settle(&mut w);
+    // An election may have interrupted the last change: finish it.
+    if voters(&w) != ids {
+        change(&mut w, &ids);
+    }
+    w.propose_to_leader(cmd("last")).unwrap();
+    settle(&mut w);
+    w.check_all().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    assert_converged(&w, &ids);
+    replaced
+}
+
+#[test]
+fn a_node_replaced_the_moment_it_is_removed_is_never_mistaken_for_the_old_one() {
+    let replaced: u32 = (0..150).map(replace_run).sum();
+    assert!(replaced > 600, "only {replaced} nodes were replaced");
+}
+
 /// One random history: writes, partitions, loss, crashes, and membership
 /// changes that add fresh nodes and remove existing ones (the leader too).
 /// Returns how many changes were started.

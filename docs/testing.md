@@ -31,14 +31,14 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-codec` | 7 |
 | `sentinel-storage` | 10 |
 | `sentinel-audit` | 31 + 5 |
-| `sentinel-consensus` | 176 |
+| `sentinel-consensus` | 182 |
 | `sentinel-anomaly` | 18 |
 | `sentinel-node` | 243 |
-| `sentinel-sim` | 26 + 8 + 4 + 2 + 7 + 8 |
+| `sentinel-sim` | 27 + 8 + 5 + 2 + 7 + 8 |
 | `sentinel-cli` | 75 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 671 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 679 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -358,3 +358,19 @@ What it does is in [§5.25](concepts.md#525-checkpoints-in-a-public-transparency
 **Mutation checks:** 21 breakages of the module, all caught. The first run missed three (the log's id, the proof's stated root, the entry's kind); two tests were added or extended for them.
 
 **Not verified:** publishing on a schedule over weeks, a real cluster's checkpoints in the real log (the test one was made up), another log than Rekor (`--log-url` has met only the stand-in), and Rekor version 2, which is not supported.
+
+### 11.14 A late answer from a replaced node (phase 59)
+
+Found by reading the code, not by a failure. A leader matched the answers to its requests by node id and term. Suppose node 3 stores the entry that removes it but its answer is slow, its disk is lost, and an empty node is added back as node 3 in the same term. The late answer was then taken for the new node's.
+
+**Reproduced on v0.2.2's code** through the real Raft actor: the wait that `members add` relies on (`RaftHandle::catch_up`) ended with "holds everything up to entry 23" for an empty node that no message had reached (3 runs of 3).
+
+**What it could do.** The empty node became a voter before it was caught up, so until it was, losing one more node could stop writes. **It could not lose an acknowledged write**, by this argument rather than by a test: a late answer only covers entries sent before the node was added back, those come before the change that adds it, and that change commits only with a real majority of the old configuration.
+
+**The fix** is a number for each tracking of a peer ([§5.6](concepts.md#56-raft-consensus)). It covers appends and snapshots, and a node added back without being a learner first.
+
+The simulator can now replace a node (`SimWorld::replace_node`), and checks after every step that **no leader believes a follower holds more of the log than it does** (`check_progress`, part of `check_all`). The new scenario removes a node and replaces it the moment the removal commits, with loss, duplication and snapshots, over 150 seeds.
+
+Eight new tests. **Mutation checks:** 11 breakages of the fix, all caught. The first run missed one, the number passed on with the answer to a snapshot; a test was added for it. The simulator by itself catches the one that puts the old behaviour back for appends, but not the one for snapshots.
+
+**Not verified:** the same sequence on real processes, where the answer has to be late by just the right amount (an append is given 5 seconds unless it is large, a snapshot longer).

@@ -17,6 +17,7 @@ Everything planned is done except OCSP, which was left out on purpose: revocatio
 - [x] A real multi-node run with the real binaries that kills nodes around a snapshot (phase 20b, step 4; [§11.5](testing.md#115-a-real-process-run-of-snapshots-phase-20b-step-4)).
 - [x] The same run with the default threshold and larger state, and a node replaced after losing its disk, on one machine (phase 57, [§11.12](testing.md#1112-large-values-and-a-replaced-node-phase-57)).
 - [x] The same across hosts: three EC2 instances in three availability zones, one of them destroyed and replaced (phase 57, [§11.12](testing.md#1112-large-values-and-a-replaced-node-phase-57)).
+- [x] A late answer from a removed node no longer counts for the one that replaced it (phase 59, [§11.14](testing.md#1114-a-late-answer-from-a-replaced-node-phase-59)).
 - [x] Bind every stored value to its secret name with AES-GCM associated data (phase 31).
 - [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).
 - [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).
