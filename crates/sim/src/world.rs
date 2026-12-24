@@ -40,6 +40,7 @@ enum Event {
         to: u64,
         from: u64,
         req: AppendEntriesRequest,
+        tracking: u64,
     },
     /// Carries a description of the request it answers, exactly as the real
     /// actor does, so late, duplicated and reordered replies are handled the
@@ -48,6 +49,7 @@ enum Event {
         to: u64,
         from: u64,
         resp: AppendEntriesResponse,
+        sent_tracking: u64,
         sent_term: u64,
         sent_prev: u64,
         sent_len: u64,
@@ -56,11 +58,13 @@ enum Event {
         to: u64,
         from: u64,
         req: InstallSnapshotRequest,
+        tracking: u64,
     },
     InstallSnapshotResp {
         to: u64,
         from: u64,
         resp: InstallSnapshotResponse,
+        sent_tracking: u64,
         sent_term: u64,
         sent_index: u64,
     },
@@ -461,6 +465,20 @@ impl SimWorld {
         self.reset_election_timer(node);
     }
 
+    /// Loses `node`'s disk and starts an empty node under the same id, as an
+    /// operator does with [`add_node`](Self::add_node). Only a node that the
+    /// cluster has removed may be replaced this way. Messages it sent or was
+    /// sent earlier are still on their way.
+    pub fn replace_node(&mut self, node: u64) {
+        self.nodes.remove(&node).expect("the node exists");
+        self.up.remove(&node);
+        self.persisted.remove(&node);
+        self.snapshots.remove(&node);
+        self.last_leader_contact.remove(&node);
+        self.crash_on_next_install.remove(&node);
+        self.add_node(node);
+    }
+
     /// Asks `node` (which must be the leader) to move the cluster to
     /// `voters`. Returns the index of the joint configuration entry; the
     /// leader appends the final one by itself once that commits.
@@ -674,6 +692,7 @@ impl SimWorld {
     }
 
     fn replicate_to(&mut self, leader: u64, peer: u64) {
+        let tracking = self.nodes[&leader].tracking_of(peer);
         if self.nodes[&leader].needs_snapshot(peer) {
             // The entries this peer needs were compacted away.
             let sent = match self.snapshots.get(&leader) {
@@ -696,6 +715,7 @@ impl SimWorld {
                         to: peer,
                         from: leader,
                         req,
+                        tracking,
                     },
                 );
             }
@@ -711,6 +731,7 @@ impl SimWorld {
                 to: peer,
                 from: leader,
                 req,
+                tracking,
             },
         );
     }
@@ -898,7 +919,12 @@ impl SimWorld {
                 }
             }
 
-            Event::AppendEntries { to, from, req } => {
+            Event::AppendEntries {
+                to,
+                from,
+                req,
+                tracking,
+            } => {
                 if !self.up.contains(&to) {
                     return;
                 }
@@ -920,6 +946,7 @@ impl SimWorld {
                         to: from,
                         from: to,
                         resp,
+                        sent_tracking: tracking,
                         sent_term,
                         sent_prev,
                         sent_len,
@@ -931,6 +958,7 @@ impl SimWorld {
                 to,
                 from,
                 resp,
+                sent_tracking,
                 sent_term,
                 sent_prev,
                 sent_len,
@@ -943,7 +971,14 @@ impl SimWorld {
                     .nodes
                     .get_mut(&to)
                     .unwrap()
-                    .handle_append_entries_response(from, sent_term, sent_prev, sent_len, resp);
+                    .handle_append_entries_response(
+                        from,
+                        sent_tracking,
+                        sent_term,
+                        sent_prev,
+                        sent_len,
+                        resp,
+                    );
                 if was_leader && self.nodes[&to].role != Role::Leader {
                     self.reset_election_timer(to);
                 }
@@ -955,7 +990,12 @@ impl SimWorld {
                 }
             }
 
-            Event::InstallSnapshot { to, from, req } => {
+            Event::InstallSnapshot {
+                to,
+                from,
+                req,
+                tracking,
+            } => {
                 if !self.up.contains(&to) {
                     return;
                 }
@@ -1004,6 +1044,7 @@ impl SimWorld {
                         to: from,
                         from: to,
                         resp: decision.response,
+                        sent_tracking: tracking,
                         sent_term,
                         sent_index,
                     },
@@ -1014,6 +1055,7 @@ impl SimWorld {
                 to,
                 from,
                 resp,
+                sent_tracking,
                 sent_term,
                 sent_index,
             } => {
@@ -1025,7 +1067,13 @@ impl SimWorld {
                     .nodes
                     .get_mut(&to)
                     .unwrap()
-                    .handle_install_snapshot_response(from, sent_term, sent_index, resp);
+                    .handle_install_snapshot_response(
+                        from,
+                        sent_tracking,
+                        sent_term,
+                        sent_index,
+                        resp,
+                    );
                 if was_leader && self.nodes[&to].role != Role::Leader {
                     self.reset_election_timer(to);
                 }
@@ -1294,11 +1342,36 @@ impl SimWorld {
         self.nodes[&node].log.snapshot_index()
     }
 
+    /// A leader never believes a follower holds more of the log than it
+    /// does. (A follower that has moved on to a later term may since have
+    /// replaced entries, so an old leader's view of it is not judged.)
+    pub fn check_progress(&self) -> Result<(), String> {
+        for (leader, state) in &self.nodes {
+            if state.role != Role::Leader || !self.up.contains(leader) {
+                continue;
+            }
+            for peer in state.peers() {
+                let Some(follower) = self.nodes.get(&peer) else {
+                    continue;
+                };
+                let (_, matched) = state.replication_progress(peer).unwrap_or((0, 0));
+                let holds = follower.log.last_index();
+                if follower.current_term <= state.current_term && matched > holds {
+                    return Err(format!(
+                        "replication progress: leader {leader} believes node {peer} holds the log up to {matched}, but it ends at {holds}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Every safety property at once.
     pub fn check_all(&self) -> Result<(), String> {
         self.check_election_safety()?;
         self.check_log_matching()?;
         self.check_state_machine_safety()?;
+        self.check_progress()?;
         self.check_snapshot_consistency()
     }
 }
@@ -1399,6 +1472,23 @@ mod tests {
             w.violations()
         );
         assert!(w.check_state_machine_safety().is_err());
+    }
+
+    #[test]
+    fn the_progress_check_catches_a_leader_that_believes_too_much() {
+        let mut w = world_with_commits(3);
+        let leader = w.current_leaders()[0];
+        let follower = w.node_ids().into_iter().find(|&n| n != leader).unwrap();
+        w.check_progress().unwrap();
+        w.nodes.insert(follower, RaftState::new(follower));
+        let err = w.check_progress().unwrap_err();
+        assert!(err.contains("replication progress"), "{err}");
+        // A leader that is down, or behind the follower's term, is not judged.
+        w.nodes.get_mut(&follower).unwrap().current_term = 99;
+        w.check_progress().unwrap();
+        w.nodes.get_mut(&follower).unwrap().current_term = 0;
+        w.crash(leader);
+        w.check_progress().unwrap();
     }
 
     #[test]

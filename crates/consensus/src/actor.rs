@@ -192,6 +192,8 @@ enum RaftMessage {
     /// A follower's answer to an AppendEntries this leader sent.
     AppendResult {
         peer: u64,
+        /// [`RaftState::tracking_of`] the peer when the request was sent.
+        sent_tracking: u64,
         sent_term: u64,
         sent_round: u64,
         sent_prev_index: u64,
@@ -223,6 +225,8 @@ enum RaftMessage {
     /// The outcome of a snapshot this leader sent (`None`: it did not arrive).
     SnapshotResult {
         peer: u64,
+        /// [`RaftState::tracking_of`] the peer when the request was sent.
+        sent_tracking: u64,
         sent_term: u64,
         sent_index: u64,
         resp: Option<InstallSnapshotResponse>,
@@ -867,6 +871,7 @@ fn replicate_to(
     }
     let transport = transport.clone();
     let reply_tx = self_tx.clone();
+    let sent_tracking = state.tracking_of(peer);
     tokio::spawn(async move {
         let sent_term = req.term;
         let sent_prev_index = req.prev_log_index;
@@ -874,6 +879,7 @@ fn replicate_to(
         let msg = match transport.send_append_entries(peer, req).await {
             Ok(resp) => RaftMessage::AppendResult {
                 peer,
+                sent_tracking,
                 sent_term,
                 sent_round: round,
                 sent_prev_index,
@@ -924,6 +930,7 @@ fn send_snapshot(
     snapshots.in_flight.insert(peer);
     let transport = transport.clone();
     let reply_tx = self_tx.clone();
+    let sent_tracking = state.tracking_of(peer);
     tokio::spawn(async move {
         let sent_term = req.term;
         let sent_index = req.last_included_index;
@@ -939,6 +946,7 @@ fn send_snapshot(
         let _ = reply_tx
             .send(RaftMessage::SnapshotResult {
                 peer,
+                sent_tracking,
                 sent_term,
                 sent_index,
                 resp,
@@ -1206,7 +1214,7 @@ fn spawn_inner(
                                 }
                             }
                         }
-                        RaftMessage::AppendResult { peer, sent_term, sent_round, sent_prev_index, sent_len, large, resp } => {
+                        RaftMessage::AppendResult { peer, sent_tracking, sent_term, sent_round, sent_prev_index, sent_len, large, resp } => {
                             // Any answer in this leader's own term, success or
                             // not, says the peer still follows it.
                             if state.role == Role::Leader
@@ -1216,7 +1224,7 @@ fn spawn_inner(
                                 read_acks.record(sent_term, peer, sent_round);
                             }
                             let was_leader = state.role == Role::Leader;
-                            let outcome = state.handle_append_entries_response(peer, sent_term, sent_prev_index, sent_len, resp);
+                            let outcome = state.handle_append_entries_response(peer, sent_tracking, sent_term, sent_prev_index, sent_len, resp);
                             persist!();
                             if was_leader && state.role != Role::Leader {
                                 // Deposed by a higher term: restart the
@@ -1309,7 +1317,7 @@ fn spawn_inner(
                             };
                             let _ = reply.send(result);
                         }
-                        RaftMessage::SnapshotResult { peer, sent_term, sent_index, resp } => {
+                        RaftMessage::SnapshotResult { peer, sent_tracking, sent_term, sent_index, resp } => {
                             snapshot_sender.in_flight.remove(&peer);
                             match resp {
                                 None => {
@@ -1323,7 +1331,7 @@ fn spawn_inner(
                                     snapshot_sender.retry_after.remove(&peer);
                                     let acked = resp.success;
                                     let was_leader = state.role == Role::Leader;
-                                    let outcome = state.handle_install_snapshot_response(peer, sent_term, sent_index, resp);
+                                    let outcome = state.handle_install_snapshot_response(peer, sent_tracking, sent_term, sent_index, resp);
                                     persist!();
                                     if acked {
                                         status.sent += 1;
@@ -1459,7 +1467,7 @@ mod tests {
     use crate::persist::MemoryStore;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex as StdMutex;
-    use tokio::sync::Mutex;
+    use tokio::sync::{Mutex, watch};
 
     /// An in-process network between Raft actors whose links can be cut:
     /// an isolated node can neither send nor receive anything.
@@ -1827,6 +1835,204 @@ mod tests {
                 .membership
                 .is_voter(4)
         );
+    }
+
+    /// `Net`, except that while `hold` is set the answers of `slow` travel
+    /// slowly: of the appends with entries sent to it only those that end in
+    /// a final configuration arrive, and their answers, like those to
+    /// snapshots, wait until it is cleared.
+    struct SlowAnswers {
+        inner: NodeTransport,
+        slow: Arc<AtomicUsize>,
+        hold: watch::Receiver<bool>,
+        waiting: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for SlowAnswers {
+        async fn send_request_vote(
+            &self,
+            peer: u64,
+            req: RequestVoteRequest,
+        ) -> Result<RequestVoteResponse, TransportError> {
+            self.inner.send_request_vote(peer, req).await
+        }
+        async fn send_append_entries(
+            &self,
+            peer: u64,
+            req: AppendEntriesRequest,
+        ) -> Result<AppendEntriesResponse, TransportError> {
+            let mut hold = self.hold.clone();
+            if !*hold.borrow()
+                || peer != self.slow.load(Ordering::SeqCst) as u64
+                || req.entries.is_empty()
+            {
+                return self.inner.send_append_entries(peer, req).await;
+            }
+            let removes = req.entries.last().is_some_and(|e| {
+                is_config_command(&e.command)
+                    && Membership::decode(&e.command).is_ok_and(|m| !m.is_joint())
+            });
+            if !removes {
+                return Err(TransportError::Unreachable(peer));
+            }
+            let answer = self.inner.send_append_entries(peer, req).await?;
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let _ = hold.wait_for(|held| !held).await;
+            Ok(answer)
+        }
+        async fn send_install_snapshot(
+            &self,
+            peer: u64,
+            req: InstallSnapshotRequest,
+        ) -> Result<InstallSnapshotResponse, TransportError> {
+            let mut hold = self.hold.clone();
+            let answer = self.inner.send_install_snapshot(peer, req).await?;
+            if *hold.borrow() && peer == self.slow.load(Ordering::SeqCst) as u64 {
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                let _ = hold.wait_for(|held| !held).await;
+            }
+            Ok(answer)
+        }
+    }
+
+    /// Voters `ids` whose answers can be made slow, and the controls for it.
+    async fn spawn_with_slow_answers(
+        ids: &[u64],
+    ) -> (
+        Cluster,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        watch::Sender<bool>,
+    ) {
+        let mut c = spawn_cluster(&[], Duration::from_millis(20), FAST).await;
+        let slow = Arc::new(AtomicUsize::new(0));
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let (hold_tx, hold) = watch::channel(false);
+        for &id in ids {
+            let (handle, rx) = spawn_raft_actor_persistent(
+                id,
+                ids.iter().copied().filter(|&p| p != id).collect(),
+                Arc::new(SlowAnswers {
+                    inner: NodeTransport {
+                        from: id,
+                        net: c.net.clone(),
+                    },
+                    slow: slow.clone(),
+                    hold: hold.clone(),
+                    waiting: waiting.clone(),
+                }),
+                Duration::from_millis(20),
+                FAST,
+                Box::new(MemoryStore::new()),
+            )
+            .unwrap();
+            c.net.handles.lock().await.insert(id, handle.clone());
+            c.handles.insert(id, handle);
+            c.applied_rx.insert(id, rx);
+        }
+        (c, slow, waiting, hold_tx)
+    }
+
+    async fn wait_until_an_answer_is_held(waiting: &AtomicUsize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while waiting.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "no answer is on its way");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_to_a_snapshot_does_not_vouch_for_a_replaced_node_either() {
+        let voters = [1u64, 2];
+        let (mut c, slow, waiting, hold_tx) = spawn_with_slow_answers(&voters).await;
+        for i in 0..20 {
+            c.propose_ok(&voters, format!("w{i}").as_bytes()).await;
+        }
+        // The whole log is in the snapshot, so its answer vouches for all.
+        let leader = c.wait_for_leader(&voters).await;
+        let (_, _, committed) = c.handles[&leader].inspect().await;
+        c.handles[&leader]
+            .compact(committed, b"image".to_vec())
+            .await
+            .unwrap();
+
+        // Node 3 installs it, but its answer is slow and the add gives up.
+        slow.store(3, Ordering::SeqCst);
+        hold_tx.send(true).unwrap();
+        c.join(3).await;
+        let handle = c.handles[&leader].clone();
+        assert!(
+            handle
+                .catch_up(3, Duration::from_millis(500))
+                .await
+                .is_err()
+        );
+        wait_until_an_answer_is_held(&waiting).await;
+        handle.drop_learner(3).await;
+
+        // Its disk is lost, and an empty node that nothing reaches takes over.
+        c.isolate(3);
+        c.handles.remove(&3).unwrap().shutdown().await;
+        c.ids.retain(|&id| id != 3);
+        c.join(3).await;
+        let add = tokio::spawn(async move { handle.catch_up(3, Duration::from_secs(1)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        hold_tx.send(false).unwrap();
+        let early = add.await.unwrap();
+        assert!(early.is_err(), "an empty node was vouched for: {early:?}");
+
+        c.heal();
+        c.handles[&leader]
+            .catch_up(3, Duration::from_secs(10))
+            .await
+            .expect("caught up by a snapshot of its own");
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_from_a_removed_node_does_not_vouch_for_the_one_that_replaced_it() {
+        let ids = [1u64, 2, 3];
+        let (mut c, slow, waiting, hold_tx) = spawn_with_slow_answers(&ids).await;
+        for i in 0..20 {
+            c.propose_ok(&ids, format!("w{i}").as_bytes()).await;
+        }
+        let leader = c.wait_for_leader(&ids).await;
+        let replaced = ids.into_iter().find(|&id| id != leader).unwrap();
+        let rest: Vec<u64> = ids.into_iter().filter(|&id| id != replaced).collect();
+
+        // The node stores the entry that removes it, but its answer is slow.
+        slow.store(replaced as usize, Ordering::SeqCst);
+        hold_tx.send(true).unwrap();
+        c.change_ok(&rest, &rest).await;
+        wait_until_an_answer_is_held(&waiting).await;
+
+        // It loses its disk. An empty node takes its id; nothing reaches that
+        // one yet, so whatever the leader hears is from the old one.
+        c.isolate(replaced);
+        c.handles.remove(&replaced).unwrap().shutdown().await;
+        c.join(replaced).await;
+        let add = {
+            let handle = c.handles[&leader].clone();
+            tokio::spawn(async move { handle.catch_up(replaced, Duration::from_secs(1)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        hold_tx.send(false).unwrap();
+        let early = add.await.unwrap();
+        assert!(
+            early.is_err(),
+            "an empty node nobody has reached was reported as holding the log: {early:?}"
+        );
+
+        // Once it can be reached it is caught up for real, and added.
+        c.heal();
+        c.handles[&leader]
+            .catch_up(replaced, Duration::from_secs(5))
+            .await
+            .expect("caught up from scratch");
+        c.wait_until_everyone_applied(&[replaced], 20).await;
+        c.change_ok(&rest, &ids).await;
+        c.propose_ok(&ids, b"after").await;
+        c.wait_until_everyone_applied(&[replaced], 21).await;
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ConsensusError;
@@ -77,6 +78,13 @@ pub struct RaftState {
     next_index: HashMap<u64, u64>,
     /// Leader-only: the highest index known to be replicated on each peer.
     match_index: HashMap<u64, u64>,
+    /// Leader-only: which tracking of each peer `next_index` and
+    /// `match_index` belong to. A node that is removed, wiped and added back
+    /// under its id is tracked anew, with a new number, so a late answer from
+    /// the node it replaced is not taken for its own.
+    tracking: HashMap<u64, u64>,
+    /// The last number given out in `tracking`. Never reused.
+    last_tracking: u64,
     /// The configuration in force: the latest configuration entry in the log,
     /// committed or not, or `base_membership` if the log holds none.
     membership: Membership,
@@ -125,6 +133,8 @@ impl RaftState {
             votes_received: HashSet::new(),
             next_index: HashMap::new(),
             match_index: HashMap::new(),
+            tracking: HashMap::new(),
+            last_tracking: 0,
             membership: Self::solo(node_id),
             membership_at: (0, 0),
             base_membership: Self::solo(node_id),
@@ -274,6 +284,13 @@ impl RaftState {
             self.retiring.extend(before.difference(&after).copied());
             let me = self.node_id;
             self.retiring.retain(|id| !after.contains(id) && *id != me);
+            // Added without having been a learner first: whatever is known
+            // of an earlier node with this id says nothing about this one.
+            for id in after.difference(&before) {
+                if !self.learners.contains(id) {
+                    self.forget_progress(*id);
+                }
+            }
             self.learners.retain(|id| !after.contains(id));
         } else {
             self.retiring.clear();
@@ -294,9 +311,29 @@ impl RaftState {
         for &p in &peers {
             self.next_index.entry(p).or_insert(next);
             self.match_index.entry(p).or_insert(0);
+            if let Entry::Vacant(e) = self.tracking.entry(p) {
+                self.last_tracking += 1;
+                e.insert(self.last_tracking);
+            }
         }
         self.next_index.retain(|p, _| peers.contains(p));
         self.match_index.retain(|p, _| peers.contains(p));
+        self.tracking.retain(|p, _| peers.contains(p));
+    }
+
+    /// Leader-only: drops what is known of `peer`'s log. Answers to requests
+    /// sent to it so far no longer count.
+    fn forget_progress(&mut self, peer: u64) {
+        self.next_index.remove(&peer);
+        self.match_index.remove(&peer);
+        self.tracking.remove(&peer);
+    }
+
+    /// Leader-only: the number of the current tracking of `peer` (0 if it is
+    /// not tracked). Take it when a request is sent and pass it back with the
+    /// answer.
+    pub fn tracking_of(&self, peer: u64) -> u64 {
+        self.tracking.get(&peer).copied().unwrap_or(0)
     }
 
     /// Leader-only: forgets removed nodes that now hold the entry that
@@ -339,8 +376,7 @@ impl RaftState {
             // confirmed its removal (its disk was lost, say). The one that
             // comes back under its id may hold nothing: start from scratch.
             self.retiring.remove(&node);
-            self.next_index.remove(&node);
-            self.match_index.remove(&node);
+            self.forget_progress(node);
             self.sync_progress();
         }
         Ok(())
@@ -638,6 +674,7 @@ impl RaftState {
         self.learners.clear();
         self.next_index.clear();
         self.match_index.clear();
+        self.tracking.clear();
         self.sync_progress();
         self.log.append_new(self.current_term, Vec::new());
         self.advance_commit_index();
@@ -694,10 +731,13 @@ impl RaftState {
     /// `sent_term`, `sent_prev_index` and `sent_len` describe the request the
     /// reply answers, so replies that arrive late, duplicated or reordered
     /// are handled correctly (progress only ever moves forward on success,
-    /// and a rejection only backs up once per request).
+    /// and a rejection only backs up once per request). `sent_tracking` is
+    /// [`tracking_of`](Self::tracking_of) the peer when the request was sent:
+    /// an answer from before the peer was replaced changes nothing.
     pub fn handle_append_entries_response(
         &mut self,
         peer: u64,
+        sent_tracking: u64,
         sent_term: u64,
         sent_prev_index: u64,
         sent_len: u64,
@@ -710,6 +750,7 @@ impl RaftState {
         if self.role != Role::Leader
             || sent_term != self.current_term
             || resp.term != self.current_term
+            || sent_tracking != self.tracking_of(peer)
         {
             return outcome;
         }
@@ -829,10 +870,13 @@ impl RaftState {
 
     /// Leader-only: folds a follower's reply to a snapshot into replication
     /// progress. `sent_term` and `sent_index` describe the request being
-    /// answered, so late or duplicated replies are harmless.
+    /// answered, so late or duplicated replies are harmless; `sent_tracking`
+    /// is as in
+    /// [`handle_append_entries_response`](Self::handle_append_entries_response).
     pub fn handle_install_snapshot_response(
         &mut self,
         peer: u64,
+        sent_tracking: u64,
         sent_term: u64,
         sent_index: u64,
         resp: InstallSnapshotResponse,
@@ -842,6 +886,7 @@ impl RaftState {
         if self.role != Role::Leader
             || sent_term != self.current_term
             || resp.term != self.current_term
+            || sent_tracking != self.tracking_of(peer)
             || !resp.success
         {
             return outcome;
@@ -996,6 +1041,38 @@ impl RaftState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers to requests sent since the peer was last tracked anew.
+    impl RaftState {
+        fn append_answer(
+            &mut self,
+            peer: u64,
+            sent_term: u64,
+            sent_prev_index: u64,
+            sent_len: u64,
+            resp: AppendEntriesResponse,
+        ) -> ReplicationOutcome {
+            let tracking = self.tracking_of(peer);
+            self.handle_append_entries_response(
+                peer,
+                tracking,
+                sent_term,
+                sent_prev_index,
+                sent_len,
+                resp,
+            )
+        }
+        fn snapshot_answer(
+            &mut self,
+            peer: u64,
+            sent_term: u64,
+            sent_index: u64,
+            resp: InstallSnapshotResponse,
+        ) -> ReplicationOutcome {
+            let tracking = self.tracking_of(peer);
+            self.handle_install_snapshot_response(peer, tracking, sent_term, sent_index, resp)
+        }
+    }
     use crate::rpc::AppendEntriesRequest;
 
     #[test]
@@ -1390,7 +1467,7 @@ mod tests {
         assert_eq!(req.leader_commit, 0);
 
         // After peer 2 acknowledges everything, the next message is a heartbeat.
-        s.handle_append_entries_response(2, 1, 0, 3, ok(3, 1));
+        s.append_answer(2, 1, 0, 3, ok(3, 1));
         let hb = s.build_append_entries(2).unwrap();
         assert_eq!((hb.prev_log_index, hb.prev_log_term), (3, 1));
         assert!(hb.entries.is_empty());
@@ -1421,7 +1498,7 @@ mod tests {
         let mut s = leader_of(1, 1, &[2, 3]);
         s.append_as_leader(b"a".to_vec()).unwrap(); // index 2
 
-        let out = s.handle_append_entries_response(2, 1, 0, 2, ok(2, 1));
+        let out = s.append_answer(2, 1, 0, 2, ok(2, 1));
         assert!(
             out.commit_advanced,
             "leader + one peer is a majority of three"
@@ -1429,7 +1506,7 @@ mod tests {
         assert_eq!(s.commit_index, 2);
 
         // The second peer acknowledging later changes nothing further.
-        let out = s.handle_append_entries_response(3, 1, 0, 2, ok(2, 1));
+        let out = s.append_answer(3, 1, 0, 2, ok(2, 1));
         assert!(!out.commit_advanced);
         assert_eq!(s.commit_index, 2);
     }
@@ -1438,9 +1515,9 @@ mod tests {
     fn five_node_leader_needs_three_replicas_not_two() {
         let mut s = leader_of(1, 1, &[2, 3, 4, 5]);
         s.append_as_leader(b"a".to_vec()).unwrap(); // index 2
-        s.handle_append_entries_response(2, 1, 0, 2, ok(2, 1));
+        s.append_answer(2, 1, 0, 2, ok(2, 1));
         assert_eq!(s.commit_index, 0, "2 of 5 is not a majority");
-        s.handle_append_entries_response(3, 1, 0, 2, ok(2, 1));
+        s.append_answer(3, 1, 0, 2, ok(2, 1));
         assert_eq!(s.commit_index, 2, "3 of 5 is");
     }
 
@@ -1457,14 +1534,14 @@ mod tests {
         s.on_elected(); // appends the term-2 no-op at index 2
 
         // A majority acknowledges only the old entry.
-        s.handle_append_entries_response(2, 2, 0, 1, ok(1, 2));
+        s.append_answer(2, 2, 0, 1, ok(1, 2));
         assert_eq!(
             s.commit_index, 0,
             "index 1 is from term 1; it must not commit by replica count"
         );
 
         // Once a majority holds the current-term no-op, both commit together.
-        s.handle_append_entries_response(2, 2, 0, 2, ok(2, 2));
+        s.append_answer(2, 2, 0, 2, ok(2, 2));
         assert_eq!(s.commit_index, 2);
     }
 
@@ -1475,14 +1552,14 @@ mod tests {
         s.append_as_leader(b"b".to_vec()).unwrap(); // log: 1..=3, next_index[2] = 1
 
         // Pretend peer 2 had been caught up to 3, then we learn it lacks entry 3.
-        s.handle_append_entries_response(2, 1, 0, 3, ok(3, 1));
+        s.append_answer(2, 1, 0, 3, ok(3, 1));
         assert_eq!(s.replication_progress(2), Some((4, 3)));
-        let out = s.handle_append_entries_response(2, 1, 3, 0, rejected(1));
+        let out = s.append_answer(2, 1, 3, 0, rejected(1));
         assert!(out.retry_now);
         assert_eq!(s.replication_progress(2).unwrap().0, 3);
 
         // A duplicate of the same rejection must not back up again.
-        let out = s.handle_append_entries_response(2, 1, 3, 0, rejected(1));
+        let out = s.append_answer(2, 1, 3, 0, rejected(1));
         assert!(!out.retry_now);
         assert_eq!(s.replication_progress(2).unwrap().0, 3);
     }
@@ -1511,7 +1588,7 @@ mod tests {
     #[test]
     fn next_index_never_drops_below_one() {
         let mut s = leader_of(1, 1, &[2, 3]);
-        let out = s.handle_append_entries_response(2, 1, 0, 0, rejected(1));
+        let out = s.append_answer(2, 1, 0, 0, rejected(1));
         assert!(!out.retry_now);
         assert_eq!(s.replication_progress(2).unwrap().0, 1);
     }
@@ -1521,16 +1598,16 @@ mod tests {
         let mut s = leader_of(1, 1, &[2, 3]);
         s.append_as_leader(b"a".to_vec()).unwrap();
         s.append_as_leader(b"b".to_vec()).unwrap();
-        s.handle_append_entries_response(2, 1, 0, 3, ok(3, 1));
+        s.append_answer(2, 1, 0, 3, ok(3, 1));
         // An older, smaller ack arrives afterwards.
-        s.handle_append_entries_response(2, 1, 0, 1, ok(1, 1));
+        s.append_answer(2, 1, 0, 1, ok(1, 1));
         assert_eq!(s.replication_progress(2), Some((4, 3)));
     }
 
     #[test]
     fn a_reply_with_a_higher_term_deposes_the_leader() {
         let mut s = leader_of(1, 1, &[2, 3]);
-        let out = s.handle_append_entries_response(
+        let out = s.append_answer(
             2,
             1,
             0,
@@ -1550,7 +1627,7 @@ mod tests {
     fn a_reply_to_a_request_from_an_earlier_term_is_ignored() {
         let mut s = leader_of(1, 3, &[2, 3]);
         let before = s.replication_progress(2);
-        let out = s.handle_append_entries_response(2, 2, 0, 1, ok(1, 2));
+        let out = s.append_answer(2, 2, 0, 1, ok(1, 2));
         assert_eq!(out, ReplicationOutcome::default());
         assert_eq!(s.replication_progress(2), before);
         assert_eq!(s.role, Role::Leader);
@@ -1562,10 +1639,10 @@ mod tests {
         // back in term 2 (during an earlier leadership) with a rejection. It
         // says nothing about our current log, so it must not move next_index.
         let mut s = leader_of(1, 3, &[2, 3]);
-        s.handle_append_entries_response(2, 3, 0, 1, ok(1, 3));
+        s.append_answer(2, 3, 0, 1, ok(1, 3));
         assert_eq!(s.replication_progress(2), Some((2, 1)));
 
-        let out = s.handle_append_entries_response(2, 2, 1, 0, rejected(3));
+        let out = s.append_answer(2, 2, 1, 0, rejected(3));
         assert_eq!(out, ReplicationOutcome::default());
         assert_eq!(
             s.replication_progress(2),
@@ -1581,7 +1658,7 @@ mod tests {
             s.append_as_leader(vec![i + 1]).unwrap();
         }
         // The peer acknowledged only the first 2 of 6 entries.
-        let out = s.handle_append_entries_response(2, 1, 0, 2, ok(2, 1));
+        let out = s.append_answer(2, 1, 0, 2, ok(2, 1));
         assert!(out.retry_now);
         assert_eq!(s.replication_progress(2), Some((3, 2)));
     }
@@ -1590,7 +1667,7 @@ mod tests {
     fn a_new_leader_forgets_the_previous_terms_replication_progress() {
         let mut s = leader_of(1, 1, &[2, 3]);
         s.append_as_leader(b"a".to_vec()).unwrap();
-        s.handle_append_entries_response(2, 1, 0, 2, ok(2, 1));
+        s.append_answer(2, 1, 0, 2, ok(2, 1));
         // Lose leadership, then win again in a later term.
         s.handle_request_vote(RequestVoteRequest {
             term: 2,
@@ -1627,7 +1704,7 @@ mod tests {
         for c in 1..=5u8 {
             s.append_as_leader(vec![c]).unwrap();
         }
-        s.handle_append_entries_response(2, 1, 0, 6, ok(6, 1));
+        s.append_answer(2, 1, 0, 6, ok(6, 1));
         assert_eq!(s.commit_index, 6);
         assert_eq!(s.take_newly_committed().len(), 6);
         s
@@ -1669,7 +1746,7 @@ mod tests {
         for c in 1..=5u8 {
             s.append_as_leader(vec![c]).unwrap();
         }
-        s.handle_append_entries_response(2, 1, 0, 6, ok(6, 1));
+        s.append_answer(2, 1, 0, 6, ok(6, 1));
         assert_eq!(s.commit_index, 6);
 
         // Committed but not yet handed to the state machine.
@@ -1712,7 +1789,7 @@ mod tests {
         assert_eq!((req.prev_log_index, req.prev_log_term), (6, 1));
         assert_eq!(req.entries.len(), 1);
 
-        let out = s.handle_append_entries_response(2, 1, 6, 1, ok(7, 1));
+        let out = s.append_answer(2, 1, 6, 1, ok(7, 1));
         assert!(out.commit_advanced);
         assert_eq!(s.commit_index, 7);
     }
@@ -1751,7 +1828,7 @@ mod tests {
             success: true,
             match_index: 4,
         };
-        let out = s.handle_install_snapshot_response(3, 1, 4, ack);
+        let out = s.snapshot_answer(3, 1, 4, ack);
         assert!(out.retry_now, "entries 5 and 6 still have to follow");
         assert_eq!(s.replication_progress(3), Some((5, 4)));
         assert!(!s.needs_snapshot(3));
@@ -1771,7 +1848,7 @@ mod tests {
             success: true,
             match_index: 6,
         };
-        s.handle_install_snapshot_response(3, 1, 4, boastful);
+        s.snapshot_answer(3, 1, 4, boastful);
         assert_eq!(s.replication_progress(3), Some((5, 4)));
     }
 
@@ -1787,18 +1864,18 @@ mod tests {
             match_index: 4,
         };
         // A reply for an earlier leadership (wrong sent_term).
-        s.handle_install_snapshot_response(3, 0, 4, ok_reply(1));
+        s.snapshot_answer(3, 0, 4, ok_reply(1));
         // A rejection.
         let rejected = InstallSnapshotResponse {
             term: 1,
             success: false,
             match_index: 0,
         };
-        s.handle_install_snapshot_response(3, 1, 4, rejected);
+        s.snapshot_answer(3, 1, 4, rejected);
         assert_eq!(s.replication_progress(3), before);
 
         // A reply from a newer term ends our leadership.
-        s.handle_install_snapshot_response(3, 1, 4, ok_reply(9));
+        s.snapshot_answer(3, 1, 4, ok_reply(9));
         assert_eq!(s.role, Role::Follower);
         assert_eq!(s.current_term, 9);
     }
@@ -2031,7 +2108,7 @@ mod tests {
     fn ack_upto(s: &mut RaftState, peers: &[u64], index: u64) {
         let term = s.current_term;
         for &p in peers {
-            s.handle_append_entries_response(p, term, 0, index, ok(index, term));
+            s.append_answer(p, term, 0, index, ok(index, term));
         }
     }
 
@@ -2291,7 +2368,7 @@ mod tests {
             let req = leader.build_append_entries(id).expect("no snapshot needed");
             let (term, prev, len) = (req.term, req.prev_log_index, req.entries.len() as u64);
             let resp = peer.handle_append_entries(req);
-            leader.handle_append_entries_response(id, term, prev, len, resp);
+            leader.append_answer(id, term, prev, len, resp);
         }
         panic!("never caught up");
     }
@@ -2304,13 +2381,13 @@ mod tests {
         }
         let last = s.log.last_index();
         for peer in [2, 3] {
-            s.handle_append_entries_response(peer, 1, 0, last, ok(last, 1));
+            s.append_answer(peer, 1, 0, last, ok(last, 1));
         }
         // Node 3 dies, so it never confirms the entry that removes it.
         s.propose_membership(members(&[1, 2])).unwrap();
         while s.membership.is_joint() || s.commit_index < s.log.last_index() {
             let last = s.log.last_index();
-            s.handle_append_entries_response(2, 1, 0, last, ok(last, 1));
+            s.append_answer(2, 1, 0, last, ok(last, 1));
         }
         assert!(s.retiring.contains(&3));
 
@@ -2326,6 +2403,93 @@ mod tests {
         );
     }
 
+    /// Leader 1 of {1,2,3} that has removed node 3, which stored everything
+    /// but has not answered yet.
+    fn leader_that_removed_node_3() -> RaftState {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        for _ in 0..10 {
+            s.append_as_leader(b"x".to_vec()).unwrap();
+        }
+        let last = s.log.last_index();
+        ack_upto(&mut s, &[2], last);
+        s.propose_membership(members(&[1, 2])).unwrap();
+        while s.membership.is_joint() || s.commit_index < s.log.last_index() {
+            let last = s.log.last_index();
+            ack_upto(&mut s, &[2], last);
+        }
+        assert!(s.retiring.contains(&3));
+        s
+    }
+
+    /// Late answers of every kind to requests sent while the peer was tracked
+    /// as `old`: none may change anything, except that a higher term deposes.
+    fn assert_late_answers_change_nothing(s: &mut RaftState, old: u64) {
+        let last = s.log.last_index();
+        let before = (s.replication_progress(3), s.commit_index);
+        let mut refused = rejected(1);
+        refused.match_index = Some(0);
+        let snapshot = InstallSnapshotResponse {
+            term: 1,
+            success: true,
+            match_index: last,
+        };
+        let outs = [
+            s.handle_append_entries_response(3, old, 1, 0, last, ok(last, 1)),
+            // It answers the very position this leader would probe next.
+            s.handle_append_entries_response(3, old, 1, last, 0, refused),
+            s.handle_install_snapshot_response(3, old, 1, last, snapshot),
+        ];
+        for out in outs {
+            assert!(!out.commit_advanced && !out.retry_now);
+        }
+        assert_eq!((s.replication_progress(3), s.commit_index), before);
+
+        s.handle_append_entries_response(3, old, 1, 0, last, ok(last, 7));
+        assert_eq!((s.role, s.current_term), (Role::Follower, 7));
+    }
+
+    #[test]
+    fn a_late_answer_from_before_a_node_was_replaced_says_nothing_about_the_new_one() {
+        let mut s = leader_that_removed_node_3();
+        let old = s.tracking_of(3);
+        s.add_learner(3).unwrap();
+        assert_ne!(s.tracking_of(3), old);
+        assert_late_answers_change_nothing(&mut s, old);
+    }
+
+    #[test]
+    fn the_same_holds_when_the_node_is_added_back_without_being_a_learner_first() {
+        let mut s = leader_that_removed_node_3();
+        let old = s.tracking_of(3);
+        s.propose_membership(members(&[1, 2, 3])).unwrap();
+        assert_ne!(s.tracking_of(3), old);
+        assert_eq!(s.match_index[&3], 0);
+        assert_late_answers_change_nothing(&mut s, old);
+    }
+
+    #[test]
+    fn a_learner_that_becomes_a_voter_keeps_what_it_has_confirmed() {
+        let mut s = leader_that_removed_node_3();
+        s.add_learner(3).unwrap();
+        let tracking = s.tracking_of(3);
+        let last = s.log.last_index();
+        ack_upto(&mut s, &[3], last);
+        s.propose_membership(members(&[1, 2, 3])).unwrap();
+        assert_eq!(s.tracking_of(3), tracking);
+        assert_eq!(s.match_index[&3], last);
+    }
+
+    #[test]
+    fn a_node_that_is_not_tracked_can_never_be_credited() {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        let last = s.log.last_index();
+        assert_eq!(s.tracking_of(9), 0);
+        assert!(s.tracking_of(2) != 0 && s.tracking_of(3) != 0);
+        let out = s.handle_append_entries_response(9, 0, 1, 0, last, ok(last, 1));
+        assert!(!out.commit_advanced && !out.retry_now);
+        assert_eq!(s.replication_progress(9), None);
+    }
+
     #[test]
     fn a_refusal_without_a_hint_backs_up_one_step_and_a_hint_never_moves_forward() {
         let mut s = leader_of(1, 1, &[2, 3]);
@@ -2339,10 +2503,7 @@ mod tests {
                 success: false,
                 match_index: hint,
             };
-            assert!(
-                s.handle_append_entries_response(2, 1, 7, 3, refused)
-                    .retry_now
-            );
+            assert!(s.append_answer(2, 1, 7, 3, refused).retry_now);
             assert_eq!(s.next_index[&2], expected, "{hint:?}");
         }
     }
