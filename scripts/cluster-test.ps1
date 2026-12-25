@@ -37,6 +37,9 @@
              paused; one of the two loses its data and is started again as if nothing had happened, the other is
              killed. The wiped node must not help elect the third one, which lacks the write. It is then put right
              with `members remove` and `members add`
+    upgrade  not part of 'all', needs -OldBinDir: a cluster set up with an earlier release is moved to this one node by node
+             while clients write, overwrite, delete and read consistently. The first node goes back to the old version once
+             and forward again; then the leader, then the last node, which must first follow a leader of the new version
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
              (-BinDir target\release) for numbers worth quoting.
@@ -49,13 +52,14 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped')]
+    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped', 'upgrade')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
     [int]$BenchSeconds = 10,
     [int]$BenchWorkers = 8,
     [string]$BinDir = '',
+    [string]$OldBinDir = '',
     [string]$OpenSsl = '',
     [string]$WorkDir = '',
     [int]$BasePort = 18441,
@@ -84,6 +88,7 @@ using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading;
 
 public static class SentinelHttp
 {
@@ -201,6 +206,207 @@ public static class SentinelHttp
         catch (Exception e)
         {
             return new string[] { "0", "", e.GetType().Name + ": " + e.Message };
+        }
+    }
+}
+
+// Clients that keep working in the background while a scenario does something to the cluster. Each has keys of its own: it
+// writes new ones, overwrites and deletes them, and reads them back with ?consistent=true, which must return what was last
+// acknowledged. An operation without a clear answer is repeated, on another node, until it is acknowledged; its key is then
+// left alone, because an earlier attempt could still arrive. Besides those there is one client for each node that only ever
+// talks to that one: the others can all end up waiting for a node that is behind, while the rest of the cluster is fine.
+public class SentinelLoad
+{
+    private readonly string[] urls;
+    private readonly string writer, reader, pass;
+    private readonly object gate = new object();
+    private readonly List<Thread> threads = new List<Thread>();
+    private readonly Dictionary<string, string> expected = new Dictionary<string, string>();
+    private readonly SortedDictionary<string, int> failures = new SortedDictionary<string, int>();
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private volatile bool stop;
+    private long lastAck, longestGap;
+    public int Acked, Deleted, Reads, Unfinished;
+    public readonly List<string> Wrong = new List<string>();
+
+    public SentinelLoad(string[] urls, string writerPfx, string readerPfx, string pass)
+    {
+        this.urls = urls; writer = writerPfx; reader = readerPfx; this.pass = pass;
+        ServicePointManager.DefaultConnectionLimit = 64;
+    }
+
+    public void Start(int workers)
+    {
+        lastAck = clock.ElapsedMilliseconds;
+        for (int i = 0; i < workers; i++)
+        {
+            int id = i;
+            Thread t = new Thread(delegate () { Work(id); });
+            t.IsBackground = true; t.Start(); threads.Add(t);
+        }
+        foreach (string u in urls)
+        {
+            string node = u;
+            Thread t = new Thread(delegate ()
+            {
+                Random rng = new Random();
+                for (int n = 0; !stop; n++)
+                {
+                    Write(rng, node, "pin-" + new Uri(node).Port + "-" + n.ToString("D5"), Guid.NewGuid().ToString("N"));
+                    Thread.Sleep(100);
+                }
+            });
+            t.IsBackground = true; t.Start(); threads.Add(t);
+        }
+    }
+
+    public void Stop() { stop = true; foreach (Thread t in threads) t.Join(); }
+
+    // The longest time without any acknowledged write since the last call, in milliseconds.
+    public long TakeLongestGap()
+    {
+        lock (gate)
+        {
+            long now = Math.Max(longestGap, stop ? 0 : clock.ElapsedMilliseconds - lastAck);
+            longestGap = 0;
+            return now;
+        }
+    }
+
+    public string Failures()
+    {
+        lock (gate)
+        {
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, int> kv in failures) parts.Add(kv.Key + " x" + kv.Value);
+            return string.Join(", ", parts.ToArray());
+        }
+    }
+
+    // Windows takes over four seconds to report a refused connection, in which all clients would wait for a node that is
+    // down and the cluster would seem to stand still. A listening node on this machine accepts at once.
+    private static string[] Send(string method, string node, string path, string pfx, string pass, byte[] body)
+    {
+        using (System.Net.Sockets.Socket s = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp))
+        {
+            try
+            {
+                IAsyncResult a = s.BeginConnect(IPAddress.Loopback, new Uri(node).Port, null, null);
+                if (!a.AsyncWaitHandle.WaitOne(300)) return new string[] { "0", "", "not listening" };
+                s.EndConnect(a);
+            }
+            catch (System.Net.Sockets.SocketException) { return new string[] { "0", "", "not listening" }; }
+        }
+        return SentinelHttp.Request(method, node + path, pfx, pass, "application/octet-stream", body, 8000);
+    }
+
+    private void Failed(string[] r)
+    {
+        string what = r[0] == "0" ? "no answer" : "http " + r[0];
+        lock (gate) { int n; failures.TryGetValue(what, out n); failures[what] = n + 1; }
+    }
+
+    // On `only`, or on any node if that is null. Returns 1 acknowledged at the first attempt, 2 after others, 0 never.
+    private int Write(Random rng, string only, string key, string value)
+    {
+        long stopping = 0;
+        for (int attempt = 0; ; attempt++)
+        {
+            string[] r = Send(value == null ? "DELETE" : "PUT", only ?? urls[rng.Next(urls.Length)], "/secrets/" + key, writer, pass,
+                value == null ? null : Encoding.UTF8.GetBytes(value));
+            // A repeated delete can find that the first one was carried out.
+            if (r[0] == "200" || r[0] == "204" || (value == null && attempt > 0 && r[0] == "404"))
+            {
+                lock (gate)
+                {
+                    long now = clock.ElapsedMilliseconds;
+                    longestGap = Math.Max(longestGap, now - lastAck);
+                    lastAck = now;
+                    if (value == null) Deleted++; else Acked++;
+                    expected[key] = value;
+                }
+                return attempt == 0 ? 1 : 2;
+            }
+            Failed(r);
+            if (stop && stopping == 0) stopping = clock.ElapsedMilliseconds;
+            if (stop && clock.ElapsedMilliseconds - stopping > 30000)
+            {
+                lock (gate) { Unfinished++; expected.Remove(key); }
+                return 0;
+            }
+            Thread.Sleep(100);
+        }
+    }
+
+    private void Work(int id)
+    {
+        Random rng = new Random(1000 + id);
+        List<string> mine = new List<string>();
+        int n = 0;
+        while (!stop)
+        {
+            int dice = rng.Next(100);
+            if (dice < 60 || mine.Count == 0)
+            {
+                string key = "load-" + id + "-" + (n++).ToString("D5");
+                if (Write(rng, null, key, Guid.NewGuid().ToString("N")) == 1) mine.Add(key);
+            }
+            else
+            {
+                int at = rng.Next(mine.Count);
+                string key = mine[at];
+                if (dice < 75) { if (Write(rng, null, key, Guid.NewGuid().ToString("N")) != 1) mine.RemoveAt(at); }
+                else if (dice < 82) { Write(rng, null, key, null); mine.RemoveAt(at); }
+                else
+                {
+                    string want, got;
+                    lock (gate) { want = expected[key]; }
+                    string node = urls[rng.Next(urls.Length)];
+                    string[] r = Send("GET", node, "/secrets/" + key + "?consistent=true", reader, pass, null);
+                    got = r[0] == "200" ? r[1] : null;
+                    if (r[0] != "200" && r[0] != "404") Failed(r);
+                    else lock (gate)
+                    {
+                        Reads++;
+                        if (got != want) Wrong.Add(key + " from " + node + ": http " + r[0]);
+                    }
+                }
+            }
+            Thread.Sleep(40);
+        }
+    }
+
+    // Reads everything back from one node's own storage. Returns the keys that are wrong, after trying for a while.
+    public string[] Check(string url, int seconds)
+    {
+        List<KeyValuePair<string, string>> left = new List<KeyValuePair<string, string>>(expected);
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            Queue<KeyValuePair<string, string>> todo = new Queue<KeyValuePair<string, string>>(left);
+            List<KeyValuePair<string, string>> bad = new List<KeyValuePair<string, string>>();
+            List<string> notes = new List<string>();
+            List<Thread> ts = new List<Thread>();
+            for (int i = 0; i < 8; i++)
+            {
+                Thread t = new Thread(delegate ()
+                {
+                    while (true)
+                    {
+                        KeyValuePair<string, string> kv;
+                        lock (todo) { if (todo.Count == 0) return; kv = todo.Dequeue(); }
+                        string[] r = SentinelHttp.Request("GET", url + "/secrets/" + kv.Key, reader, pass, null, null, 8000);
+                        bool ok = kv.Value == null ? r[0] == "404" : (r[0] == "200" && r[1] == kv.Value);
+                        if (!ok) lock (bad) { bad.Add(kv); notes.Add(kv.Key + ": http " + r[0]); }
+                    }
+                });
+                t.Start(); ts.Add(t);
+            }
+            foreach (Thread t in ts) t.Join();
+            if (bad.Count == 0 || sw.Elapsed.TotalSeconds > seconds) return notes.ToArray();
+            left = bad;
+            Thread.Sleep(500);
         }
     }
 }
@@ -408,7 +614,7 @@ function Initialize-Environment {
                 'AWS_EC2_METADATA_SERVICE_ENDPOINT' = ('http://127.0.0.1:{0}' -f $script:KmsPort) }
         }
         $script:Nodes[$i] = @{
-            Env = $envs
+            Env = $envs; Exe = $script:NodeExe
             Index = $i; Port = ($BasePort + $i - 1); Dir = $dir; Proc = $null; Paused = $false; Starts = 0
             Audit = ((P $dir 'data') + '.audit.jsonl')
         }
@@ -426,7 +632,7 @@ function Start-Node([int]$i) {
     $n = $script:Nodes[$i]
     $n.Starts = $n.Starts + 1
     $sp = @{
-        FilePath               = $script:NodeExe
+        FilePath               = $n.Exe
         WorkingDirectory       = $n.Dir
         RedirectStandardOutput = (P $n.Dir ('out-{0}.log' -f $n.Starts))
         RedirectStandardError  = (P $n.Dir ('err-{0}.log' -f $n.Starts))
@@ -1850,6 +2056,100 @@ function Scenario-Wiped {
     Check "nodes $l and $wiped alone take a write" (Put-SecretRetry 'wiped-after' $val 40)
 }
 
+# Stops node $i, starts it again as the program in $BinFolder, unseals it and waits until it holds what the others do.
+function Switch-NodeVersion([int]$i, [string]$BinFolder, [string]$What, $Load) {
+    [void]$Load.TakeLongestGap()
+    $was = Get-AppliedIndex $i
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Stop-NodeHard $i
+    $script:Nodes[$i].Exe = P $BinFolder ('sentinel-node' + $script:ExeSuffix)
+    # Long enough for the others to trim their logs past what this node has.
+    Start-Sleep -Seconds 6
+    Start-Node $i
+    $up = Wait-Until { $null -ne (Get-NodeStatus $i) } 40
+    if (-not $up) {
+        $tail = (Get-NodeLogText $i).Trim()
+        Check "node $i starts as $What" $false $tail.Substring([math]::Max(0, $tail.Length - 400))
+        throw "node $i does not start as $What"
+    }
+    if (-not (Unseal-Node $i)) { throw "could not unseal node $i as $What" }
+    # Under load the others are always a little ahead: what counts is that it passes where they are now.
+    $goal = Get-ReferenceIndex $i
+    $ok = ($null -ne $goal) -and (Wait-Until { $a = Get-AppliedIndex $i; ($null -ne $a) -and ($a -ge $goal) } 60)
+    $snap = Get-Metric $i 'sentinel_raft_snapshots_installed_total'
+    Check "node $i runs $What and catches up" $ok ('{0:N1} s; from index {1} to {2}; {3} snapshot(s) installed' -f $sw.Elapsed.TotalSeconds, $was, $goal, $snap)
+    Start-Sleep -Seconds 3
+    return $snap
+}
+
+function Scenario-Upgrade {
+    Section 'upgrade: from an earlier release to this one, node by node, while clients write'
+    Ensure-ClusterReady
+    foreach ($b in $script:Bin, $script:NewBin) {
+        $exe = P $b ('sentinel-node' + $script:ExeSuffix)
+        Log ('  {0}  sha256 {1}' -f $exe, (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.Substring(0, 12).ToLower())
+    }
+    $old = $script:Bin; $new = $script:NewBin
+    $urls = @(1..3 | ForEach-Object { 'https://127.0.0.1:{0}' -f $script:Nodes[$_].Port })
+    $load = New-Object SentinelLoad -ArgumentList $urls, (P $script:PkiDir 'app-writer.pfx'), (P $script:PkiDir 'app-reader.pfx'), $script:PfxPass
+    $load.Start(6)
+    $gaps = @()
+    try {
+        Start-Sleep -Seconds 5
+        $first = Pick-Follower (Wait-ForLeader)
+        $snaps = Switch-NodeVersion $first $new 'the new version' $load
+        $gaps += $load.TakeLongestGap()
+        $l = Wait-ForLeader
+        if ($l -eq $first) { Log "node $first became the leader meanwhile; not taking it back to the old version" }
+        else {
+            $snaps += Switch-NodeVersion $first $old 'the old version again' $load
+            $gaps += $load.TakeLongestGap()
+            $snaps += Switch-NodeVersion $first $new 'the new version after that' $load
+            $gaps += $load.TakeLongestGap()
+        }
+        # The leader next, unless the new node leads by now.
+        $second = Wait-ForLeader
+        if ($second -eq $first) { $second = Pick-Follower $first }
+        $last = @(1..3 | Where-Object { ($_ -ne $first) -and ($_ -ne $second) })[0]
+        $snaps += Switch-NodeVersion $second $new 'the new version' $load
+        $gaps += $load.TakeLongestGap()
+        # An old node must also follow a new leader, and take a snapshot from it: freeze it until the log has moved on.
+        $before = Get-Metric $last 'sentinel_raft_snapshots_installed_total'
+        Suspend-Node $last
+        $moved = Wait-Until { (Find-Leader) -ne 0 } 30
+        Start-Sleep -Seconds 6
+        Resume-Node $last
+        if (-not $moved) { throw 'the two new nodes elected no leader' }
+        $goal = Get-ReferenceIndex $last
+        $ok = Wait-Until { $a = Get-AppliedIndex $last; ($null -ne $a) -and ($a -ge $goal) -and ((Find-Leader) -ne $last) } 60
+        $got = (Get-Metric $last 'sentinel_raft_snapshots_installed_total') - $before
+        Check "node $last, still the old version, catches up from a leader of the new one by snapshot" ($ok -and ($got -ge 1)) "leader: node $(Find-Leader); $got snapshot(s) installed"
+        $gaps += $load.TakeLongestGap()
+        $snaps += Switch-NodeVersion $last $new 'the new version' $load
+        $gaps += $load.TakeLongestGap()
+        $script:Cli = P $new ('sentinel-cli' + $script:ExeSuffix)
+        Check 'snapshots were exchanged on the way' ($snaps -ge 1) "$snaps installed"
+    } finally { $load.Stop() }
+    Log ('load: {0} writes, {1} deletes, {2} consistent reads; failed attempts, all repeated: {3}' -f $load.Acked, $load.Deleted, $load.Reads, $load.Failures())
+    Check 'every write was acknowledged in the end' ($load.Unfinished -eq 0) "$($load.Unfinished) were not"
+    Check 'no consistent read missed an acknowledged write' (($load.Reads -gt 0) -and ($load.Wrong.Count -eq 0)) (($load.Wrong | Select-Object -First 3) -join '; ')
+    $worst = ($gaps | Measure-Object -Maximum).Maximum / 1000
+    Check 'the cluster never went more than 10 s without taking a write' ($worst -le 10) ('longest pause at each step, in seconds: ' + (($gaps | ForEach-Object { '{0:N1}' -f ($_ / 1000) }) -join ', '))
+    foreach ($i in 1..3) {
+        $bad = @($load.Check($urls[$i - 1], 60))
+        Check "node $i holds the result of every acknowledged write and delete" ($bad.Count -eq 0) ("$($bad.Count) wrong " + (($bad | Select-Object -First 3) -join '; '))
+    }
+    $odd = @(1..3 | Where-Object { (Read-SharedText $script:Nodes[$_].Audit) -match 'undecodable' })
+    Check 'no node met a command it could not decode' ($odd.Count -eq 0) ($odd -join ', ')
+
+    # What phase 60 adds has to work in a cluster that began without it.
+    $l = Wait-ForLeader
+    $v = Pick-Follower $l
+    Stop-NodeHard $v; Clear-NodeData $v; Start-Node $v
+    $named = Wait-Until { (Invoke-Members (Wait-ForLeader) @('list')).Out -match "NOT COUNTED, lost their data directory: $v" } 30
+    Check 'a node that loses its data after the upgrade is recognized' $named
+}
+
 # ---------------------------------------------------------------- main
 $script:SeedValue = $Seed
 if (($NodeCount -ne 3) -and ($Scenario -ne 'bench')) { throw '-NodeCount 1 is only for -Scenario bench; the other scenarios need three nodes' }
@@ -1867,6 +2167,12 @@ if (@('large', 'replace') -contains $Scenario) { $script:SnapshotThreshold = 100
 if ($script:SeedValue -eq 0) { $script:SeedValue = [Environment]::TickCount }
 if ($BinDir -ne '') { $script:Bin = $BinDir }
 else { $script:Bin = P (P (Split-Path -Parent $PSScriptRoot) 'target') 'debug' }
+# The upgrade scenario sets the cluster up with the old release and moves it to $NewBin.
+$script:NewBin = $script:Bin
+if ($Scenario -eq 'upgrade') {
+    if ($OldBinDir -eq '') { throw '-Scenario upgrade needs -OldBinDir <folder with sentinel-node and sentinel-cli of an earlier release>' }
+    $script:Bin = $OldBinDir
+}
 $base = $WorkDir
 if ($base -eq '') { $base = P ([IO.Path]::GetTempPath()) 'sentinel-cluster-test' }
 $script:Run = P $base ('run-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -1910,6 +2216,7 @@ try {
                 'large'   { Scenario-Large }
                 'replace' { Scenario-Replace }
                 'wiped'   { Scenario-Wiped }
+                'upgrade' { Scenario-Upgrade }
             }
         } catch {
             Check "scenario $s ran to the end" $false $_.Exception.Message
