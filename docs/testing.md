@@ -112,7 +112,7 @@ Two findings from building it, neither a mutation result: a hang in my own HTTP 
 | Clusters larger than 5 nodes, sustained load; anything on several hosts beyond one three-node run | Most runs were on one machine over loopback. Three-host clusters in three AWS availability zones ran twice, each for under an hour ([§11.11](#1111-three-hosts-on-aws-and-real-kms-phase-56), [§11.12](#1112-large-values-and-a-replaced-node-phase-57)) |
 | macOS | The **non-blocking** CI job built and tested phase 20a green, checked step by step on the pull request (not just the overall tick). Since then it has passed on many changes, among them phases 55, 57 and 58; but GitHub often had no macOS machine free, cancelled the job after 15 minutes and marked the whole CI run failed. So it now runs weekly, in `scheduled.yml`, where it has not run yet. The release workflow also builds for macOS, without running the tests there. Nobody has run the node on a Mac |
 | Real power loss and the fsync-before-rename ordering of snapshot and WAL replacement | The crash tests copy the data directory between the steps; they cannot cut power or reorder disk writes. The ordering is correct by construction (and was reviewed), but not something a test here can prove |
-| A cluster of mixed versions during an upgrade | Tried once, from phase 51 to phase 52 ([§5.20](concepts.md#520-the-binary-encoding-phase-52)), not between releases; see [§5.13](concepts.md#513-log-compaction-and-snapshots) |
+| A cluster of mixed versions for longer than an upgrade takes, or across hosts | Upgrades from v0.2.1 and v0.2.2 were run on one Windows machine, each in about two minutes ([§11.16](#1116-upgrading-a-live-cluster-phase-61)). No release before v0.2.1 was tried |
 
 
 ### 11.4 Bugs found by adversarial testing and real runs
@@ -393,4 +393,23 @@ The other scenarios on this version: the default set 108 of 108, `replace` 17 of
 
 **Mutation checks:** 27 breakages. Two change nothing, because an earlier check already covers them. The other 25 are all caught, two of them only after a test was corrected or added: a node ignoring the instances that come with a snapshot, and a voter that changes before its instance is recorded.
 
-**Not verified:** a rolling upgrade of a cluster under load, and any of this across hosts. What the protection does not cover is listed in [§5.6](concepts.md#56-raft-consensus).
+**Not verified:** any of this across hosts. (A rolling upgrade under load followed in [§11.16](#1116-upgrading-a-live-cluster-phase-61).) What the protection does not cover is listed in [§5.6](concepts.md#56-raft-consensus).
+
+### 11.16 Upgrading a live cluster (phase 61)
+
+`cluster-test.ps1 -Scenario upgrade -OldBinDir <folder>` (19 checks) sets up three real nodes with an earlier release and moves them to this version one by one, while nine clients work:
+
+- they write new keys, overwrite and delete them, on any node, and read them back with `?consistent=true`, which must return what was last acknowledged;
+- a follower is upgraded, **taken back to the old version**, and upgraded again; then the leader; then the last node, which is first frozen until it needs a snapshot from a leader of the new version;
+- at the end every node must hold the result of every acknowledged write and delete, and no audit log may report a command it could not decode;
+- finally one node loses its data, and must be recognized ([§11.15](#1115-a-node-started-again-without-its-disk-phase-60)) in a cluster that began without that protection.
+
+**Results.** From v0.2.2: every run passed, the last two with the scenario as it is now (three before that did not yet force the snapshot from new to old). From v0.2.1: two runs of two, with that earlier form. The old versions were built from their tags, not downloaded. Each run had about 1,300 to 2,300 acknowledged writes.
+
+**The longest time in which no node took a write:** about a second or less when a follower was restarted, 1 to 3 seconds when the leader was, and up to 7 seconds when a leader was frozen instead of stopped, because requests already sent to it have to time out. These are debug builds on one busy desktop machine.
+
+**The first version of this measured itself.** It reported pauses of 4 to 5 seconds for a restarted follower. Windows takes that long to report a refused connection, and all clients had ended up waiting for the node that was down; after that was fixed, they gathered on the node that was still catching up. Now a client gives up on a node that is not listening, and each node has one client that only talks to it.
+
+**It does fail when it should.** The mistake of phase 60 (a field added to the snapshot message) was put back: 3 of the 19 checks failed, with no snapshot installed in either direction. The first form of the scenario noticed only the direction from old to new, which is why the last node is now frozen.
+
+**Not verified:** across hosts, from releases before v0.2.1, with changes of membership, rekeying or rotation in the middle, and going back once every node has been upgraded ([§5.6](concepts.md#56-raft-consensus) says what to expect).

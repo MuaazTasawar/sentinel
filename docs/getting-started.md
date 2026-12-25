@@ -254,3 +254,14 @@ sentinel-cli members add --id 3 --addr https://new-host3:8443 --node https://hos
 ```
 
 Then set the new address in the other nodes' `peers` when convenient; until then they use the one in the Raft log. To keep the lost node's audit log, fetch another node's copy of it ([§5.23](concepts.md#523-copies-of-every-nodes-audit-log-phase-55)): the new node starts a log of its own, and the others record that it started over.
+
+### 10.12 Upgrade a running cluster
+
+From v0.2.1 or later, one node at a time, followers first and the leader last (`sentinel-cli members list` on any node says whether it leads). Clients can keep working ([how this was tested](testing.md#1116-upgrading-a-live-cluster-phase-61)). For each node:
+
+1. Take it out of your load balancer, if you use one.
+2. Stop it, replace the two binaries, start it with the same configuration **and the same data directories**, and unseal it (with auto-unseal armed, it does that itself).
+3. Wait until it has caught up: `applied_index` in `GET /cluster/status` reaches the value the other nodes show. Before that it takes writes, but answers them slowly or with `504`. `GET /readyz` does not wait for this.
+4. Only then go on to the next one. With two of three nodes away, nothing can be written.
+
+A `504` on a write means its outcome is unknown: read the value back or repeat the write. If something is wrong with the first upgraded node, put the old binary back before you go on. Once a node of the new version leads, going back may need a node to be removed and added again ([§5.6](concepts.md#56-raft-consensus)). Change members, rotate and rekey before or after the upgrade, not during it.

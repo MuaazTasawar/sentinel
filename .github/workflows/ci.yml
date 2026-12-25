@@ -189,6 +189,23 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario wiped -WorkDir "$PWD\cluster-out\wiped" -BasePort 18941
           exit $LASTEXITCODE
 
+      # From the last published release to this commit, under load. Raise the
+      # version here after each release.
+      - name: Run the live upgrade scenario (PowerShell 7)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_RELEASE: v0.2.2
+        run: |
+          $name = "sentinel-$env:OLD_RELEASE-x86_64-pc-windows-msvc"
+          gh release download $env:OLD_RELEASE --repo $env:GITHUB_REPOSITORY --pattern "$name.zip" --dir old-release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive "old-release\$name.zip" old-release
+          $old = (Get-ChildItem old-release -Recurse -Filter sentinel-node.exe).DirectoryName
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario upgrade -OldBinDir $old -WorkDir "$PWD\cluster-out\upgrade" -BasePort 19041
+          exit $LASTEXITCODE
+
       # Only the text logs (harness and node output, audit logs); not the throw-away
       # test keys or the storage data.
       - name: Keep the logs
