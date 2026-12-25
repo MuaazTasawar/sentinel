@@ -340,10 +340,13 @@ impl Transport for HttpTransport {
         let url = format!("{}/raft/install-snapshot", self.base_url(peer_id)?);
         let body = crate::snapshot::encode_request(&req)
             .map_err(|_| TransportError::Unreachable(peer_id))?;
+        let instances = serde_json::to_string(&req.instances)
+            .map_err(|_| TransportError::Unreachable(peer_id))?;
         let resp = self
             .client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(crate::snapshot::INSTANCES_HEADER, instances)
             // The shared client gives a request five seconds; a snapshot is
             // much bigger than an append and gets its own allowance.
             .timeout(SNAPSHOT_REQUEST_TIMEOUT)
@@ -493,6 +496,7 @@ mod tests {
     fn snapshot_request(value_len: usize) -> InstallSnapshotRequest {
         use crate::snapshot::{Image, encode_image};
         InstallSnapshotRequest {
+            instances: Default::default(),
             term: 99,
             leader_id: 2,
             last_included_index: 5,
@@ -514,10 +518,16 @@ mod tests {
     async fn a_snapshot_larger_than_the_default_body_limit_travels_to_the_real_route() {
         let (url, state, _dir) = serve_real_node().await;
         let transport = HttpTransport::new(reqwest::Client::new(), HashMap::from([(7, url)]));
+        let mut req = snapshot_request(5 * 1024 * 1024);
+        req.membership = Some(sentinel_consensus::Membership::from_ids([1, 2]).unwrap());
+        req.instances = [(1, u64::MAX), (2, 22)].into();
+        let instances = req.instances.clone();
         let resp = transport
-            .send_install_snapshot(7, snapshot_request(5 * 1024 * 1024))
+            .send_install_snapshot(7, req)
             .await
             .expect("delivered");
+        let status = state.raft.membership().await.unwrap();
+        assert_eq!(status.membership.instances, instances);
         assert!(resp.success);
         assert_eq!(resp.match_index, 5);
         assert_eq!(state.raft.snapshot_status().await.unwrap().installed, 1);
@@ -541,6 +551,7 @@ mod tests {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(InstallSnapshotResponse {
+                        instance: None,
                         term: 1,
                         success: true,
                         match_index: 5,
@@ -634,6 +645,7 @@ mod tests {
             post(|| async {
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 axum::Json(InstallSnapshotResponse {
+                    instance: None,
                     term: 1,
                     success: true,
                     match_index: 5,

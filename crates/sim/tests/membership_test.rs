@@ -9,7 +9,7 @@
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
-use sentinel_consensus::{Membership, Role};
+use sentinel_consensus::Role;
 use sentinel_sim::SimWorld;
 
 const ELECTION_RANGE: (u64, u64) = (50, 100);
@@ -255,6 +255,165 @@ fn a_node_replaced_the_moment_it_is_removed_is_never_mistaken_for_the_old_one() 
     assert!(replaced > 600, "only {replaced} nodes were replaced");
 }
 
+/// Whether every node knows which instance of every voter counts.
+fn instances_known(w: &SimWorld, ids: &[u64]) -> bool {
+    ids.iter().all(|&n| {
+        let known = &w.state_of(n).membership().instances;
+        ids.iter().all(|v| known.contains_key(v))
+    })
+}
+
+/// Three nodes where C is committed on the leader and one other node:
+///
+/// ```text
+/// leader: [A, B, C]    behind: [A, B]    holder: [A, B, C]
+/// ```
+fn c_is_on_two_of_three(seed: u64) -> (SimWorld, u64, u64, u64) {
+    let mut w = SimWorld::new(&[1, 2, 3], seed, ELECTION_RANGE, HEARTBEAT_MS, LATENCY_MS);
+    advance(&mut w, 500);
+    w.propose_to_leader(cmd("A")).unwrap();
+    w.propose_to_leader(cmd("B")).unwrap();
+    advance(&mut w, 300);
+    assert!(instances_known(&w, &[1, 2, 3]));
+    let l = leader(&w);
+    let others: Vec<u64> = [1, 2, 3].into_iter().filter(|&n| n != l).collect();
+    let (behind, holder) = (others[0], others[1]);
+    w.network.partition(l, behind);
+    w.network.partition(holder, behind);
+    w.propose(l, cmd("C")).unwrap();
+    advance(&mut w, 60);
+    assert_eq!(w.committed_commands().last(), Some(&cmd("C")));
+    assert_ne!(w.applied_commands(behind).last(), Some(&cmd("C")));
+    (w, l, behind, holder)
+}
+
+/// Without instances, the wiped node votes for the one that lacks C, and C is
+/// gone. (It was, in every one of these runs, before they existed.)
+#[test]
+fn a_voter_wiped_in_place_cannot_help_elect_a_leader_that_lacks_a_committed_write() {
+    for seed in 0..100 {
+        let (mut w, l, behind, holder) = c_is_on_two_of_three(seed);
+        w.wipe_node(holder);
+        // Sometimes the old leader gets to send it part of the log first.
+        advance_checked(&mut w, seed % 50, seed);
+        w.crash(l);
+        w.network.heal_all();
+        settle(&mut w);
+        w.check_all().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(w.current_leaders(), Vec::<u64>::new(), "seed {seed}");
+
+        // C comes back with the node that has it, and the way out is to
+        // remove the wiped node and add it again.
+        w.restart(l);
+        settle(&mut w);
+        let now = leader(&w);
+        assert_eq!(w.state_of(now).replaced(), vec![holder], "seed {seed}");
+        let mut rest = vec![l, behind];
+        rest.sort();
+        change(&mut w, &rest);
+        w.replace_node(holder);
+        change(&mut w, &[1, 2, 3]);
+        w.propose_to_leader(cmd("D")).unwrap();
+        settle(&mut w);
+        assert_converged(&w, &[1, 2, 3]);
+        assert_eq!(w.state_of(leader(&w)).replaced(), Vec::<u64>::new());
+        assert!(instances_known(&w, &[1, 2, 3]));
+        // And it is a full voter: another node can now be missing.
+        w.crash(behind);
+        w.propose_to_leader(cmd("E")).unwrap();
+        settle(&mut w);
+        assert_converged(&w, &[l, holder]);
+    }
+}
+
+#[test]
+fn a_wiped_node_is_sent_the_log_but_completes_no_majority() {
+    let mut w = SimWorld::new(&[1, 2, 3], 3, ELECTION_RANGE, HEARTBEAT_MS, LATENCY_MS);
+    advance(&mut w, 500);
+    w.propose_to_leader(cmd("before")).unwrap();
+    advance(&mut w, 300);
+    let l = leader(&w);
+    let others: Vec<u64> = [1, 2, 3].into_iter().filter(|&n| n != l).collect();
+    w.wipe_node(others[0]);
+    settle(&mut w);
+    assert_eq!(leader(&w), l, "it disturbs nobody");
+    assert_eq!(w.applied_commands(others[0]), vec![cmd("before")]);
+    assert_eq!(w.state_of(others[0]).replaced(), vec![others[0]]);
+
+    w.crash(others[1]);
+    w.propose_to_leader(cmd("alone")).unwrap();
+    settle(&mut w);
+    assert_eq!(w.committed_commands(), vec![cmd("before")]);
+    w.restart(others[1]);
+    settle(&mut w);
+    assert_eq!(w.committed_commands(), vec![cmd("before"), cmd("alone")]);
+    w.check_all().unwrap();
+}
+
+/// Random faults around a node that is wiped in place again and again, and
+/// now and then replaced properly. Returns how often it was wiped.
+fn wipe_run(seed: u64) -> u32 {
+    let ids = [1u64, 2, 3, 4, 5];
+    let mut w = SimWorld::new(&ids, seed, ELECTION_RANGE, HEARTBEAT_MS, LATENCY_MS);
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x71FE);
+    advance(&mut w, 800);
+    assert!(instances_known(&w, &ids), "seed {seed}");
+    let victim = rng.gen_range(1..=5);
+    let mut wipes = 0;
+    for step in 0..80 {
+        match rng.gen_range(0..12) {
+            0..=3 => {
+                w.propose_to_leader(cmd(&format!("s{seed}-{step}")));
+            }
+            4 | 5 => {
+                let (a, b) = (rng.gen_range(1..=5), rng.gen_range(1..=5));
+                if a != b {
+                    w.network.partition(a, b);
+                }
+            }
+            6 => w.network.heal_all(),
+            7 => w.crash(rng.gen_range(1..=5)),
+            8 => {
+                let n = rng.gen_range(1..=5);
+                w.restart(n);
+            }
+            9 => {
+                if let Some(&l) = w.current_leaders().first() {
+                    let _ = w.snapshot(l, rng.gen_range(0..3));
+                }
+            }
+            _ => {
+                w.wipe_node(victim);
+                wipes += 1;
+            }
+        }
+        advance_checked(&mut w, rng.gen_range(5..90), seed);
+    }
+    w.network.heal_all();
+    for n in ids {
+        w.restart(n);
+    }
+    settle(&mut w);
+    let rest: Vec<u64> = ids.into_iter().filter(|&n| n != victim).collect();
+    if wipes > 0 {
+        assert_eq!(w.state_of(leader(&w)).replaced(), vec![victim]);
+        change(&mut w, &rest);
+        w.replace_node(victim);
+        change(&mut w, &ids);
+    }
+    w.propose_to_leader(cmd("last")).unwrap();
+    settle(&mut w);
+    w.check_all().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    assert_converged(&w, &ids);
+    wipes
+}
+
+#[test]
+fn a_node_wiped_again_and_again_never_costs_a_committed_write() {
+    let wipes: u32 = (0..150).map(wipe_run).sum();
+    assert!(wipes > 1_000, "only {wipes} wipes");
+}
+
 /// One random history: writes, partitions, loss, crashes, and membership
 /// changes that add fresh nodes and remove existing ones (the leader too).
 /// Returns how many changes were started.
@@ -342,7 +501,8 @@ fn random_run(seed: u64) -> u32 {
     );
     let final_voters = voters(&w);
     assert_converged(&w, &final_voters);
-    let expected = Membership::from_ids(final_voters.iter().copied()).unwrap();
+    assert!(instances_known(&w, &final_voters), "seed {seed}");
+    let expected = w.state_of(leader(&w)).membership().clone();
     for &n in &final_voters {
         assert_eq!(
             w.state_of(n).membership(),

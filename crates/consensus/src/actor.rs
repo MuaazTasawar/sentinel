@@ -286,6 +286,9 @@ pub struct MembershipStatus {
     pub index: u64,
     /// Whether this node knows that entry to be committed.
     pub committed: bool,
+    /// Voters that do not count because they lost their storage, as far as
+    /// this node knows (the leader knows best).
+    pub replaced: Vec<u64>,
 }
 
 /// A `change_membership` caller waiting for the final configuration.
@@ -566,6 +569,7 @@ fn bootstrap_from_peers(node_id: u64, peers: &[u64]) -> Membership {
     Membership {
         voters: ids.into_iter().map(|id| Member::new(id, "")).collect(),
         joint_old: None,
+        instances: Default::default(),
     }
 }
 
@@ -632,6 +636,7 @@ pub fn spawn_raft_actor_joining(
         Membership {
             voters: Vec::new(),
             joint_old: None,
+            instances: BTreeMap::new(),
         },
         transport,
         heartbeat_interval,
@@ -688,8 +693,10 @@ fn spawn_persistent_with(
             persisted.snapshot_data.clone(),
         )
     });
-    let state =
+    let instance = store.instance()?;
+    let mut state =
         RaftState::restore(node_id, persisted).map_err(|e| PersistError::Corrupt(e.to_string()))?;
+    state.set_instance(instance);
     let (apply_tx, apply_rx) = mpsc::unbounded_channel();
     let handle = spawn_inner(
         state,
@@ -1083,11 +1090,12 @@ fn spawn_inner(
                 } => {
                     let Some(msg) = maybe_msg else { break; };
                     match msg {
-                        RaftMessage::RequestVote(req, reply) if state.ignores_candidate(req.candidate_id) => {
-                            tracing::debug!(candidate = req.candidate_id, term = req.term, "ignoring a vote request from a node outside the configuration");
+                        RaftMessage::RequestVote(req, reply) if state.ignores_candidate(req.candidate_id, req.instance) => {
+                            tracing::debug!(candidate = req.candidate_id, term = req.term, "ignoring a vote request");
                             let _ = reply.send(RequestVoteResponse {
                                 term: state.current_term,
                                 vote_granted: false,
+                                instance: state.instance(),
                             });
                         }
                         RaftMessage::RequestVote(req, reply) if req.pre_vote => {
@@ -1217,15 +1225,15 @@ fn spawn_inner(
                         RaftMessage::AppendResult { peer, sent_tracking, sent_term, sent_round, sent_prev_index, sent_len, large, resp } => {
                             // Any answer in this leader's own term, success or
                             // not, says the peer still follows it.
-                            if state.role == Role::Leader
+                            let follows = state.role == Role::Leader
                                 && sent_term == state.current_term
-                                && resp.term == sent_term
-                            {
-                                read_acks.record(sent_term, peer, sent_round);
-                            }
+                                && resp.term == sent_term;
                             let was_leader = state.role == Role::Leader;
                             let outcome = state.handle_append_entries_response(peer, sent_tracking, sent_term, sent_prev_index, sent_len, resp);
                             persist!();
+                            if follows && state.counts(peer) {
+                                read_acks.record(sent_term, peer, sent_round);
+                            }
                             if was_leader && state.role != Role::Leader {
                                 // Deposed by a higher term: restart the
                                 // election clock instead of firing at once.
@@ -1254,6 +1262,7 @@ fn spawn_inner(
                                     term: state.current_term,
                                     success: false,
                                     match_index: 0,
+                                    instance: state.instance(),
                                 });
                             } else {
                                 let from_live_leader = req.term >= state.current_term;
@@ -1400,6 +1409,7 @@ fn spawn_inner(
                                 membership: state.membership().clone(),
                                 index,
                                 committed: state.commit_index >= index,
+                                replaced: state.replaced(),
                             });
                         }
                         RaftMessage::Inspect(reply) => {
@@ -2036,6 +2046,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_node_started_again_on_an_empty_store_completes_no_majority_and_confirms_no_read() {
+        let ids = [1u64, 2, 3];
+        let stores = ids
+            .iter()
+            .map(|&id| (id, MemoryStore::with_instance(id + 10)))
+            .collect();
+        let mut c = spawn_persistent_cluster(&ids, &stores).await;
+        c.propose_ok(&ids, b"kept").await;
+        let leader = c.wait_for_leader(&ids).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while c.handles[&leader]
+            .membership()
+            .await
+            .unwrap()
+            .membership
+            .instances
+            .len()
+            < 3
+        {
+            assert!(Instant::now() < deadline, "instances were not recorded");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        c.wait_until_everyone_applied(&ids, 1).await;
+
+        // One follower comes back with nothing, started as it always was.
+        let others: Vec<u64> = ids.into_iter().filter(|&id| id != leader).collect();
+        let (wiped, whole) = (others[0], others[1]);
+        c.handles.remove(&wiped).unwrap().shutdown().await;
+        let (handle, rx) = spawn_raft_actor_persistent(
+            wiped,
+            ids.into_iter().filter(|&id| id != wiped).collect(),
+            Arc::new(NodeTransport {
+                from: wiped,
+                net: c.net.clone(),
+            }),
+            Duration::from_millis(20),
+            FAST,
+            Box::new(MemoryStore::with_instance(99)),
+        )
+        .unwrap();
+        c.net.handles.lock().await.insert(wiped, handle.clone());
+        c.handles.insert(wiped, handle);
+        c.applied_rx.insert(wiped, rx);
+        c.seen.insert(wiped, Vec::new());
+        c.wait_until_everyone_applied(&[wiped], 1).await;
+        for id in [leader, wiped] {
+            let status = c.handles[&id].membership().await.unwrap();
+            assert_eq!(status.replaced, vec![wiped], "as node {id} sees it");
+        }
+
+        c.isolate(whole);
+        let t = Duration::from_millis(500);
+        assert!(c.handles[&leader].read_index(t).await.is_err());
+        assert!(
+            c.handles[&leader]
+                .propose_and_wait(b"x".to_vec(), t)
+                .await
+                .is_err()
+        );
+        c.heal();
+        c.propose_ok(&ids, b"y").await;
+        c.handles[&leader]
+            .read_index(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_change_is_refused_on_a_follower_and_for_an_invalid_configuration() {
         let c = spawn_cluster(&[1, 2, 3], Duration::from_millis(20), FAST).await;
         c.propose_ok(&[1, 2, 3], b"x").await;
@@ -2592,6 +2670,7 @@ mod tests {
         let node = persistent_follower(&store);
         let first = node
             .request_vote(RequestVoteRequest {
+                instance: None,
                 term: 5,
                 candidate_id: 1,
                 last_log_index: 0,
@@ -2610,6 +2689,7 @@ mod tests {
 
         let rival = restarted
             .request_vote(RequestVoteRequest {
+                instance: None,
                 term: 5,
                 candidate_id: 3,
                 last_log_index: 0,
@@ -2623,6 +2703,7 @@ mod tests {
         );
         let same = restarted
             .request_vote(RequestVoteRequest {
+                instance: None,
                 term: 5,
                 candidate_id: 1,
                 last_log_index: 0,
@@ -2647,6 +2728,7 @@ mod tests {
             NEVER_ELECT,
         );
         node.request_vote(RequestVoteRequest {
+            instance: None,
             term: 5,
             candidate_id: 1,
             last_log_index: 0,
@@ -2665,6 +2747,7 @@ mod tests {
         );
         let rival = restarted
             .request_vote(RequestVoteRequest {
+                instance: None,
                 term: 5,
                 candidate_id: 3,
                 last_log_index: 0,
@@ -2913,6 +2996,7 @@ mod tests {
     #[tokio::test]
     async fn the_default_transport_says_it_cannot_carry_snapshots() {
         let req = InstallSnapshotRequest {
+            instances: Default::default(),
             term: 1,
             leader_id: 1,
             last_included_index: 1,
@@ -3072,6 +3156,7 @@ mod tests {
 
     fn snapshot_req(term: u64, index: u64, data: &[u8]) -> InstallSnapshotRequest {
         InstallSnapshotRequest {
+            instances: Default::default(),
             term,
             leader_id: 1,
             last_included_index: index,
@@ -3248,6 +3333,7 @@ mod tests {
             // Grants like a real voter: a PreVote is answered from the
             // voter's own (lower) term, a vote from the candidate's.
             Ok(RequestVoteResponse {
+                instance: None,
                 term: if req.pre_vote { req.term - 1 } else { req.term },
                 vote_granted: true,
             })
@@ -3263,6 +3349,7 @@ mod tests {
                 .push((peer, req.prev_log_index));
             let behind = peer == 3 && !self.three_has_caught_up.load(Ordering::SeqCst);
             Ok(AppendEntriesResponse {
+                instance: None,
                 term: req.term,
                 success: !behind,
                 match_index: (!behind).then(|| req.prev_log_index + req.entries.len() as u64),
@@ -3283,6 +3370,7 @@ mod tests {
                 SnapMode::Ack => {
                     self.three_has_caught_up.store(true, Ordering::SeqCst);
                     Ok(InstallSnapshotResponse {
+                        instance: None,
                         term: req.term,
                         success: true,
                         match_index: req.last_included_index,
@@ -3698,6 +3786,7 @@ mod tests {
             req: RequestVoteRequest,
         ) -> Result<RequestVoteResponse, TransportError> {
             Ok(RequestVoteResponse {
+                instance: None,
                 term: if req.pre_vote { req.term - 1 } else { req.term },
                 vote_granted: true,
             })
@@ -3709,6 +3798,7 @@ mod tests {
         ) -> Result<AppendEntriesResponse, TransportError> {
             if peer == 2 {
                 return Ok(AppendEntriesResponse {
+                    instance: None,
                     term: req.term,
                     success: true,
                     match_index: Some(req.prev_log_index + req.entries.len() as u64),

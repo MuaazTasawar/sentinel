@@ -235,6 +235,8 @@ It needs Terraform, the AWS CLI with credentials for the account, `ssh`, Python 
 
 ### 10.11 Replace a node that lost its disk
 
+If it was already started again empty, `sentinel-cli members list` shows it under `NOT COUNTED`: it takes the log but completes no majority. Stop it and follow the same steps.
+
 A node whose disk or machine is gone must leave the cluster before an empty one takes its place ([why](concepts.md#56-raft-consensus)). The other nodes must still be a majority. For node 3 of three, with `$A` standing for the admin's `--cert`, `--key` and `--ca` options:
 
 ```bash

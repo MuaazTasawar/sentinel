@@ -124,6 +124,7 @@ pub mod test_support {
             // Grants like a real voter: a PreVote is answered from the
             // voter's own (lower) term, a vote from the candidate's.
             Ok(sentinel_consensus::RequestVoteResponse {
+                instance: None,
                 term: if req.pre_vote { req.term - 1 } else { req.term },
                 vote_granted: true,
             })

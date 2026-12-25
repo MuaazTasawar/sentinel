@@ -14,6 +14,9 @@
 //! the other nodes accept as a peer (`peer_cns`). Removing a node is step 3
 //! alone; removing the leader is allowed, and it steps down once the change
 //! has committed.
+//!
+//! A voter that comes back without its data directory does not count until it
+//! is removed and added back; `replaced` in the answer names it.
 
 use std::time::Duration;
 
@@ -61,6 +64,7 @@ fn status_json(node_id: u64, role: Role, term: u64, status: &MembershipStatus) -
         "joint_old": status.membership.joint_old.as_deref().map(members_json),
         "index": status.index,
         "committed": status.committed,
+        "replaced": status.replaced,
     })
 }
 
@@ -104,7 +108,9 @@ pub async fn change_members(
                 return Err(AppError::BadRequest("node id 0 is reserved".into()));
             }
             if voters.iter().any(|m| m.id == id) {
-                return Err(AppError::Conflict(format!("node {id} is already a voter")));
+                return Err(AppError::Conflict(format!(
+                    "node {id} is already a voter; if it lost its data directory, remove it first and then add it back"
+                )));
             }
             let addr = check_peer_url(addr).map_err(AppError::BadRequest)?;
             state.peers.set_peer_addr(id, &addr);

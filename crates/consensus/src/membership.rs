@@ -20,7 +20,7 @@
 //! Each member carries an `addr`, opaque to Raft, that a transport can use to
 //! reach a node it was not configured with.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,10 @@ use serde::{Deserialize, Serialize};
 /// application command of this project starts with, and is refused by
 /// [`RaftState::append_as_leader`](crate::RaftState::append_as_leader) anyway.
 pub const CONFIG_MAGIC: &[u8] = b"\xFFsentinel-raft-membership\x00";
+
+/// Marks the instances that follow a configuration in its log command. A node
+/// that predates them ignores whatever follows the configuration.
+const INSTANCES_TAG: &[u8] = b"INS1";
 
 /// Most voters a configuration may name.
 pub const MAX_VOTERS: usize = 64;
@@ -59,6 +63,13 @@ pub struct Membership {
     pub voters: Vec<Member>,
     /// `C_old` while the joint configuration is in force; `None` otherwise.
     pub joint_old: Option<Vec<Member>>,
+    /// Which instance of a voter counts, by node id: the one that was running
+    /// when it was recorded. A node that lost its disk comes back as another
+    /// instance, and neither its votes nor its acknowledgements count until
+    /// it is removed and added back. A voter without an entry is not checked.
+    /// Not part of the plain encoding: see [`encode`](Self::encode).
+    #[serde(skip)]
+    pub instances: BTreeMap<u64, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -107,6 +118,7 @@ impl Membership {
         Ok(Self {
             voters,
             joint_old: None,
+            instances: BTreeMap::new(),
         })
     }
 
@@ -123,6 +135,7 @@ impl Membership {
         Ok(Self {
             voters: new_voters,
             joint_old: Some(self.voters.clone()),
+            instances: self.instances.clone(),
         })
     }
 
@@ -131,7 +144,21 @@ impl Membership {
         Self {
             voters: self.voters.clone(),
             joint_old: None,
+            instances: self
+                .instances
+                .iter()
+                .filter(|(id, _)| self.voters.iter().any(|m| m.id == **id))
+                .map(|(&id, &i)| (id, i))
+                .collect(),
         }
+    }
+
+    /// Whether `instance` is what this configuration expects of node `id`:
+    /// the one recorded for it, or anything if none is.
+    pub fn admits(&self, id: u64, instance: Option<u64>) -> bool {
+        self.instances
+            .get(&id)
+            .is_none_or(|&recorded| instance == Some(recorded))
     }
 
     pub fn is_joint(&self) -> bool {
@@ -182,10 +209,17 @@ impl Membership {
                 .is_none_or(|old| majority(old, &acked))
     }
 
-    /// The log command that carries this configuration.
+    /// The log command that carries this configuration. Recorded instances
+    /// follow it; without any, the command is what it was before they existed.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = CONFIG_MAGIC.to_vec();
         out.extend(sentinel_codec::serialize(self).expect("a membership always serializes"));
+        if !self.instances.is_empty() {
+            out.extend(INSTANCES_TAG);
+            out.extend(
+                sentinel_codec::serialize(&self.instances).expect("instances always serialize"),
+            );
+        }
         out
     }
 
@@ -197,6 +231,14 @@ impl Membership {
             .ok_or(MembershipError::Malformed)?;
         let mut m: Membership =
             sentinel_codec::deserialize(body).map_err(|_| MembershipError::Malformed)?;
+        let plain = sentinel_codec::serialize(&m).map_err(|_| MembershipError::Malformed)?;
+        if let Some(instances) = body
+            .get(plain.len()..)
+            .and_then(|rest| rest.strip_prefix(INSTANCES_TAG))
+        {
+            m.instances =
+                sentinel_codec::deserialize(instances).map_err(|_| MembershipError::Malformed)?;
+        }
         check_voters(&mut m.voters)?;
         if let Some(old) = m.joint_old.as_mut() {
             check_voters(old)?;
@@ -294,11 +336,53 @@ mod tests {
         let bad = Membership {
             voters: vec![Member::new(1, ""), Member::new(1, "")],
             joint_old: None,
+            instances: BTreeMap::new(),
         };
         assert_eq!(
             Membership::decode(&bad.encode()),
             Err(MembershipError::Duplicate(1))
         );
+    }
+
+    #[test]
+    fn instances_travel_behind_a_configuration_that_older_nodes_still_read() {
+        /// What v0.2.2 decodes a configuration entry into.
+        #[derive(Deserialize)]
+        struct Older {
+            voters: Vec<Member>,
+            joint_old: Option<Vec<Member>>,
+        }
+        let plain = Membership::from_ids([1, 2, 3]).unwrap();
+        let mut m = plain.clone();
+        m.instances = BTreeMap::from([(1, u64::MAX), (3, 7)]);
+        let cmd = m.encode();
+        assert_eq!(Membership::decode(&cmd).unwrap(), m);
+        assert!(cmd.starts_with(&plain.encode()), "the old encoding first");
+
+        let old: Older = sentinel_codec::deserialize(&cmd[CONFIG_MAGIC.len()..]).unwrap();
+        assert_eq!((old.voters, old.joint_old), (plain.voters.clone(), None));
+        // And the other way: no instances in an older node's entry.
+        assert_eq!(Membership::decode(&plain.encode()).unwrap(), plain);
+
+        // Cut short, they are damage, not "none recorded".
+        assert_eq!(
+            Membership::decode(&cmd[..cmd.len() - 1]),
+            Err(MembershipError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_change_keeps_the_instances_of_those_who_stay() {
+        let mut m = Membership::from_ids([1, 2, 3]).unwrap();
+        m.instances = BTreeMap::from([(1, 11), (2, 22), (3, 33)]);
+        assert!(m.admits(1, Some(11)) && !m.admits(1, Some(12)) && !m.admits(1, None));
+        let joint = m
+            .joint_to(vec![Member::new(1, ""), Member::new(2, "")])
+            .unwrap();
+        assert!(!joint.admits(3, Some(34)), "still a voter of the old half");
+        let settled = joint.settled();
+        assert_eq!(settled.instances, BTreeMap::from([(1, 11), (2, 22)]));
+        assert!(settled.admits(3, None), "nothing is recorded for it now");
     }
 
     #[test]

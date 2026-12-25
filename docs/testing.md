@@ -31,14 +31,14 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-codec` | 7 |
 | `sentinel-storage` | 10 |
 | `sentinel-audit` | 31 + 5 |
-| `sentinel-consensus` | 182 |
+| `sentinel-consensus` | 195 |
 | `sentinel-anomaly` | 18 |
-| `sentinel-node` | 243 |
-| `sentinel-sim` | 27 + 8 + 5 + 2 + 7 + 8 |
+| `sentinel-node` | 244 |
+| `sentinel-sim` | 27 + 8 + 8 + 2 + 7 + 8 |
 | `sentinel-cli` | 75 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 679 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 696 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -374,3 +374,23 @@ The simulator can now replace a node (`SimWorld::replace_node`), and checks afte
 Eight new tests. **Mutation checks:** 11 breakages of the fix, all caught. The first run missed one, the number passed on with the answer to a snapshot; a test was added for it. The simulator by itself catches the one that puts the old behaviour back for appends, but not the one for snapshots.
 
 **Not verified:** the same sequence on real processes, where the answer has to be late by just the right amount (an append is given 5 seconds unless it is large, a snapshot longer).
+
+### 11.15 A node started again without its disk (phase 60)
+
+The documentation said never to do this; nothing stopped it. A reader of the raft-dev mailing list described what follows from it: nodes A and B acknowledge a write while C is down, B loses its disk and is started again under its id, A dies, C comes back. B and C are a majority, neither has the write, and B votes for C. They also suggested the remedy, an id for each instance of a server ([§5.6](concepts.md#56-raft-consensus)).
+
+**Reproduced before the change.** In the simulator the write was lost in 200 runs of 200. With real processes of v0.2.2, the scenario below elected a leader without the write, and reading it then gave `404` on that leader.
+
+**The new scenario, `cluster-test.ps1 -Scenario wiped`** (15 checks) does this to three real nodes. With this version the wiped node and the one that lacks the write elect no leader (15 seconds are given), and once the third is back every acknowledged write is there. `members list` names the wiped node, `members add` says to remove it first, and after it is removed and added back the cluster takes writes with another node down. Three runs of three passed, on Windows, over loopback.
+
+**In the simulator**, three new tests: the sequence above (100 seeds); a wiped node completes no majority; and nodes wiped again and again, then removed and added back, with loss and crashes (150 seeds). No committed write was lost.
+
+**A mistake found on the way.** The first version added the instances to the snapshot message, whose binary encoding has no optional fields. Nodes of the two versions could then not have sent each other a snapshot, so a node far behind could not have caught up during an upgrade. The unit test had used JSON, which hides this. The message is now byte for byte the one of v0.2.2, with the instances in an HTTP header, and a test compares it with that layout.
+
+**With v0.2.2 in the same cluster**, real processes, scenario `restart` (a killed node catches up by snapshot): 15 of 15 checks in each of four mixtures, with snapshots going from the old version to the new and from the new to the old.
+
+The other scenarios on this version: the default set 108 of 108, `replace` 17 of 17, `members` 20 of 20, `large` 13 of 13.
+
+**Mutation checks:** 27 breakages. Two change nothing, because an earlier check already covers them. The other 25 are all caught, two of them only after a test was corrected or added: a node ignoring the instances that come with a snapshot, and a voter that changes before its instance is recorded.
+
+**Not verified:** a rolling upgrade of a cluster under load, and any of this across hosts. What the protection does not cover is listed in [§5.6](concepts.md#56-raft-consensus).

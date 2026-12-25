@@ -1,6 +1,6 @@
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use serde::Deserialize;
 
@@ -39,10 +39,15 @@ pub async fn raft_append_entries(
 /// machine.
 pub async fn raft_install_snapshot(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<InstallSnapshotResponse>, AppError> {
-    let req =
+    let mut req =
         crate::snapshot::decode_request(&body).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if let Some(v) = headers.get(crate::snapshot::INSTANCES_HEADER) {
+        req.instances = serde_json::from_slice(v.as_bytes())
+            .map_err(|e| AppError::BadRequest(format!("malformed instances: {e}")))?;
+    }
     Ok(Json(state.raft.install_snapshot(req).await))
 }
 

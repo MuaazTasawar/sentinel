@@ -947,6 +947,7 @@ mod tests {
         )
         .unwrap();
         encode_request(&InstallSnapshotRequest {
+            instances: Default::default(),
             term: 99,
             leader_id: 2,
             last_included_index: 5,

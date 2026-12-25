@@ -166,6 +166,22 @@ Details that matter:
 
 **Replacing a node that lost its disk (phase 57).** Never start it again empty while it is still a voter: it has forgotten its log and, worse, whom it voted for, so it could vote twice in one term or help elect a leader that lacks a committed write. Remove it first, then add it back as a new node, under the same id if you like: `members remove --id N`; an empty data directory, `join = true`, and a certificate for its new address if that changed; `members add --id N --addr ...`; unseal it. It is caught up by a snapshot when the log has been trimmed. The other nodes find its new address in the Raft log, even after a restart with the old one in their `peers`. Their audit logs record that its own audit log started over, and they still hold copies of the lost one ([§5.23](#523-copies-of-every-nodes-audit-log-phase-55)). Steps: [§10.11](getting-started.md#1011-replace-a-node-that-lost-its-disk).
 
+**What happens if it is started again anyway (phase 60).** Every node makes a random number, its *instance*, when its Raft directory is first used, and keeps it there (file `instance`), so a node whose directory was lost comes back with another one. Votes and answers between nodes carry it. The leader records the instance of each voter in the Raft log, next to the configuration, as soon as that voter has answered; recording is an ordinary entry, not a membership change. From then on another instance under the same id is not that voter:
+
+- its votes and pre-votes are not counted, and it gets none;
+- the leader keeps sending it the log, but does not count it for commits or consistent reads, so the cluster has one node less to lose until this is put right;
+- once it has the log and finds another instance recorded for itself, it neither votes nor stands for election;
+- the leader logs an error, `sentinel-cli members list` names it under `NOT COUNTED`, and `members add` answers that it must be removed first.
+
+The leader never replaces a recorded instance by itself: only removing the node and adding it back does. If the right disk turns up after all, the node counts again as soon as it answers.
+
+**What this does not cover.**
+
+- A node that lost its directory before its instance was recorded: a cluster that has just been upgraded or started, or a voter that was down since then. The surviving nodes must have received the entry too.
+- An old copy of the directory put back, or a copy of it used for a second node: both carry the instance of the original. Never restore a Raft directory from a backup.
+- Nodes older than phase 60 check nothing and send no instance. Both versions work together, but the protection needs every node upgraded. If an older node leads a membership change, the recorded instances are dropped, and a newer leader records whatever it finds later.
+- Going back to an older version: a node whose snapshot file already holds instances cannot be read by it, and a recorded node that no longer sends its instance is not counted by the others. Remove it and add it back.
+
 Every request and its outcome goes into the audit log of the node that handled it, with the admin's identity. A change is refused with `409` while another is under way, `421` on a follower (membership is leader-only; it is not forwarded), `400` for an invalid set (an empty one, the only voter removed, a bad address).
 
 **PreVote (phase 44).** Without it, a node that cannot reach the others (a partition, a dead link) stands for election on every timeout, alone, raising its term each time. When it comes back, its high term makes the healthy leader step down and a new election run, although nothing was wrong (the multi-container scenarios showed this, [§11.7](testing.md#117-the-multi-container-scenarios-phase-41)). With PreVote (Raft thesis §9.6) a node whose election timer fires first asks the voters whether they *would* vote for it at the next term, without raising its own term or voting for itself:

@@ -176,6 +176,10 @@ pub struct SimWorld {
     /// node's log or snapshot says otherwise), reapplied on restart exactly
     /// as the real node gets its peer list again.
     bootstrap: HashMap<u64, Membership>,
+    /// Which instance each node is: as in the real store, made with its disk
+    /// and lost with it.
+    instances: HashMap<u64, u64>,
+    last_instance: u64,
     election_timer_gen: HashMap<u64, u64>,
     /// When each node last heard from a leader of its current term (an
     /// AppendEntries or InstallSnapshot). Volatile: lost in a crash. A PreVote
@@ -236,6 +240,8 @@ impl SimWorld {
             up: node_ids.iter().copied().collect(),
             persisted: HashMap::new(),
             bootstrap,
+            instances: HashMap::new(),
+            last_instance: 0,
             election_timer_gen: HashMap::new(),
             last_leader_contact: HashMap::new(),
             pre_vote: true,
@@ -258,9 +264,20 @@ impl SimWorld {
             install_crashes: 0,
         };
         for &id in node_ids {
+            world.new_instance(id);
             world.reset_election_timer(id);
         }
         world
+    }
+
+    /// Gives `node` a new disk, and so a new instance.
+    fn new_instance(&mut self, node: u64) {
+        self.last_instance += 1;
+        self.instances.insert(node, self.last_instance);
+        self.nodes
+            .get_mut(&node)
+            .unwrap()
+            .set_instance(Some(self.last_instance));
     }
 
     pub fn now(&self) -> SimTime {
@@ -409,6 +426,7 @@ impl SimWorld {
         let mut state = RaftState::restore(node, persisted)
             .expect("what a node persisted is always a valid log");
         state.set_bootstrap_membership(self.bootstrap[&node].clone());
+        state.set_instance(self.instances.get(&node).copied());
         self.nodes.insert(node, state);
         // The state machine comes back from its snapshot, then replays the
         // log entries it learns are committed.
@@ -454,7 +472,8 @@ impl SimWorld {
             .nodes
             .values()
             .max_by_key(|s| (s.commit_index, s.current_term))
-            .map(|s| s.membership().settled())
+            .map(|s| s.membership().voters.iter().map(|m| m.id))
+            .and_then(|ids| Membership::from_ids(ids).ok())
             .expect("the cluster has at least one node");
         let mut state = RaftState::new(node);
         state.set_bootstrap_membership(current.clone());
@@ -462,21 +481,39 @@ impl SimWorld {
         self.bootstrap.insert(node, current);
         self.applied.insert(node, Vec::new());
         self.up.insert(node);
+        self.new_instance(node);
         self.reset_election_timer(node);
     }
 
     /// Loses `node`'s disk and starts an empty node under the same id, as an
-    /// operator does with [`add_node`](Self::add_node). Only a node that the
-    /// cluster has removed may be replaced this way. Messages it sent or was
-    /// sent earlier are still on their way.
+    /// operator does with [`add_node`](Self::add_node), after the cluster has
+    /// removed it. Messages it sent or was sent earlier are still on their
+    /// way.
     pub fn replace_node(&mut self, node: u64) {
+        self.lose_disk(node);
+        self.add_node(node);
+    }
+
+    /// The operator's mistake: `node` loses its disk and is started again as
+    /// if nothing had happened, while it is still a voter.
+    pub fn wipe_node(&mut self, node: u64) {
+        self.lose_disk(node);
+        let mut state = RaftState::new(node);
+        state.set_bootstrap_membership(self.bootstrap[&node].clone());
+        self.nodes.insert(node, state);
+        self.applied.insert(node, Vec::new());
+        self.up.insert(node);
+        self.new_instance(node);
+        self.reset_election_timer(node);
+    }
+
+    fn lose_disk(&mut self, node: u64) {
         self.nodes.remove(&node).expect("the node exists");
         self.up.remove(&node);
         self.persisted.remove(&node);
         self.snapshots.remove(&node);
         self.last_leader_contact.remove(&node);
         self.crash_on_next_install.remove(&node);
-        self.add_node(node);
     }
 
     /// Asks `node` (which must be the leader) to move the cluster to
@@ -872,7 +909,7 @@ impl SimWorld {
                 if !self.up.contains(&to) {
                     return;
                 }
-                if self.nodes[&to].ignores_candidate(req.candidate_id) {
+                if self.nodes[&to].ignores_candidate(req.candidate_id, req.instance) {
                     // Not a voter here: ignored, exactly like the real actor.
                     return;
                 }
@@ -1355,6 +1392,10 @@ impl SimWorld {
                     continue;
                 };
                 let (_, matched) = state.replication_progress(peer).unwrap_or((0, 0));
+                // One that was wiped has yet to answer, or no longer counts.
+                if !state.counts(peer) || !state.membership().admits(peer, follower.instance()) {
+                    continue;
+                }
                 let holds = follower.log.last_index();
                 if follower.current_term <= state.current_term && matched > holds {
                     return Err(format!(
@@ -1480,7 +1521,10 @@ mod tests {
         let leader = w.current_leaders()[0];
         let follower = w.node_ids().into_iter().find(|&n| n != leader).unwrap();
         w.check_progress().unwrap();
+        // The same instance (so not a wiped disk), but an empty log.
+        let instance = w.nodes[&follower].instance();
         w.nodes.insert(follower, RaftState::new(follower));
+        w.nodes.get_mut(&follower).unwrap().set_instance(instance);
         let err = w.check_progress().unwrap_err();
         assert!(err.contains("replication progress"), "{err}");
         // A leader that is down, or behind the follower's term, is not judged.
@@ -1660,6 +1704,7 @@ mod tests {
         entries[0].command = b"forged".to_vec();
         let last_term = entries.last().unwrap().term;
         let req = InstallSnapshotRequest {
+            instances: Default::default(),
             term: 1,
             leader_id: 1,
             last_included_index: 3,
@@ -1683,6 +1728,7 @@ mod tests {
         let mut w = world_with_commits(4);
         let entries = w.committed_prefix_for_tests(3);
         let garbage = InstallSnapshotRequest {
+            instances: Default::default(),
             term: 1,
             leader_id: 1,
             last_included_index: 3,
@@ -1734,10 +1780,12 @@ mod tests {
 
         // The log was never trimmed before the crash; the restart trims it.
         assert_eq!(w.log_base(victim), upto);
+        let own = w.committed_prefix_for_tests(upto);
+        let own = own.iter().filter(|e| e.command.starts_with(b"cmd"));
         assert_eq!(
-            w.applied_commands(victim).len() as u64,
-            upto - 1,
-            "the state machine is restored from the snapshot (no-ops are not counted)"
+            w.applied_commands(victim),
+            before_applied[..own.count()],
+            "the state machine is restored from the snapshot"
         );
         let t = w.now().advance(1_500);
         w.run_until(t);

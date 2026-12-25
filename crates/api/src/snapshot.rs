@@ -194,6 +194,12 @@ pub fn decode_request(bytes: &[u8]) -> Result<InstallSnapshotRequest, ImageError
         .map_err(|e| ImageError::Malformed(e.to_string()))
 }
 
+/// The header that carries `InstallSnapshotRequest::instances` (a JSON map).
+/// The body has no optional fields and refuses trailing bytes, so anything
+/// added to it would stop nodes of different versions from exchanging
+/// snapshots; an unknown header is ignored.
+pub const INSTANCES_HEADER: &str = "x-sentinel-raft-instances";
+
 /// The most a request body for the snapshot route may be.
 pub const MAX_REQUEST_BODY: usize = MAX_SNAPSHOT_BYTES + DECODE_SLACK as usize;
 
@@ -956,9 +962,46 @@ mod tests {
     }
 
     #[test]
+    fn the_http_body_is_byte_for_byte_what_version_0_2_2_sends_and_reads() {
+        type Members = Vec<(u64, String)>;
+        #[derive(serde::Serialize)]
+        struct Old {
+            term: u64,
+            leader_id: u64,
+            last_included_index: u64,
+            last_included_term: u64,
+            membership: Option<(Members, Option<Members>)>,
+            data: Vec<u8>,
+        }
+        let old = Old {
+            term: 3,
+            leader_id: 2,
+            last_included_index: 99,
+            last_included_term: 2,
+            membership: Some((vec![(1, String::new()), (2, String::new())], None)),
+            data: vec![1, 2, 3],
+        };
+        let old = codec(1 << 20).serialize(&old).unwrap();
+        let mut membership = sentinel_consensus::Membership::from_ids([1, 2]).unwrap();
+        membership.instances = [(1, 11)].into();
+        let new = InstallSnapshotRequest {
+            term: 3,
+            leader_id: 2,
+            last_included_index: 99,
+            last_included_term: 2,
+            instances: membership.instances.clone(),
+            membership: Some(membership),
+            data: vec![1, 2, 3],
+        };
+        assert_eq!(encode_request(&new).unwrap(), old);
+        assert!(decode_request(&old).unwrap().instances.is_empty());
+    }
+
+    #[test]
     fn the_http_body_is_far_smaller_than_json_would_be_and_round_trips() {
         let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8 + 4).collect();
         let req = InstallSnapshotRequest {
+            instances: Default::default(),
             term: 3,
             leader_id: 2,
             last_included_index: 99,

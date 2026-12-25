@@ -85,6 +85,14 @@ pub struct RaftState {
     tracking: HashMap<u64, u64>,
     /// The last number given out in `tracking`. Never reused.
     last_tracking: u64,
+    /// This node's instance (see [`crate::RaftStore::instance`]).
+    instance: Option<u64>,
+    /// Leader-only: the instance each peer answered as, until the
+    /// configuration records one for it.
+    seen: HashMap<u64, u64>,
+    /// Leader-only: voters that now answer as another instance than the one
+    /// that counts. They are sent the log but are part of no majority.
+    replaced: BTreeSet<u64>,
     /// The configuration in force: the latest configuration entry in the log,
     /// committed or not, or `base_membership` if the log holds none.
     membership: Membership,
@@ -135,6 +143,9 @@ impl RaftState {
             match_index: HashMap::new(),
             tracking: HashMap::new(),
             last_tracking: 0,
+            instance: None,
+            seen: HashMap::new(),
+            replaced: BTreeSet::new(),
             membership: Self::solo(node_id),
             membership_at: (0, 0),
             base_membership: Self::solo(node_id),
@@ -156,6 +167,7 @@ impl RaftState {
         Membership {
             voters: vec![Member::new(node_id, "")],
             joint_old: None,
+            instances: Default::default(),
         }
     }
 
@@ -218,7 +230,107 @@ impl RaftState {
     /// that was removed, or that is joining and has not yet received the
     /// configuration that adds it, waits.
     pub fn can_campaign(&self) -> bool {
-        self.membership.is_voter(self.node_id)
+        self.membership.is_voter(self.node_id) && !self.lost_its_storage()
+    }
+
+    /// Sets which instance this node is. Call it before the node runs.
+    pub fn set_instance(&mut self, instance: Option<u64>) {
+        self.instance = instance;
+    }
+
+    /// This node's instance, if it has one.
+    pub fn instance(&self) -> Option<u64> {
+        self.instance
+    }
+
+    /// Whether the configuration records another instance under this node's
+    /// id: it once held a vote here and has forgotten what it did with it.
+    pub fn lost_its_storage(&self) -> bool {
+        !self.membership.admits(self.node_id, self.instance)
+    }
+
+    /// Voters this node knows do not count, because they lost their storage:
+    /// on the leader those that answered it as another instance, elsewhere
+    /// only this node itself.
+    pub fn replaced(&self) -> Vec<u64> {
+        let mut ids = self.replaced.clone();
+        if self.lost_its_storage() {
+            ids.insert(self.node_id);
+        }
+        ids.into_iter().collect()
+    }
+
+    /// Leader-only: whether what `peer` last answered counts toward a
+    /// majority.
+    pub fn counts(&self, peer: u64) -> bool {
+        !self.replaced.contains(&peer)
+    }
+
+    /// Leader-only: notes which instance of `peer` just answered.
+    fn note_instance(&mut self, peer: u64, instance: Option<u64>) {
+        let admitted = if self.membership.instances.contains_key(&peer) {
+            self.membership.admits(peer, instance)
+        } else {
+            match (self.seen.get(&peer), instance) {
+                (Some(&first), Some(now)) => first == now,
+                _ => true,
+            }
+        };
+        let changed = if admitted {
+            if let Some(i) = instance {
+                self.seen.insert(peer, i);
+            }
+            self.replaced.remove(&peer)
+        } else if self.membership.is_voter(peer) {
+            let new = self.replaced.insert(peer);
+            if new {
+                tracing::error!(
+                    peer,
+                    "this node has lost its storage, or runs on another: it does not count toward a majority. Remove it from the cluster and add it back"
+                );
+            }
+            new
+        } else {
+            // Not a voter yet: it owes the cluster nothing, start over.
+            self.seen.extend(instance.map(|i| (peer, i)));
+            true
+        };
+        if changed && let Some(matched) = self.match_index.get_mut(&peer) {
+            *matched = 0;
+        }
+    }
+
+    /// Leader-only: once the configuration in force has committed, records
+    /// the instance of every voter that has answered and has none recorded.
+    /// The voters stay the same, so this needs no joint configuration.
+    /// Returns whether it appended an entry.
+    fn record_instances(&mut self) -> bool {
+        if self.role != Role::Leader
+            || self.membership.is_joint()
+            || self.membership_at.0 > self.commit_index
+            || self.log.term_at(self.commit_index) != self.current_term
+        {
+            return false;
+        }
+        let mut next = self.membership.clone();
+        for m in &self.membership.voters {
+            let instance = if m.id == self.node_id {
+                self.instance
+            } else if self.counts(m.id) {
+                self.seen.get(&m.id).copied()
+            } else {
+                None
+            };
+            if let Some(i) = instance {
+                next.instances.entry(m.id).or_insert(i);
+            }
+        }
+        if next.instances == self.membership.instances {
+            return false;
+        }
+        self.log.append_new(self.current_term, next.encode());
+        self.refresh_membership();
+        true
     }
 
     /// Whether to ignore a vote request from `candidate` altogether (no vote,
@@ -226,9 +338,13 @@ impl RaftState {
     /// configuration. This is how a removed node that never learned of its
     /// removal is kept from disrupting the cluster with ever higher terms.
     /// Ignoring a request never endangers safety; a candidate that can win
-    /// is always a voter of the configurations its voters hold.
-    pub fn ignores_candidate(&self, candidate: u64) -> bool {
+    /// is always a voter of the configurations its voters hold. The same goes
+    /// for one that is another instance than the configuration records, and a
+    /// node that has lost its storage gives no votes at all.
+    pub fn ignores_candidate(&self, candidate: u64, instance: Option<u64>) -> bool {
         !self.membership.is_voter(candidate)
+            || !self.membership.admits(candidate, instance)
+            || self.lost_its_storage()
     }
 
     /// The other nodes this one talks to: every voter of the configuration
@@ -319,6 +435,8 @@ impl RaftState {
         self.next_index.retain(|p, _| peers.contains(p));
         self.match_index.retain(|p, _| peers.contains(p));
         self.tracking.retain(|p, _| peers.contains(p));
+        self.seen.retain(|p, _| peers.contains(p));
+        self.replaced.retain(|p| peers.contains(p));
     }
 
     /// Leader-only: drops what is known of `peer`'s log. Answers to requests
@@ -327,6 +445,8 @@ impl RaftState {
         self.next_index.remove(&peer);
         self.match_index.remove(&peer);
         self.tracking.remove(&peer);
+        self.seen.remove(&peer);
+        self.replaced.remove(&peer);
     }
 
     /// Leader-only: the number of the current tracking of `peer` (0 if it is
@@ -409,12 +529,22 @@ impl RaftState {
         {
             return Err(ConsensusError::MembershipChangeInProgress);
         }
-        let joint = self
+        let mut joint = self
             .membership
             .joint_to(voters)
             .map_err(|e| ConsensusError::InvalidMembership(e.to_string()))?;
         if joint.voters == self.membership.voters {
             return Ok(self.membership_at.0);
+        }
+        for m in &joint.voters {
+            // Only a learner's instance is known to be that of the node being
+            // added; without one it is recorded once it has answered.
+            if !self.membership.is_voter(m.id)
+                && self.learners.contains(&m.id)
+                && let Some(&i) = self.seen.get(&m.id)
+            {
+                joint.instances.insert(m.id, i);
+            }
         }
         let index = self.log.append_new(self.current_term, joint.encode());
         self.refresh_membership();
@@ -445,7 +575,7 @@ impl RaftState {
             self.retiring.clear();
             self.learners.clear();
         }
-        false
+        self.record_instances()
     }
 
     fn step_down_if_stale(&mut self, term: u64) {
@@ -474,6 +604,7 @@ impl RaftState {
             candidate_id: self.node_id,
             last_log_index: self.log.last_index(),
             last_log_term: self.log.last_term(),
+            instance: self.instance,
             pre_vote: true,
         }
     }
@@ -493,6 +624,7 @@ impl RaftState {
             && self.role != Role::Leader
             && self.is_log_up_to_date(req.last_log_term, req.last_log_index);
         RequestVoteResponse {
+            instance: self.instance,
             term: self.current_term,
             vote_granted: granted,
         }
@@ -505,6 +637,13 @@ impl RaftState {
     /// are ignored.
     pub fn record_pre_vote(&mut self, resp: RequestVoteResponse, voter_id: u64) -> bool {
         self.step_down_if_stale(resp.term);
+        if !self.membership.admits(voter_id, resp.instance) {
+            tracing::warn!(
+                voter = voter_id,
+                "ignoring the vote of a node that has lost its storage"
+            );
+            return false;
+        }
         let term = self.current_term;
         match &mut self.pre_votes {
             Some((round, yes)) if *round == term + 1 && self.role != Role::Leader => {
@@ -546,6 +685,7 @@ impl RaftState {
 
         if req.term < self.current_term {
             return RequestVoteResponse {
+                instance: self.instance,
                 term: self.current_term,
                 vote_granted: false,
             };
@@ -560,11 +700,13 @@ impl RaftState {
         if can_vote && log_ok {
             self.voted_for = Some(req.candidate_id);
             RequestVoteResponse {
+                instance: self.instance,
                 term: self.current_term,
                 vote_granted: true,
             }
         } else {
             RequestVoteResponse {
+                instance: self.instance,
                 term: self.current_term,
                 vote_granted: false,
             }
@@ -576,6 +718,7 @@ impl RaftState {
 
         if req.term < self.current_term {
             return AppendEntriesResponse {
+                instance: self.instance,
                 term: self.current_term,
                 success: false,
                 match_index: None,
@@ -598,12 +741,14 @@ impl RaftState {
                     self.commit_index = req.leader_commit.min(new_last_index);
                 }
                 AppendEntriesResponse {
+                    instance: self.instance,
                     term: self.current_term,
                     success: true,
                     match_index: Some(new_last_index),
                 }
             }
             Err(_) => AppendEntriesResponse {
+                instance: self.instance,
                 term: self.current_term,
                 success: false,
                 match_index: Some(self.log.last_index()),
@@ -627,6 +772,7 @@ impl RaftState {
             candidate_id: self.node_id,
             last_log_index: self.log.last_index(),
             last_log_term: self.log.last_term(),
+            instance: self.instance,
             pre_vote: false,
         }
     }
@@ -635,6 +781,13 @@ impl RaftState {
     /// the configuration in force (both halves of a joint one).
     pub fn record_vote(&mut self, resp: RequestVoteResponse, voter_id: u64) -> bool {
         self.step_down_if_stale(resp.term);
+        if !self.membership.admits(voter_id, resp.instance) {
+            tracing::warn!(
+                voter = voter_id,
+                "ignoring the vote of a node that has lost its storage"
+            );
+            return false;
+        }
         if self.role != Role::Candidate || resp.term != self.current_term {
             return false;
         }
@@ -675,6 +828,8 @@ impl RaftState {
         self.next_index.clear();
         self.match_index.clear();
         self.tracking.clear();
+        self.seen.clear();
+        self.replaced.clear();
         self.sync_progress();
         self.log.append_new(self.current_term, Vec::new());
         self.advance_commit_index();
@@ -754,6 +909,7 @@ impl RaftState {
         {
             return outcome;
         }
+        self.note_instance(peer, resp.instance);
         let (Some(matched), Some(next)) = (
             self.match_index.get_mut(&peer),
             self.next_index.get_mut(&peer),
@@ -771,6 +927,7 @@ impl RaftState {
             }
             let matched_now = *matched;
             outcome.commit_advanced = self.advance_commit_index();
+            self.record_instances();
             self.prune_retiring();
             outcome.retry_now = self.role == Role::Leader && self.log.last_index() > matched_now;
         } else if sent_prev_index + 1 == *next && *next > 1 {
@@ -864,6 +1021,7 @@ impl RaftState {
             last_included_index: self.log.snapshot_index(),
             last_included_term: self.log.snapshot_term(),
             membership: Some(self.base_membership.clone()),
+            instances: self.base_membership.instances.clone(),
             data,
         })
     }
@@ -891,6 +1049,7 @@ impl RaftState {
         {
             return outcome;
         }
+        self.note_instance(peer, resp.instance);
         let (Some(matched), Some(next)) = (
             self.match_index.get_mut(&peer),
             self.next_index.get_mut(&peer),
@@ -908,6 +1067,7 @@ impl RaftState {
         }
         let matched_now = *matched;
         outcome.commit_advanced = self.advance_commit_index();
+        self.record_instances();
         self.prune_retiring();
         outcome.retry_now = self.role == Role::Leader && self.log.last_index() > matched_now;
         outcome
@@ -931,6 +1091,7 @@ impl RaftState {
         if req.term < self.current_term {
             return SnapshotDecision {
                 response: InstallSnapshotResponse {
+                    instance: self.instance,
                     term: self.current_term,
                     success: false,
                     match_index: 0,
@@ -946,6 +1107,7 @@ impl RaftState {
         if index <= self.last_applied {
             return SnapshotDecision {
                 response: InstallSnapshotResponse {
+                    instance: self.instance,
                     term: self.current_term,
                     success: true,
                     match_index: index,
@@ -960,11 +1122,13 @@ impl RaftState {
         self.last_applied = index;
         if let Some(m) = &req.membership {
             self.base_membership = m.clone();
+            self.base_membership.instances = req.instances.clone();
         }
         self.base_from_snapshot = true;
         self.refresh_membership();
         SnapshotDecision {
             response: InstallSnapshotResponse {
+                instance: self.instance,
                 term: self.current_term,
                 success: true,
                 match_index: index,
@@ -1006,7 +1170,8 @@ impl RaftState {
         while n > self.commit_index {
             if self.log.term_at(n) == self.current_term {
                 let replicated = |id: u64| {
-                    id == self.node_id || self.match_index.get(&id).is_some_and(|&m| m >= n)
+                    id == self.node_id
+                        || (self.counts(id) && self.match_index.get(&id).is_some_and(|&m| m >= n))
                 };
                 if self.membership.has_quorum(replicated) {
                     self.commit_index = n;
@@ -1079,6 +1244,7 @@ mod tests {
     fn grants_vote_to_first_candidate_in_a_new_term() {
         let mut follower = RaftState::new(1);
         let req = RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 2,
             last_log_index: 0,
@@ -1094,6 +1260,7 @@ mod tests {
     fn denies_second_candidate_in_the_same_term() {
         let mut follower = RaftState::new(1);
         follower.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 2,
             last_log_index: 0,
@@ -1101,6 +1268,7 @@ mod tests {
             pre_vote: false,
         });
         let resp = follower.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 3,
             last_log_index: 0,
@@ -1114,6 +1282,7 @@ mod tests {
     fn regrants_vote_to_same_candidate_on_retry() {
         let mut follower = RaftState::new(1);
         follower.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 2,
             last_log_index: 0,
@@ -1121,6 +1290,7 @@ mod tests {
             pre_vote: false,
         });
         let resp = follower.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 2,
             last_log_index: 0,
@@ -1135,6 +1305,7 @@ mod tests {
         let mut follower = RaftState::new(1);
         follower.current_term = 5;
         let resp = follower.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 3,
             candidate_id: 2,
             last_log_index: 0,
@@ -1151,6 +1322,7 @@ mod tests {
         follower.log.append_new(1, vec![1]);
         follower.log.append_new(2, vec![2]);
         let req = RequestVoteRequest {
+            instance: None,
             term: 3,
             candidate_id: 2,
             last_log_index: 5,
@@ -1165,6 +1337,7 @@ mod tests {
     fn higher_term_forces_step_down_and_clears_prior_vote() {
         let mut node = RaftState::new(1);
         node.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 2,
             last_log_index: 0,
@@ -1174,6 +1347,7 @@ mod tests {
         assert_eq!(node.voted_for, Some(2));
 
         let resp = node.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 2,
             candidate_id: 3,
             last_log_index: 0,
@@ -1294,6 +1468,7 @@ mod tests {
         let mut follower_b = RaftState::new(5);
 
         let vote_req_2 = RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 2,
             last_log_index: 0,
@@ -1309,6 +1484,7 @@ mod tests {
         candidate_3.voted_for = Some(3);
 
         let vote_req_3 = RequestVoteRequest {
+            instance: None,
             term: 1,
             candidate_id: 3,
             last_log_index: 0,
@@ -1363,6 +1539,7 @@ mod tests {
         )
         .unwrap();
         let other = s.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 4,
             candidate_id: 3,
             last_log_index: 0,
@@ -1374,6 +1551,7 @@ mod tests {
             "the vote for node 2 in term 4 survived the restart"
         );
         let same = s.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 4,
             candidate_id: 2,
             last_log_index: 0,
@@ -1399,6 +1577,7 @@ mod tests {
 
     fn ok(match_index: u64, term: u64) -> AppendEntriesResponse {
         AppendEntriesResponse {
+            instance: None,
             term,
             success: true,
             match_index: Some(match_index),
@@ -1406,6 +1585,7 @@ mod tests {
     }
     fn rejected(term: u64) -> AppendEntriesResponse {
         AppendEntriesResponse {
+            instance: None,
             term,
             success: false,
             match_index: None,
@@ -1613,6 +1793,7 @@ mod tests {
             0,
             1,
             AppendEntriesResponse {
+                instance: None,
                 term: 5,
                 success: false,
                 match_index: None,
@@ -1670,6 +1851,7 @@ mod tests {
         s.append_answer(2, 1, 0, 2, ok(2, 1));
         // Lose leadership, then win again in a later term.
         s.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 2,
             candidate_id: 3,
             last_log_index: 9,
@@ -1731,6 +1913,7 @@ mod tests {
 
     fn snapshot_req(term: u64, index: u64, last_term: u64) -> InstallSnapshotRequest {
         InstallSnapshotRequest {
+            instances: Default::default(),
             term,
             leader_id: 1,
             last_included_index: index,
@@ -1824,6 +2007,7 @@ mod tests {
         let mut s = leader_with_applied_log();
         s.compact(4).unwrap();
         let ack = InstallSnapshotResponse {
+            instance: None,
             term: 1,
             success: true,
             match_index: 4,
@@ -1844,6 +2028,7 @@ mod tests {
         s.compact(4).unwrap();
         // The follower claims it holds up to 6, but we only sent up to 4.
         let boastful = InstallSnapshotResponse {
+            instance: None,
             term: 1,
             success: true,
             match_index: 6,
@@ -1859,6 +2044,7 @@ mod tests {
         let before = s.replication_progress(3);
 
         let ok_reply = |term| InstallSnapshotResponse {
+            instance: None,
             term,
             success: true,
             match_index: 4,
@@ -1867,6 +2053,7 @@ mod tests {
         s.snapshot_answer(3, 0, 4, ok_reply(1));
         // A rejection.
         let rejected = InstallSnapshotResponse {
+            instance: None,
             term: 1,
             success: false,
             match_index: 0,
@@ -2276,6 +2463,7 @@ mod tests {
         c.become_candidate();
         let t = c.current_term;
         let yes = RequestVoteResponse {
+            instance: None,
             term: t,
             vote_granted: true,
         };
@@ -2429,6 +2617,7 @@ mod tests {
         let mut refused = rejected(1);
         refused.match_index = Some(0);
         let snapshot = InstallSnapshotResponse {
+            instance: None,
             term: 1,
             success: true,
             match_index: last,
@@ -2490,6 +2679,195 @@ mod tests {
         assert_eq!(s.replication_progress(9), None);
     }
 
+    // ---- Phase 60: instances ----
+
+    fn from_instance(mut resp: AppendEntriesResponse, instance: u64) -> AppendEntriesResponse {
+        resp.instance = Some(instance);
+        resp
+    }
+
+    /// Leader 1 (instance 11) of {1,2,3} that has recorded 22 and 33.
+    fn leader_with_instances() -> RaftState {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        s.set_instance(Some(11));
+        while s.commit_index < s.log.last_index() || s.membership.instances.len() < 3 {
+            let last = s.log.last_index();
+            for (p, i) in [(2, 22), (3, 33)] {
+                s.append_answer(p, 1, 0, last, from_instance(ok(last, 1), i));
+            }
+        }
+        s
+    }
+
+    fn vote(term: u64, instance: Option<u64>) -> RequestVoteResponse {
+        RequestVoteResponse {
+            instance,
+            term,
+            vote_granted: true,
+        }
+    }
+
+    #[test]
+    fn a_leader_records_each_voter_once_and_only_when_it_has_answered() {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        s.set_instance(Some(11));
+        // Node 3 is down.
+        for _ in 0..5 {
+            let last = s.log.last_index();
+            s.append_answer(2, 1, 0, last, from_instance(ok(last, 1), 22));
+        }
+        assert_eq!(
+            s.membership.instances,
+            std::collections::BTreeMap::from([(1, 11), (2, 22)])
+        );
+        assert_eq!(s.commit_index, s.log.last_index());
+        let settled = s.log.last_index();
+        s.append_answer(2, 1, settled, 0, from_instance(ok(settled, 1), 22));
+        assert_eq!(s.log.last_index(), settled, "nothing more to record");
+
+        // It comes up: recorded too. An older node, with none, never is.
+        s.append_answer(3, 1, 0, settled, ok(settled, 1));
+        assert_eq!(s.log.last_index(), settled);
+        s.append_answer(3, 1, 0, settled, from_instance(ok(settled, 1), 33));
+        assert_eq!(s.membership.instances.get(&3), Some(&33));
+    }
+
+    #[test]
+    fn another_instance_completes_no_majority_until_the_right_one_is_back() {
+        let mut s = leader_with_instances();
+        let i = s.append_as_leader(b"x".to_vec()).unwrap();
+        s.append_answer(3, 1, 0, i, from_instance(ok(i, 1), 34));
+        assert!(s.commit_index < i);
+        assert_eq!(s.replaced(), vec![3]);
+        assert!(!s.counts(3) && s.counts(2));
+        // Nor does one that no longer says which it is.
+        s.append_answer(3, 1, 0, i, ok(i, 1));
+        assert!(s.commit_index < i);
+        // By snapshot neither.
+        let snapshot = |instance| InstallSnapshotResponse {
+            instance: Some(instance),
+            term: 1,
+            success: true,
+            match_index: i,
+        };
+        s.snapshot_answer(3, 1, i, snapshot(34));
+        assert!(s.commit_index < i);
+        assert_eq!(
+            s.membership.instances.get(&3),
+            Some(&33),
+            "never overwritten"
+        );
+        // The right disk is found again.
+        s.snapshot_answer(3, 1, i, snapshot(33));
+        assert_eq!(s.commit_index, i);
+        assert_eq!(s.replaced(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_voter_that_changes_before_it_is_recorded_does_not_count_either() {
+        let mut s = leader_of(1, 1, &[2, 3]);
+        s.set_instance(Some(11));
+        // Node 3 answers, but nothing has committed yet, so nothing is recorded.
+        s.append_answer(3, 1, 0, 0, from_instance(rejected(1), 33));
+        let last = s.log.last_index();
+        for _ in 0..3 {
+            s.append_answer(3, 1, 0, last, from_instance(ok(last, 1), 34));
+        }
+        assert_eq!(s.replaced(), vec![3]);
+        assert!(s.commit_index < last);
+        s.append_answer(2, 1, 0, last, from_instance(ok(last, 1), 22));
+        assert_eq!(s.commit_index, last);
+        assert_eq!(s.membership.instances.get(&3), None);
+    }
+
+    #[test]
+    fn what_the_lost_node_had_confirmed_is_not_credited_to_the_new_one() {
+        let mut s = leader_with_instances();
+        assert!(s.match_index[&3] > 0);
+        s.append_answer(3, 1, 0, 0, from_instance(rejected(1), 34));
+        assert_eq!(s.match_index[&3], 0);
+    }
+
+    #[test]
+    fn votes_of_another_instance_are_not_counted_and_it_gets_none() {
+        let mut s = leader_with_instances();
+        let commit = s.commit_index;
+        s.step_down_if_stale(2);
+        s.start_pre_vote();
+        assert!(!s.record_pre_vote(vote(2, Some(34)), 3));
+        assert!(!s.record_pre_vote(vote(2, None), 3));
+        assert!(s.record_pre_vote(vote(2, Some(33)), 3));
+        let term = s.become_candidate().term;
+        assert!(!s.record_vote(vote(term, Some(34)), 3));
+        assert!(s.record_vote(vote(term, Some(22)), 2));
+
+        assert!(s.ignores_candidate(3, Some(34)) && s.ignores_candidate(3, None));
+        assert!(!s.ignores_candidate(3, Some(33)));
+        assert_eq!(s.start_pre_vote().instance, Some(11));
+        assert_eq!(s.commit_index, commit);
+    }
+
+    #[test]
+    fn a_node_that_finds_another_instance_recorded_for_itself_neither_votes_nor_stands() {
+        let leader = leader_with_instances();
+        let mut wiped = RaftState::new(3);
+        wiped.set_instance(Some(34));
+        wiped.set_bootstrap_membership(Membership::from_ids([1, 2, 3]).unwrap());
+        assert!(wiped.can_campaign(), "it cannot know yet");
+        let resp = wiped.handle_append_entries(AppendEntriesRequest {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: leader.log.entries_from(0),
+            leader_commit: 0,
+        });
+        assert_eq!((resp.success, resp.instance), (true, Some(34)));
+        assert!(!wiped.can_campaign() && wiped.lost_its_storage());
+        assert!(wiped.ignores_candidate(2, Some(22)));
+        assert_eq!(wiped.replaced(), vec![3]);
+    }
+
+    #[test]
+    fn instances_survive_a_snapshot_sent_to_a_follower() {
+        let mut s = leader_with_instances();
+        s.take_newly_committed();
+        s.compact(s.commit_index).unwrap();
+        s.next_index.insert(3, 1);
+        let mut req = s.build_install_snapshot(3, vec![1]).unwrap();
+        // As it arrives: the configuration itself does not carry them.
+        req.membership.as_mut().unwrap().instances.clear();
+        let mut f = RaftState::new(3);
+        f.handle_install_snapshot(&req);
+        assert_eq!(f.membership(), s.membership());
+        assert_eq!(f.membership().instances.len(), 3);
+    }
+
+    #[test]
+    fn a_node_added_back_is_recorded_with_the_change_that_adds_it() {
+        let mut s = leader_with_instances();
+        let settle = |s: &mut RaftState| {
+            while s.membership.is_joint() || s.commit_index < s.log.last_index() {
+                let last = s.log.last_index();
+                s.append_answer(2, 1, 0, last, from_instance(ok(last, 1), 22));
+            }
+        };
+        s.append_answer(3, 1, 0, 0, from_instance(rejected(1), 34));
+        s.propose_membership(members(&[1, 2])).unwrap();
+        settle(&mut s);
+        assert_eq!(s.membership.instances.get(&3), None);
+        s.add_learner(3).unwrap();
+        // Wiped once more while it catches up: nothing is lost by that.
+        for i in [35, 36] {
+            let last = s.log.last_index();
+            s.append_answer(3, 1, 0, last, from_instance(ok(last, 1), i));
+            assert!(s.counts(3));
+        }
+        s.propose_membership(members(&[1, 2, 3])).unwrap();
+        assert!(s.membership.is_joint());
+        assert_eq!(s.membership.instances.get(&3), Some(&36));
+    }
+
     #[test]
     fn a_refusal_without_a_hint_backs_up_one_step_and_a_hint_never_moves_forward() {
         let mut s = leader_of(1, 1, &[2, 3]);
@@ -2499,6 +2877,7 @@ mod tests {
         for (hint, expected) in [(None, 7), (Some(3), 4), (Some(7), 7), (Some(90), 7)] {
             s.next_index.insert(2, 8);
             let refused = AppendEntriesResponse {
+                instance: None,
                 term: 1,
                 success: false,
                 match_index: hint,
@@ -2584,6 +2963,7 @@ mod tests {
         // A newer term: forgotten until the new leader is heard from, even
         // if the news of the term came from a vote request.
         f.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 4,
             candidate_id: 3,
             last_log_index: 0,
@@ -2595,6 +2975,7 @@ mod tests {
         assert_eq!(f.leader_id(), Some(3));
         // A PreVote changes nothing.
         f.handle_request_vote(RequestVoteRequest {
+            instance: None,
             term: 5,
             candidate_id: 2,
             last_log_index: 9,
@@ -2703,6 +3084,7 @@ mod tests {
             leader_commit: 0,
         });
         let yes = RequestVoteResponse {
+            instance: None,
             term: 0,
             vote_granted: true,
         };

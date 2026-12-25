@@ -14,7 +14,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `tls_cert_path`, `tls_key_path`, `ca_cert_path` | required | This node's certificate and key, and the CA it trusts (several, one after the other, while the cluster changes its CA: [§5.19](concepts.md#519-one-list-per-ca-phase-50)) |
 | `peers` | `[]` | `"<node_id>=<base_url>"` entries for the other nodes; empty = single node |
 | `unseal_threshold` | `2` | Key holders needed to unseal; must match what `init` used; minimum 2 |
-| `raft_dir` | `<storage_path>.raft` | Raft's durable state. Keep it paired with `storage_path` |
+| `raft_dir` | `<storage_path>.raft` | Raft's durable state. Keep it paired with `storage_path`. It also identifies the node: one that comes back without it, or with an empty one, must be removed and added back ([§5.6](concepts.md#56-raft-consensus)); never copy it to another node or restore it from a backup |
 | `commit_timeout_ms` | `5000` | How long a write waits for a majority commit |
 | `heartbeat_interval_ms` | `100` | How often the leader sends heartbeats; at least 10 |
 | `election_timeout_ms` | `1000` | A follower stands for election after a random silence between this and twice this. At least three heartbeats; keep it well above one round of peer RPCs, or elections split repeatedly ([§11.7](testing.md#117-the-multi-container-scenarios-phase-41)). Before phase 41 it was fixed at 150-300 ms |
