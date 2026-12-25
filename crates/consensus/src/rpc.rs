@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::log::LogEntry;
@@ -15,12 +17,18 @@ pub struct RequestVoteRequest {
     /// from nodes that predate PreVote) is an ordinary vote request.
     #[serde(default)]
     pub pre_vote: bool,
+    /// Which instance of the sender this is ([`RaftStore::instance`](crate::RaftStore::instance)). `None` from a node that predates it.
+    #[serde(default)]
+    pub instance: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestVoteResponse {
     pub term: u64,
     pub vote_granted: bool,
+    /// Which instance of the sender this is ([`RaftStore::instance`](crate::RaftStore::instance)). `None` from a node that predates it.
+    #[serde(default)]
+    pub instance: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +50,9 @@ pub struct AppendEntriesResponse {
     /// the follower's last index: where the leader should continue. (`None`
     /// from a node older than phase 57, or when the term was stale.)
     pub match_index: Option<u64>,
+    /// Which instance of the sender this is ([`RaftStore::instance`](crate::RaftStore::instance)). `None` from a node that predates it.
+    #[serde(default)]
+    pub instance: Option<u64>,
 }
 
 /// A leader sends this to a follower that has fallen so far behind that the
@@ -62,6 +73,13 @@ pub struct InstallSnapshotRequest {
     /// leader that predates membership changes).
     #[serde(default)]
     pub membership: Option<Membership>,
+    /// The instances recorded in `membership`, which does not carry them
+    /// itself (empty from a leader that predates them). Not serialized: this
+    /// message travels in a binary encoding without optional fields, which a
+    /// node of an earlier version must still read, so the transport has to
+    /// carry them beside it.
+    #[serde(skip)]
+    pub instances: BTreeMap<u64, u64>,
     pub data: Vec<u8>,
 }
 
@@ -72,6 +90,9 @@ pub struct InstallSnapshotResponse {
     pub success: bool,
     /// The leader may treat the follower as holding everything up to here.
     pub match_index: u64,
+    /// Which instance of the sender this is ([`RaftStore::instance`](crate::RaftStore::instance)). `None` from a node that predates it.
+    #[serde(default)]
+    pub instance: Option<u64>,
 }
 
 #[cfg(test)]
@@ -81,6 +102,7 @@ mod tests {
     #[test]
     fn request_vote_round_trips_through_json() {
         let req = RequestVoteRequest {
+            instance: None,
             term: 3,
             candidate_id: 2,
             last_log_index: 5,
@@ -103,6 +125,7 @@ mod tests {
     #[test]
     fn install_snapshot_round_trips_through_json() {
         let req = InstallSnapshotRequest {
+            instances: Default::default(),
             term: 5,
             leader_id: 2,
             last_included_index: 100,
@@ -117,6 +140,7 @@ mod tests {
         assert_eq!(back.data, vec![0, 1, 2, 255]);
         assert_eq!(back.membership, req.membership);
         let resp = InstallSnapshotResponse {
+            instance: None,
             term: 5,
             success: true,
             match_index: 100,

@@ -18,6 +18,7 @@ Everything planned is done except OCSP, which was left out on purpose: revocatio
 - [x] The same run with the default threshold and larger state, and a node replaced after losing its disk, on one machine (phase 57, [§11.12](testing.md#1112-large-values-and-a-replaced-node-phase-57)).
 - [x] The same across hosts: three EC2 instances in three availability zones, one of them destroyed and replaced (phase 57, [§11.12](testing.md#1112-large-values-and-a-replaced-node-phase-57)).
 - [x] A late answer from a removed node no longer counts for the one that replaced it (phase 59, [§11.14](testing.md#1114-a-late-answer-from-a-replaced-node-phase-59)).
+- [x] A node that lost its disk and is started again without being removed does not count (phase 60, [§11.15](testing.md#1115-a-node-started-again-without-its-disk-phase-60)).
 - [x] Bind every stored value to its secret name with AES-GCM associated data (phase 31).
 - [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).
 - [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).

@@ -33,6 +33,10 @@
     replace  not part of 'all': with about 28 MB of secrets, node 3's disk is lost for good. It is removed, set up again
              empty under the same id at another address (join = true) and added back: the leader sends it the whole
              state in one snapshot, it votes again, and nodes restarted with the old address still reach it
+    wiped    not part of 'all': the mistake 'replace' avoids. A write is acknowledged by two nodes while the third is
+             paused; one of the two loses its data and is started again as if nothing had happened, the other is
+             killed. The wiped node must not help elect the third one, which lacks the write. It is then put right
+             with `members remove` and `members add`
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
              (-BinDir target\release) for numbers worth quoting.
@@ -45,7 +49,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace')]
+    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -1234,7 +1238,7 @@ function Get-Members([int]$i) {
 function Invoke-Members([int]$Node, [string[]]$More) {
     $a = @('members') + $More[0] + @('--node', ('https://127.0.0.1:{0}' -f $script:Nodes[$Node].Port),
         '--cert', (P $script:PkiDir 'alice-admin.crt'), '--key', (P $script:PkiDir 'alice-admin.key'),
-        '--ca', (P $script:PkiDir 'ca.crt')) + $More[1..($More.Count - 1)]
+        '--ca', (P $script:PkiDir 'ca.crt')) + @($More | Select-Object -Skip 1)
     $r = Invoke-Native $script:Cli $a $null '' 180
     Log ('sentinel-cli members {0} against node {1}: exit {2}: {3}' -f ($More -join ' '), $Node, $r.Code, (($r.Out + ' ' + $r.Err).Trim()))
     return $r
@@ -1784,6 +1788,68 @@ function Scenario-Replace {
     Check 'and still hold a copy of the lost one' ($kept.Count -ge 1) ("lost log: $oldLines lines; copies: " + (($kept | ForEach-Object { $_.Name }) -join ', '))
 }
 
+function Clear-NodeData([int]$i) {
+    Get-ChildItem -LiteralPath $script:Nodes[$i].Dir -Force | Where-Object { $_.Name -like 'data*' } | Remove-Item -Recurse -Force
+}
+
+function Scenario-Wiped {
+    Section 'wiped: a voter loses its data and is started again without being removed'
+    Ensure-ClusterReady
+    $l = Wait-ForLeader
+    $others = @(1..3 | Where-Object { $_ -ne $l })
+    $behind = $others[0]; $wiped = $others[1]
+    $exp = @{}
+    foreach ($k in 1..5) { $key = "wiped-$k"; $val = [guid]::NewGuid().ToString('N'); if (Put-SecretRetry $key $val) { $exp[$key] = $val } }
+    foreach ($i in 1..3) { [void](Test-NodeHasKeys $i $exp) }
+
+    Suspend-Node $behind
+    $val = [guid]::NewGuid().ToString('N')
+    Check "a write is acknowledged by nodes $l and $wiped alone" (Put-SecretRetry 'wiped-last' $val)
+    $exp['wiped-last'] = $val
+    Stop-NodeHard $wiped
+    Clear-NodeData $wiped
+    # The leader goes first, or it would send the wiped node everything again.
+    Stop-NodeHard $l
+    Start-Node $wiped
+    Check "node $wiped starts again with no data" (Wait-Until { $null -ne (Get-NodeStatus $wiped) } 30)
+    Resume-Node $behind
+    $elected = Wait-Until { (Find-Leader) -ne 0 } 15
+    Check "nodes $behind (without that write) and $wiped (wiped) elect no leader" (-not $elected)
+
+    Start-Node $l
+    [void](Wait-Until { $null -ne (Get-NodeStatus $l) } 30)
+    if (-not (Unseal-Node $l)) { throw "could not unseal node $l" }
+    $now = Wait-ForLeader 40
+    foreach ($i in $l, $behind) {
+        $t = Test-NodeHasKeys $i $exp
+        Check "node $i has every acknowledged write" $t.Ok $t.Sample
+    }
+    $r = Invoke-Members $now @('list')
+    Check '`members list` names the wiped node' ($r.Out -match "NOT COUNTED, lost their data directory: $wiped") ($r.Out.Trim())
+    $addr = 'https://127.0.0.1:{0}' -f $script:Nodes[$wiped].Port
+    $r = Invoke-Members (Wait-ForLeader) @('add', '--id', [string]$wiped, '--addr', $addr)
+    Check 'adding it without removing it first is refused, with what to do' (($r.Code -ne 0) -and (($r.Out + $r.Err) -match 'remove it first'))
+
+    $r = Invoke-Members (Wait-ForLeader) @('remove', '--id', [string]$wiped)
+    Check 'it is removed' ($r.Code -eq 0) (($r.Out + $r.Err).Trim())
+    Stop-NodeHard $wiped
+    Clear-NodeData $wiped
+    $cfg = P $script:Nodes[$wiped].Dir '.env.toml'
+    Write-Utf8NoBom $cfg ([IO.File]::ReadAllText($cfg).Replace('join = false', 'join = true'))
+    Start-Node $wiped
+    [void](Wait-Until { $null -ne (Get-NodeStatus $wiped) } 30)
+    $r = Invoke-Members (Wait-ForLeader) @('add', '--id', [string]$wiped, '--addr', $addr)
+    Check 'and added back' ($r.Code -eq 0) (($r.Out + $r.Err).Trim())
+    $r = Invoke-Members (Wait-ForLeader) @('list')
+    Check 'it counts again' (($r.Code -eq 0) -and ($r.Out -notmatch 'NOT COUNTED')) ($r.Out.Trim())
+    [void](Unseal-Node $wiped)
+    $t = Test-NodeHasKeys $wiped $exp
+    Check 'and has every acknowledged write' $t.Ok $t.Sample
+    Stop-NodeHard $behind
+    $val = [guid]::NewGuid().ToString('N')
+    Check "nodes $l and $wiped alone take a write" (Put-SecretRetry 'wiped-after' $val 40)
+}
+
 # ---------------------------------------------------------------- main
 $script:SeedValue = $Seed
 if (($NodeCount -ne 3) -and ($Scenario -ne 'bench')) { throw '-NodeCount 1 is only for -Scenario bench; the other scenarios need three nodes' }
@@ -1843,6 +1909,7 @@ try {
                 'members' { Scenario-Members }
                 'large'   { Scenario-Large }
                 'replace' { Scenario-Replace }
+                'wiped'   { Scenario-Wiped }
             }
         } catch {
             Check "scenario $s ran to the end" $false $_.Exception.Message

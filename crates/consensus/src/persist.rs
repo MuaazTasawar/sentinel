@@ -78,6 +78,13 @@ pub trait RaftStore: Send {
     /// Reads back everything persisted so far. Must be called once, before
     /// any write.
     fn load(&mut self) -> Result<PersistedState, PersistError>;
+    /// A random number made when this store was first used, and kept with it.
+    /// It tells a node that lost its storage from the one it was: Raft may
+    /// not count a node that has forgotten its votes and its log. `None` if
+    /// the store has none, and then the node is not checked.
+    fn instance(&mut self) -> Result<Option<u64>, PersistError> {
+        Ok(None)
+    }
     fn save_hard_state(&mut self, term: u64, voted_for: Option<u64>) -> Result<(), PersistError>;
     /// Makes a batch of log mutations durable, in order, as one unit.
     fn apply_log_ops(&mut self, ops: &[LogOp]) -> Result<(), PersistError>;
@@ -164,6 +171,7 @@ struct MemInner {
     state: PersistedState,
     fail_writes: bool,
     log_writes: usize,
+    instance: Option<u64>,
 }
 
 /// A `RaftStore` that keeps everything in memory. Clones share the same
@@ -176,6 +184,13 @@ pub struct MemoryStore {
 impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A store with an instance, as a real one has.
+    pub fn with_instance(instance: u64) -> Self {
+        let store = Self::default();
+        store.inner.lock().unwrap().instance = Some(instance);
+        store
     }
 
     /// While set, every write fails (simulating a dead disk).
@@ -197,6 +212,10 @@ impl MemoryStore {
 impl RaftStore for MemoryStore {
     fn load(&mut self) -> Result<PersistedState, PersistError> {
         Ok(self.inner.lock().unwrap().state.clone())
+    }
+
+    fn instance(&mut self) -> Result<Option<u64>, PersistError> {
+        Ok(self.inner.lock().unwrap().instance)
     }
 
     fn save_hard_state(&mut self, term: u64, voted_for: Option<u64>) -> Result<(), PersistError> {
@@ -278,10 +297,15 @@ const HARD_STATE_TMP: &str = "hard_state.tmp";
 const SNAPSHOT_FILE: &str = "snapshot";
 const SNAPSHOT_TMP: &str = "snapshot.tmp";
 const WAL_TMP: &str = "log.wal.tmp";
-/// Snapshot file formats: `SNP1` (index, term, image) is still read;
-/// `SNP2` adds the cluster configuration and is what is written.
+const INSTANCE_FILE: &str = "instance";
+const INSTANCE_TMP: &str = "instance.tmp";
+/// Snapshot file formats: `SNP1` (index, term, image) is still read, and so
+/// is `SNP2`, which adds the cluster configuration. `SNP3` holds it as a log
+/// command does ([`Membership::encode`]), with the recorded instances, and is
+/// written when there are any.
 const SNAPSHOT_MAGIC_V1: &[u8; 4] = b"SNP1";
-const SNAPSHOT_MAGIC: &[u8; 4] = b"SNP2";
+const SNAPSHOT_MAGIC_V2: &[u8; 4] = b"SNP2";
+const SNAPSHOT_MAGIC: &[u8; 4] = b"SNP3";
 /// Upper bound on the encoded configuration in a snapshot file.
 const MAX_MEMBERSHIP_BYTES: usize = 1024 * 1024;
 
@@ -400,7 +424,7 @@ impl FileStore {
         let term = u64::from_le_bytes(rest[8..16].try_into().unwrap());
         let (membership, data) = if magic == SNAPSHOT_MAGIC_V1 {
             (None, &rest[16..])
-        } else if magic == SNAPSHOT_MAGIC {
+        } else if magic == SNAPSHOT_MAGIC || magic == SNAPSHOT_MAGIC_V2 {
             let rest = &rest[16..];
             if rest.len() < 4 {
                 return Err(bad("truncated"));
@@ -412,11 +436,13 @@ impl FileStore {
             let membership = if len == 0 {
                 None
             } else {
-                Some(
-                    codec()
-                        .deserialize::<Membership>(&rest[4..4 + len])
-                        .map_err(|_| bad("damaged configuration"))?,
-                )
+                let config = &rest[4..4 + len];
+                let read = if magic == SNAPSHOT_MAGIC {
+                    Membership::decode(config).ok()
+                } else {
+                    codec().deserialize::<Membership>(config).ok()
+                };
+                Some(read.ok_or_else(|| bad("damaged configuration"))?)
             };
             (membership, &rest[4 + len..])
         } else {
@@ -443,7 +469,7 @@ impl RaftStore for FileStore {
         let snapshot_index = snapshot.as_ref().map_or(0, |s| s.0);
         // Leftovers of a compaction that crashed before its rename were never
         // part of the state; the real files are untouched.
-        for stale in [SNAPSHOT_TMP, WAL_TMP, HARD_STATE_TMP] {
+        for stale in [SNAPSHOT_TMP, WAL_TMP, HARD_STATE_TMP, INSTANCE_TMP] {
             match fs::remove_file(self.dir.join(stale)) {
                 Ok(()) => tracing::warn!(file = stale, "removed a leftover temporary file"),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -526,6 +552,29 @@ impl RaftStore for FileStore {
         })
     }
 
+    fn instance(&mut self) -> Result<Option<u64>, PersistError> {
+        let bad = |why: &str| PersistError::Corrupt(format!("instance file: {why}"));
+        match fs::read(self.dir.join(INSTANCE_FILE)) {
+            Ok(bytes) => {
+                let bytes: [u8; 12] = bytes.try_into().map_err(|_| bad("wrong length"))?;
+                let (crc, id) = bytes.split_at(4);
+                if u32::from_le_bytes(crc.try_into().unwrap()) != crc32(id) {
+                    return Err(bad("checksum mismatch"));
+                }
+                Ok(Some(u64::from_le_bytes(id.try_into().unwrap())))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let instance: u64 = rand::random();
+                let id = instance.to_le_bytes();
+                let mut bytes = crc32(&id).to_le_bytes().to_vec();
+                bytes.extend_from_slice(&id);
+                self.write_atomically(INSTANCE_FILE, INSTANCE_TMP, &bytes)?;
+                Ok(Some(instance))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn save_hard_state(&mut self, term: u64, voted_for: Option<u64>) -> Result<(), PersistError> {
         let payload = codec()
             .serialize(&(term, voted_for))
@@ -571,14 +620,19 @@ impl RaftStore for FileStore {
                 self.snapshot_index
             )));
         }
+        let mut magic = SNAPSHOT_MAGIC_V2;
         let config = match membership {
+            Some(m) if !m.instances.is_empty() => {
+                magic = SNAPSHOT_MAGIC;
+                m.encode()
+            }
             Some(m) => codec()
                 .serialize(m)
                 .map_err(|e| PersistError::Corrupt(e.to_string()))?,
             None => Vec::new(),
         };
         let mut body = Vec::with_capacity(SNAPSHOT_MAGIC.len() + 20 + config.len() + data.len());
-        body.extend_from_slice(SNAPSHOT_MAGIC);
+        body.extend_from_slice(magic);
         body.extend_from_slice(&index.to_le_bytes());
         body.extend_from_slice(&term.to_le_bytes());
         body.extend_from_slice(&(config.len() as u32).to_le_bytes());
@@ -1190,6 +1244,46 @@ mod tests {
         assert_eq!(loaded.snapshot_index, 3);
         assert_eq!(loaded.snapshot_membership, None);
         assert_eq!(loaded.snapshot_data, b"old-image");
+    }
+
+    #[test]
+    fn recorded_instances_are_kept_with_a_snapshot_and_other_files_stay_as_they_were() {
+        let plain = Membership::from_ids([1, 2, 4]).unwrap();
+        let mut config = plain.clone();
+        config.instances = [(1, 11), (4, 44)].into();
+        for (config, magic) in [(plain, SNAPSHOT_MAGIC_V2), (config, SNAPSHOT_MAGIC)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = open_with_log(dir.path(), 4);
+            store
+                .save_snapshot(3, entries(4)[2].term, Some(&config), b"img")
+                .unwrap();
+            drop(store);
+            let raw = fs::read(dir.path().join(SNAPSHOT_FILE)).unwrap();
+            assert_eq!(&raw[4..8], magic);
+            let loaded = FileStore::open(dir.path()).unwrap().load().unwrap();
+            assert_eq!(loaded.snapshot_membership, Some(config));
+            assert_eq!(loaded.snapshot_data, b"img");
+        }
+    }
+
+    #[test]
+    fn a_store_makes_its_instance_once_and_a_lost_one_makes_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || FileStore::open(dir.path()).unwrap();
+        let first = open().instance().unwrap().unwrap();
+        assert_eq!(open().instance().unwrap(), Some(first));
+
+        // Losing the file, with or without the rest, makes it another node.
+        fs::remove_file(dir.path().join(INSTANCE_FILE)).unwrap();
+        assert_ne!(open().instance().unwrap(), Some(first));
+
+        // A damaged one is an error, not a new instance.
+        let mut raw = fs::read(dir.path().join(INSTANCE_FILE)).unwrap();
+        raw[7] ^= 1;
+        fs::write(dir.path().join(INSTANCE_FILE), &raw).unwrap();
+        assert!(matches!(open().instance(), Err(PersistError::Corrupt(_))));
+        fs::write(dir.path().join(INSTANCE_FILE), b"").unwrap();
+        assert!(matches!(open().instance(), Err(PersistError::Corrupt(_))));
     }
 
     #[test]

@@ -182,6 +182,13 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario replace -WorkDir "$PWD\cluster-out\replace" -BasePort 18841
           exit $LASTEXITCODE
 
+      - name: Run the wiped-node scenario (PowerShell 7)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario wiped -WorkDir "$PWD\cluster-out\wiped" -BasePort 18941
+          exit $LASTEXITCODE
+
       # Only the text logs (harness and node output, audit logs); not the throw-away
       # test keys or the storage data.
       - name: Keep the logs

@@ -351,7 +351,23 @@ pub fn members_text(body: &Value) -> String {
         out.push_str("changing from (joint consensus; both sets must agree):\n");
         list(&body["joint_old"], &mut out);
     }
+    // Absent from a node that predates it.
+    let replaced = plain_ids(&body["replaced"]);
+    if !replaced.is_empty() {
+        out.push_str(&format!(
+            "NOT COUNTED, lost their data directory: {replaced}\n  remove each with `members remove`, start it empty with join = true, and add it back\n"
+        ));
+    }
     out
+}
+
+fn plain_ids(ids: &Value) -> String {
+    ids.as_array()
+        .into_iter()
+        .flatten()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The `crl status` report: the cluster's lists, one per CA, and the one
@@ -496,6 +512,13 @@ mod tests {
         assert!(text.contains("committed"));
         assert!(text.contains("https://n4:8443"));
         assert!(!text.contains("changing from"));
+        assert!(!text.contains("NOT COUNTED"), "an older node says nothing");
+        let mut wiped = body.clone();
+        wiped["replaced"] = json!([]);
+        assert!(!members_text(&wiped).contains("NOT COUNTED"));
+        wiped["replaced"] = json!([4]);
+        let text = members_text(&wiped);
+        assert!(text.contains("NOT COUNTED, lost their data directory: 4\n"));
         assert_eq!(voter_ids(&body["voters"]), "1, 4");
 
         let joint = json!({
