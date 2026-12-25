@@ -13,7 +13,7 @@ variable "name" {
 variable "release_tag" {
   description = "The Sentinel release every node installs (its Linux archive, checked against the release's SHA256SUMS.txt)."
   type        = string
-  default     = "v0.2.2"
+  default     = "v0.2.3"
 }
 
 variable "repository" {

@@ -16,7 +16,7 @@ members = [
 # edition, version and license can never drift between crates again.
 [workspace.package]
 edition = "2024"
-version = "0.2.2"
+version = "0.2.3"
 license = "MIT"
 authors = ["MuaazTasawar"]
 rust-version = "1.88"

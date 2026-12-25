@@ -16,12 +16,12 @@ hmac = "0.12"
 hyper-util = { version = "0.1.20", features = ["tokio", "server", "server-auto"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = "0.23.43"
-sentinel-anomaly = { version = "0.2.2", path = "../anomaly" }
-sentinel-audit = { version = "0.2.2", path = "../audit" }
-sentinel-codec = { version = "0.2.2", path = "../codec" }
-sentinel-consensus = { version = "0.2.2", path = "../consensus" }
-sentinel-crypto = { version = "0.2.2", path = "../crypto" }
-sentinel-storage = { version = "0.2.2", path = "../storage" }
+sentinel-anomaly = { version = "0.2.3", path = "../anomaly" }
+sentinel-audit = { version = "0.2.3", path = "../audit" }
+sentinel-codec = { version = "0.2.3", path = "../codec" }
+sentinel-consensus = { version = "0.2.3", path = "../consensus" }
+sentinel-crypto = { version = "0.2.3", path = "../crypto" }
+sentinel-storage = { version = "0.2.3", path = "../storage" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"
