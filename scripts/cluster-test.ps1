@@ -1702,22 +1702,35 @@ function Start-KmsStandin {
     $py = Get-Command python -ErrorAction SilentlyContinue
     if ($null -eq $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
     if ($null -eq $py) { throw 'python is needed for the KMS stand-in (scripts/kms-standin.py)' }
-    $script:KmsStarts = $script:KmsStarts + 1
-    $sp = @{
-        FilePath               = $py.Source
-        ArgumentList           = @((Quote-Arg (Join-Path $PSScriptRoot 'kms-standin.py')), '--port', [string]$script:KmsPort, '--region', 'eu-west-1',
-            '--key', 'alias/sentinel-test', '--access-key-id', 'AKIDSTANDIN', '--secret-access-key', 'standin-secret',
-            '--state', (Quote-Arg (P $script:Run 'kms-standin.state')))
-        RedirectStandardOutput = (P $script:Run ('kms-standin-{0}.log' -f $script:KmsStarts))
-        RedirectStandardError  = (P $script:Run ('kms-standin-err-{0}.log' -f $script:KmsStarts))
-        PassThru               = $true
+    # The first start of Python on a machine can be slow; one that has exited is tried once more.
+    foreach ($attempt in 1, 2) {
+        $script:KmsStarts = $script:KmsStarts + 1
+        $sp = @{
+            FilePath               = $py.Source
+            ArgumentList           = @((Quote-Arg (Join-Path $PSScriptRoot 'kms-standin.py')), '--port', [string]$script:KmsPort, '--region', 'eu-west-1',
+                '--key', 'alias/sentinel-test', '--access-key-id', 'AKIDSTANDIN', '--secret-access-key', 'standin-secret',
+                '--state', (Quote-Arg (P $script:Run 'kms-standin.state')))
+            RedirectStandardOutput = (P $script:Run ('kms-standin-{0}.log' -f $script:KmsStarts))
+            RedirectStandardError  = (P $script:Run ('kms-standin-err-{0}.log' -f $script:KmsStarts))
+            PassThru               = $true
+        }
+        if ($script:IsWin) { $sp['WindowStyle'] = 'Hidden' }
+        $script:Kms = Start-Process @sp
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $up = Wait-Until {
+            if ($script:Kms.HasExited) { return $true }
+            try { $null = Invoke-RestMethod -Uri ('http://127.0.0.1:{0}/_stats' -f $script:KmsPort) -TimeoutSec 2; return $true } catch { return $false }
+        } 60
+        if ($up -and (-not $script:Kms.HasExited)) {
+            if ($sw.Elapsed.TotalSeconds -gt 5) { Log ('the KMS stand-in took {0:N1} s to start' -f $sw.Elapsed.TotalSeconds) }
+            return
+        }
+        $state = 'was still not answering after 60 s'
+        if ($script:Kms.HasExited) { $state = 'exited' }
+        Log ("the KMS stand-in {0}; its error output: [{1}]" -f $state, (Read-SharedText $sp.RedirectStandardError).Trim())
+        Stop-KmsStandin
     }
-    if ($script:IsWin) { $sp['WindowStyle'] = 'Hidden' }
-    $script:Kms = Start-Process @sp
-    $up = Wait-Until {
-        try { $null = Invoke-RestMethod -Uri ('http://127.0.0.1:{0}/_stats' -f $script:KmsPort) -TimeoutSec 2; return $true } catch { return $false }
-    } 15
-    if (-not $up) { throw 'the KMS stand-in did not start; see kms-standin-err-*.log' }
+    throw 'the KMS stand-in did not start; its error output is above'
 }
 
 function Stop-KmsStandin {
@@ -2113,13 +2126,17 @@ function Scenario-Upgrade {
         $last = @(1..3 | Where-Object { ($_ -ne $first) -and ($_ -ne $second) })[0]
         $snaps += Switch-NodeVersion $second $new 'the new version' $load
         $gaps += $load.TakeLongestGap()
-        # An old node must also follow a new leader, and take a snapshot from it: freeze it until the log has moved on.
+        # An old node must also follow a new leader, and take a snapshot from it: freeze it until that leader no longer has
+        # the entries it needs. (Not for a fixed time: how fast the log moves depends on the machine, and on how long the
+        # clients wait for the frozen node.)
         $before = Get-Metric $last 'sentinel_raft_snapshots_installed_total'
+        $has = Read-AppliedIndex $last
         Suspend-Node $last
         $moved = Wait-Until { (Find-Leader) -ne 0 } 30
-        Start-Sleep -Seconds 6
+        $trimmed = $moved -and (Wait-Until { Test-LogTrimmedPast ($has + 50) } 90)
         Resume-Node $last
         if (-not $moved) { throw 'the two new nodes elected no leader' }
+        if (-not $trimmed) { throw "the new leader did not trim its log past index $($has + 50) within 90 s" }
         $goal = Get-ReferenceIndex $last
         $ok = Wait-Until { $a = Get-AppliedIndex $last; ($null -ne $a) -and ($a -ge $goal) -and ((Find-Leader) -ne $last) } 60
         $got = (Get-Metric $last 'sentinel_raft_snapshots_installed_total') - $before
