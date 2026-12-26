@@ -10,7 +10,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 |---|---|---|
 | `node_id` | required | This node's Raft id (u64) |
 | `api_bind_addr` | required | Address of the mTLS listener |
-| `storage_path` | required | Directory for the store: `data.redb` inside it. A directory that still holds only a `sled` store from before phase 37 is refused: migrate it first with a release from phases 37 to 50 ([§13.2-19](security.md#132-remaining)) |
+| `storage_path` | required | Directory for the store: `data.redb` inside it. The database keeps what it reads in memory, up to 1 GiB (its built-in limit, not configurable here), so a large store uses more memory. A directory that still holds only a `sled` store from before phase 37 is refused: migrate it first with a release from phases 37 to 50 ([§13.2-19](security.md#132-remaining)) |
 | `tls_cert_path`, `tls_key_path`, `ca_cert_path` | required | This node's certificate and key, and the CA it trusts (several, one after the other, while the cluster changes its CA: [§5.19](concepts.md#519-one-list-per-ca-phase-50)) |
 | `peers` | `[]` | `"<node_id>=<base_url>"` entries for the other nodes; empty = single node |
 | `unseal_threshold` | `2` | Key holders needed to unseal; must match what `init` used; minimum 2 |
@@ -28,7 +28,7 @@ Settings come from an optional **`.env.toml`** in the working directory and from
 | `join` | `false` | Start as a node joining a running cluster: no vote, no election, until an admin adds it with `sentinel-cli members add` on the leader ([§5.6](concepts.md#56-raft-consensus)). List the existing nodes in `peers`. Once the configuration has reached the node it no longer matters |
 | `linearizable_reads` | `false` | Make every secret read and listing linearizable ([§5.6](concepts.md#56-raft-consensus)): served by the leader only, after a heartbeat round to a majority. A request can still choose with `?consistent=true\|false` |
 | `allow_cn_identities` | `true` | Whether role entries may match by Common Name (`name`, `cn:name`). Off: every entry must be `uri:` or `sha256:` ([§5.8](concepts.md#58-mutual-tls-mtls)) |
-| `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log |
+| `audit_path` | `<storage_path>.audit.jsonl` | The durable audit log. It is never trimmed: leave room for it and for a copy of every other node's |
 | `audit_anchor_interval_secs` | `60` | How often a node records its audit tip in the cluster, when its log has grown, so that entries cut off the end show up ([§5.16](concepts.md#516-audit-tip-anchoring-phase-47)). `0` turns it off (do so while nodes from before phase 47 run: they cannot decode the anchor and note each one in their audit log) |
 | `audit_replication_interval_secs` | `30` | How often a node copies the new entries of every other node's audit log into `<audit_path>.replicas/` ([§5.23](concepts.md#523-copies-of-every-nodes-audit-log-phase-55)). `0` turns it off |
 | `auto_unseal_kms_key_id` | none | The AWS KMS key (id, ARN or alias) for auto-unseal ([§5.24](concepts.md#524-auto-unseal-through-aws-kms-phase-55)). Unset: this node never unseals itself. Set: it does once an admin arms it, until a cluster-wide seal or rekey disarms it |

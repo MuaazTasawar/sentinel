@@ -273,6 +273,8 @@ An explicit byte layout (not `serde_json`) is hashed, so the encoding is unambig
 
 > **Persistence.** The node opens `audit_path` at startup, verifies the whole chain, and appends every new entry to it as one JSON line, fsync'd (since phase 45, concurrent secret operations share the fsync: [§5.14](#514-group-commit-phase-45)). A log that fails verification stops the node; a half-written final record from a crash is cut off and reported. If the file ever cannot be written, the chain is marked *degraded* and the secret endpoints refuse to operate until it is restored. `sentinel-cli verify` reads exactly this file. Truncation of the **newest** entries cannot be seen from the file alone; compare the tip hash against a copy recorded elsewhere (`--expect-tip`).
 
+> **In memory (phase 62).** Only the newest entries stay in memory, between 1,024 and 2,048 of them; older ones are read from the file when another node asks for them. The whole file is still verified at startup, so a restart takes longer as the log grows. The dashboard's "verified" covers the entries in memory; `sentinel-cli verify` checks the whole file.
+
 ### 5.10 Rolling z-score anomaly detection
 
 ```
@@ -531,6 +533,8 @@ Anchors and checkpoints show that a node's log was cut or rewritten; they cannot
 - **Checking before writing.** That first entry must be the one it holds (otherwise the peer's log was rewritten); the new entries must continue the chain from there, each hash recomputed; the peer must answer as itself; a peer whose log is shorter than the copy has had entries removed; and the copy must agree with the anchor the cluster holds for that peer. On any of these the copy is left exactly as it is, because it is the evidence. The node logs the problem, writes it to its own audit log (once per new problem), and reports it in `GET /sys/audit-replicas`, `sentinel-cli audit replicas` (which then exits non-zero) and `sentinel_audit_replica_problems`. It tries again each round, and the problem clears when the peer's log is in order again.
 - **A new log is not a problem.** A peer that starts a new log (another first entry) gets a new copy; the old one is kept as `node-<id>.<n>.jsonl`, and the change is recorded.
 - **Recovering a lost log.** Stop the node, put another node's copy of its log in place of its `audit_path`, and start it. The chain continues from there and is checked against the node's anchor as usual. `sentinel-cli verify` and `audit merge` read copies like originals.
+
+A node keeps positions in each copy, not its entries, and verifies a copy once after a start, in the background (phase 62).
 
 **What it cannot hold:** the entries a node wrote after the last round before it was lost (at most one interval's worth, unless the peer was unreachable longer). A node whose copies all live on the same machines as the original gains nothing; the copies matter because nodes run on separate disks.
 

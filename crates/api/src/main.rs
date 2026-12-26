@@ -202,7 +202,7 @@ async fn main() -> anyhow::Result<()> {
     chain.append(format!(
         "node {} started (audit log: {} entries before this one)",
         cfg.node_id,
-        chain.entries().len()
+        chain.len()
     ));
     let audit = Arc::new(tokio::sync::Mutex::new(chain));
     // Sealed at startup, always: nothing in this bootstrap path ever

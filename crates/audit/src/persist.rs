@@ -12,13 +12,16 @@
 //! the tip hash against a value recorded elsewhere (the dashboard shows it,
 //! and `sentinel-cli verify --expect-tip` checks it).
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
-
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{AuditChain, AuditEntry, AuditError, AuditSink, GroupSync};
+use crate::chain::KEEP;
+use crate::{
+    AuditChain, AuditEntry, AuditError, AuditSink, GENESIS_HASH, GroupSync, verify_extends,
+};
 
 /// A log parsed from text, plus where the trustworthy part ends.
 #[derive(Debug)]
@@ -88,6 +91,176 @@ pub fn parse_log(text: &str) -> Result<ParsedLog, AuditError> {
     })
 }
 
+/// One position is remembered for this many entries.
+const STEP: u64 = 256;
+
+/// What has to be known of a JSON-lines log to extend it and to find any
+/// entry in it, without holding the entries: 8 bytes for every 256 of them.
+#[derive(Debug, Clone, Default)]
+pub struct LogIndex {
+    /// Where entry 0, 256, 512... begins in the file.
+    marks: Vec<u64>,
+    len: u64,
+    /// The size of the file up to the end of the last entry.
+    bytes: u64,
+    genesis: Option<[u8; 32]>,
+    tip: Option<[u8; 32]>,
+}
+
+impl LogIndex {
+    /// How many entries the log has.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The hash of the first entry.
+    pub fn genesis(&self) -> Option<[u8; 32]> {
+        self.genesis
+    }
+
+    /// The hash of the last entry ([`GENESIS_HASH`] for an empty log).
+    pub fn tip(&self) -> [u8; 32] {
+        self.tip.unwrap_or(GENESIS_HASH)
+    }
+
+    /// Records that `entry` was added to the file as a line of `line_len`
+    /// bytes, its newline included.
+    pub fn added(&mut self, entry: &AuditEntry, line_len: u64) {
+        if self.len.is_multiple_of(STEP) {
+            self.marks.push(self.bytes);
+        }
+        self.genesis.get_or_insert(entry.hash);
+        self.tip = Some(entry.hash);
+        self.len += 1;
+        self.bytes += line_len;
+    }
+
+    /// Reads up to `max` entries starting with entry `from` out of the log at
+    /// `path`. They are parsed, not verified; an entry that is not where it
+    /// was written is an error.
+    pub fn read(&self, path: &Path, from: u64, max: usize) -> Result<Vec<AuditEntry>, AuditError> {
+        let end = self.len.min(from.saturating_add(max as u64));
+        if from >= end {
+            return Ok(Vec::new());
+        }
+        let io = |e: std::io::Error| AuditError::Io(format!("{}: {e}", path.display()));
+        let mut file = File::open(path).map_err(io)?;
+        file.seek(SeekFrom::Start(self.marks[(from / STEP) as usize]))
+            .map_err(io)?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut at = from - from % STEP;
+        let mut out = Vec::with_capacity((end - from) as usize);
+        while at < end {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+                return Err(AuditError::Io(format!(
+                    "{}: the file ends before entry {at}",
+                    path.display()
+                )));
+            }
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            if at >= from {
+                let entry: AuditEntry =
+                    serde_json::from_slice(&line).map_err(|e| AuditError::Malformed {
+                        line: at as usize + 1,
+                        reason: e.to_string(),
+                    })?;
+                if entry.index != at {
+                    return Err(AuditError::NonSequentialIndex {
+                        expected: at,
+                        found: entry.index,
+                    });
+                }
+                out.push(entry);
+            }
+            at += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// A log read from a file with [`scan_log`].
+#[derive(Debug, Default)]
+pub struct ScannedLog {
+    pub index: LogIndex,
+    /// The newest entries, at most as many as asked for.
+    pub newest: Vec<AuditEntry>,
+    /// The hash of the entry before the first of `newest`.
+    pub before_newest: [u8; 32],
+    /// The final line was incomplete (typically a crash mid-write); it is not
+    /// counted, and the file is good up to `good_len`.
+    pub torn_tail: bool,
+    /// The final line is a whole entry that lacks its newline.
+    pub no_newline: bool,
+    /// Number of bytes of the file that are complete, valid records.
+    pub good_len: u64,
+}
+
+/// Reads a JSON-lines log entry by entry and verifies it from its beginning,
+/// keeping only the `keep` newest entries, so that the memory it takes does
+/// not depend on how long the log is.
+pub fn scan_log(file: &File, keep: usize) -> Result<ScannedLog, AuditError> {
+    let io = |e: std::io::Error| AuditError::Io(e.to_string());
+    let mut reader = BufReader::new(file);
+    let mut scan = ScannedLog::default();
+    let mut newest: VecDeque<AuditEntry> = VecDeque::new();
+    let mut line = Vec::new();
+    let mut line_no = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).map_err(io)? as u64;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let terminated = line.ends_with(b"\n");
+        if line.trim_ascii().is_empty() {
+            // Whatever is written next comes after it, finished or not.
+            scan.index.bytes += n;
+            scan.good_len += n;
+            continue;
+        }
+        let entry: AuditEntry = match serde_json::from_slice(&line) {
+            Ok(entry) => entry,
+            // Only the last line can lack its newline.
+            Err(_) if !terminated => {
+                scan.torn_tail = true;
+                break;
+            }
+            Err(e) => {
+                return Err(AuditError::Malformed {
+                    line: line_no,
+                    reason: e.to_string(),
+                });
+            }
+        };
+        verify_extends(
+            scan.index.tip(),
+            scan.index.len(),
+            std::slice::from_ref(&entry),
+        )?;
+        scan.no_newline = !terminated;
+        scan.good_len += n;
+        // Whoever goes on writing adds the missing newline first.
+        scan.index.added(&entry, n + u64::from(!terminated));
+        newest.push_back(entry);
+        if newest.len() > keep
+            && let Some(old) = newest.pop_front()
+        {
+            scan.before_newest = old.hash;
+        }
+    }
+    scan.newest = newest.into();
+    Ok(scan)
+}
+
 /// Appends entries to a file, one JSON object per line. [`persist`] syncs
 /// each one to disk; [`write_deferred`] leaves that to a [`GroupSync`] shared
 /// by every caller.
@@ -97,17 +270,21 @@ pub fn parse_log(text: &str) -> Result<ParsedLog, AuditError> {
 #[derive(Debug)]
 pub struct FileSink {
     group: Arc<GroupSync>,
+    path: PathBuf,
+    index: LogIndex,
 }
 
 impl FileSink {
-    fn write(&self, entry: &AuditEntry) -> Result<(), AuditError> {
+    fn write(&mut self, entry: &AuditEntry) -> Result<(), AuditError> {
         let mut line = serde_json::to_string(entry).map_err(|e| AuditError::Io(e.to_string()))?;
         line.push('\n');
         // One write per line, under the chain's lock, so lines never
         // interleave.
         let mut file: &File = self.group.file();
         file.write_all(line.as_bytes())
-            .map_err(|e| AuditError::Io(e.to_string()))
+            .map_err(|e| AuditError::Io(e.to_string()))?;
+        self.index.added(entry, line.len() as u64);
+        Ok(())
     }
 }
 
@@ -127,6 +304,14 @@ impl AuditSink for FileSink {
         self.write(entry)?;
         self.group.wrote(entry.index);
         Ok(Some(self.group.clone()))
+    }
+
+    fn can_read(&self) -> bool {
+        true
+    }
+
+    fn read(&self, from: u64, max: usize) -> Result<Vec<AuditEntry>, AuditError> {
+        self.index.read(&self.path, from, max)
     }
 }
 
@@ -155,17 +340,13 @@ pub fn open_persistent(path: &Path) -> Result<(AuditChain, bool), AuditError> {
         .open(path)
         .map_err(io)?;
 
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(io)?;
-    let parsed = parse_log(&text)?;
+    // Verifies everything before the file is touched at all.
+    let scan = scan_log(&file, KEEP)?;
 
-    // Verify before touching the file at all.
-    AuditChain::from_entries(parsed.entries.clone()).verify()?;
-
-    if parsed.torn_tail {
-        file.set_len(parsed.good_len as u64).map_err(io)?;
+    if scan.torn_tail {
+        file.set_len(scan.good_len).map_err(io)?;
         file.sync_all().map_err(io)?;
-    } else if !text.is_empty() && !text.ends_with('\n') {
+    } else if scan.no_newline {
         // A complete final record that merely lacks its newline: add it so the
         // next entry starts on its own line.
         file.seek(SeekFrom::End(0)).map_err(io)?;
@@ -174,9 +355,24 @@ pub fn open_persistent(path: &Path) -> Result<(AuditChain, bool), AuditError> {
     }
     file.seek(SeekFrom::End(0)).map_err(io)?;
 
-    let group = Arc::new(GroupSync::new(Arc::new(file), parsed.entries.len() as u64));
-    let chain = AuditChain::with_sink(parsed.entries, Box::new(FileSink { group }))?;
-    Ok((chain, parsed.torn_tail))
+    let index = scan.index;
+    let group = Arc::new(GroupSync::new(Arc::new(file), index.len()));
+    let base = index.len() - scan.newest.len() as u64;
+    let genesis = index.genesis();
+    let sink = FileSink {
+        group,
+        // The node may change its working directory; the file stays the same.
+        path: std::path::absolute(path).map_err(io)?,
+        index,
+    };
+    let chain = AuditChain::resume(
+        genesis,
+        base,
+        scan.before_newest,
+        scan.newest,
+        Box::new(sink),
+    );
+    Ok((chain, scan.torn_tail))
 }
 
 #[cfg(test)]
@@ -252,6 +448,139 @@ mod tests {
         }
         let (chain, _) = open_persistent(&path).unwrap();
         assert_eq!(chain.entries().len(), 200);
+        chain.verify().unwrap();
+    }
+
+    /// The point of the file: a node that has written far more entries than
+    /// it keeps in memory still gives out every one of them.
+    #[test]
+    fn a_long_log_keeps_few_entries_in_memory_and_reads_the_rest_from_the_file() {
+        let (_dir, path) = temp_log();
+        let total = 5 * KEEP + 77;
+        let (mut chain, _) = open_persistent(&path).unwrap();
+        for i in 0..total {
+            let _ = chain.append_deferred(format!("event {i} \u{e9}\n\"x\""));
+            assert!(chain.entries().len() < 2 * KEEP, "at entry {i}");
+        }
+        let (again, torn) = open_persistent(&path).unwrap();
+        assert!(!torn);
+        assert_eq!(again.entries().len(), KEEP);
+        for c in [&chain, &again] {
+            assert_eq!(c.len(), total as u64);
+            assert_eq!(c.tip_hash(), chain.tip_hash());
+            c.verify().unwrap();
+            let all = c.page(0, usize::MAX).unwrap();
+            assert_eq!(all.len(), total);
+            verify_extends(GENESIS_HASH, 0, &all).unwrap();
+            assert_eq!(c.genesis(), Some(all[0].hash));
+            // Pages that begin and end around every kind of boundary.
+            let base = total - c.entries().len();
+            let step = STEP as usize;
+            for from in [
+                0,
+                1,
+                step - 1,
+                step,
+                step + 1,
+                base - 3,
+                base - 1,
+                base,
+                base + 1,
+                total - 1,
+                total,
+                total + 9,
+            ] {
+                for max in [0, 1, 2, step, step + 3, KEEP] {
+                    let page = c.page(from as u64, max).unwrap();
+                    let want = &all[from.min(total)..(from + max).min(total).max(from.min(total))];
+                    assert_eq!(page.len(), want.len(), "from {from}, max {max}");
+                    assert!(
+                        page.iter()
+                            .zip(want)
+                            .all(|(a, b)| a.hash == b.hash && a.event == b.event)
+                    );
+                }
+                assert_eq!(
+                    c.hash_at(from as u64).unwrap(),
+                    all.get(from).map(|e| e.hash)
+                );
+            }
+        }
+        // Entries go on from the same tip after a restart.
+        let mut again = again;
+        again.append("one more");
+        assert_eq!(again.hash_at(total as u64).unwrap(), Some(again.tip_hash()));
+        assert_eq!(open_persistent(&path).unwrap().0.len(), total as u64 + 1);
+    }
+
+    /// An entry changed in the old part, which is no longer in memory, is
+    /// still found when the log is opened.
+    #[test]
+    fn tampering_far_back_in_a_long_log_is_refused_at_start() {
+        let (_dir, path) = temp_log();
+        {
+            let (mut chain, _) = open_persistent(&path).unwrap();
+            for i in 0..3 * KEEP {
+                let _ = chain.append_deferred(format!("event {i} by alice"));
+            }
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace("event 700 by alice", "event 700 by nobody"),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_persistent(&path),
+            Err(AuditError::HashMismatch { index: 700 })
+        ));
+    }
+
+    /// Blank lines and a missing last newline do not shift the positions.
+    #[test]
+    fn positions_stay_right_with_blank_lines_and_a_missing_newline() {
+        let (_dir, path) = temp_log();
+        {
+            let (mut chain, _) = open_persistent(&path).unwrap();
+            for i in 0..600 {
+                let _ = chain.append_deferred(format!("event {i}"));
+            }
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.insert(300, "");
+        lines.insert(100, "   ");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let (mut chain, torn) = open_persistent(&path).unwrap();
+        assert!(!torn);
+        for i in 600..3 * KEEP {
+            let _ = chain.append_deferred(format!("event {i}"));
+        }
+        assert!(
+            chain.entries()[0].index > 600,
+            "the old part is on disk only"
+        );
+        for at in [
+            0u64, 99, 100, 255, 256, 299, 300, 511, 512, 599, 600, 601, 1023,
+        ] {
+            let page = chain.page(at, 2).unwrap();
+            assert_eq!(page[0].event, format!("event {at}"));
+            assert_eq!(page[1].index, at + 1);
+        }
+    }
+
+    /// Once a write has failed, entries may exist in memory only: none is
+    /// dropped any more.
+    #[test]
+    fn a_degraded_chain_drops_nothing() {
+        let (_dir, path) = temp_log();
+        let (mut chain, _) = open_persistent(&path).unwrap();
+        chain.append("first");
+        chain.mark_degraded("the disk is gone");
+        for i in 0..3 * KEEP {
+            let _ = chain.append_deferred(format!("event {i}"));
+        }
+        assert_eq!(chain.entries().len(), 3 * KEEP + 1);
         chain.verify().unwrap();
     }
 

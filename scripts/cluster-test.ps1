@@ -40,6 +40,11 @@
     upgrade  not part of 'all', needs -OldBinDir: a cluster set up with an earlier release is moved to this one node by node
              while clients write, overwrite, delete and read consistently. The first node goes back to the old version once
              and forward again; then the leader, then the last node, which must first follow a leader of the new version
+    soak     not part of 'all': -SoakMinutes (60) of steady load on a fixed set of keys while nodes are killed, paused and
+             restarted at random. Records every node's memory, handles, threads, files and the clients' response times in
+             soak.csv, and fails if any of them keeps climbing. Node 1 is paused but never killed, so that its memory has one
+             unbroken history. To end a run early, with all its checks, create a file named 'stop' in the run folder.
+             Give it an hour or more, on a computer that does nothing else. Only the audit logs may grow; for a night, point -WorkDir at a disk with some GB free
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
              (-BinDir target\release) for numbers worth quoting.
@@ -52,7 +57,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped', 'upgrade')]
+    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped', 'upgrade', 'soak')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -64,6 +69,9 @@ param(
     [string]$WorkDir = '',
     [int]$BasePort = 18441,
     [int]$ChaosSeconds = 60,
+    [int]$SoakMinutes = 60,
+    [int]$SoakWorkers = 6,
+    [int]$SoakPauseMs = 60,
     [int]$Seed = 0
 )
 
@@ -85,6 +93,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -151,16 +160,47 @@ public static class SentinelHttp
         // One at a time: the two CAs have the same name, so a chain is only right if the signature is.
         foreach (X509Certificate2 ca in Cas)
         {
-            X509Chain c = new X509Chain();
-            c.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            c.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
-            c.ChainPolicy.ExtraStore.Add(ca);
-            bool built = c.Build(new X509Certificate2(cert));
-            if (!built || c.ChainElements.Count < 2) continue;
-            X509Certificate2 root = c.ChainElements[c.ChainElements.Count - 1].Certificate;
-            if (string.Equals(root.Thumbprint, ca.Thumbprint, StringComparison.OrdinalIgnoreCase)) return true;
+            using (X509Chain c = new X509Chain())
+            using (X509Certificate2 leaf = new X509Certificate2(cert))
+            {
+                c.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                c.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+                c.ChainPolicy.ExtraStore.Add(ca);
+                bool built = c.Build(leaf);
+                if (!built || c.ChainElements.Count < 2) continue;
+                X509Certificate2 root = c.ChainElements[c.ChainElements.Count - 1].Certificate;
+                if (string.Equals(root.Thumbprint, ca.Thumbprint, StringComparison.OrdinalIgnoreCase)) return true;
+            }
         }
         return false;
+    }
+
+    private static readonly Dictionary<string, HttpClient> Clients = new Dictionary<string, HttpClient>();
+
+    // One client for each certificate, kept: .NET holds on to a little memory for every client that made a TLS connection,
+    // which over a million requests slowed the test itself down. Connections are still not reused.
+    private static HttpClient Client(string pfxPath, string pfxPass)
+    {
+        string name = pfxPath ?? "";
+        lock (Clients)
+        {
+            HttpClient c;
+            if (!Clients.TryGetValue(name, out c))
+            {
+                HttpClientHandler h = new HttpClientHandler();
+                h.AllowAutoRedirect = false;
+                h.UseProxy = false;
+                h.UseCookies = false;
+                h.MaxConnectionsPerServer = 256;
+                h.ClientCertificateOptions = ClientCertificateOption.Manual;
+                if (name != "") h.ClientCertificates.Add(LoadPfx(pfxPath, pfxPass));
+                h.ServerCertificateCustomValidationCallback = delegate (HttpRequestMessage m, X509Certificate2 cert, X509Chain chain, SslPolicyErrors e) { return Validate(m, cert, chain, e); };
+                c = new HttpClient(h);
+                c.Timeout = Timeout.InfiniteTimeSpan;
+                Clients[name] = c;
+            }
+            return c;
+        }
     }
 
     // Returns { status, body, error }. Status 0 means no HTTP answer at all (see error).
@@ -169,43 +209,29 @@ public static class SentinelHttp
     {
         try
         {
-            ServicePointManager.Expect100Continue = false;
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = method;
-            req.Timeout = timeoutMs;
-            req.ReadWriteTimeout = timeoutMs;
-            req.KeepAlive = false;
-            req.AllowAutoRedirect = false;
-            req.Proxy = null;
-            req.ServerCertificateValidationCallback = Validate;
-            if (!string.IsNullOrEmpty(pfxPath)) req.ClientCertificates.Add(LoadPfx(pfxPath, pfxPass));
-            if (body != null)
+            using (CancellationTokenSource limit = new CancellationTokenSource(timeoutMs))
+            using (HttpRequestMessage req = new HttpRequestMessage(new HttpMethod(method), url))
             {
-                req.ContentType = contentType;
-                req.ContentLength = body.Length;
-                using (Stream s = req.GetRequestStream()) { s.Write(body, 0, body.Length); }
-            }
-            HttpWebResponse resp;
-            try
-            {
-                resp = (HttpWebResponse)req.GetResponse();
-            }
-            catch (WebException we)
-            {
-                if (we.Response == null) return new string[] { "0", "", we.Status + ": " + we.Message };
-                resp = (HttpWebResponse)we.Response;
-            }
-            using (resp)
-            using (Stream rs = resp.GetResponseStream())
-            using (MemoryStream ms = new MemoryStream())
-            {
-                rs.CopyTo(ms);
-                return new string[] { ((int)resp.StatusCode).ToString(), Encoding.UTF8.GetString(ms.ToArray()), "" };
+                req.Headers.ConnectionClose = true;
+                req.Headers.ExpectContinue = false;
+                if (body != null)
+                {
+                    req.Content = new ByteArrayContent(body);
+                    if (!string.IsNullOrEmpty(contentType)) req.Content.Headers.TryAddWithoutValidation("Content-Type", contentType);
+                }
+                using (HttpResponseMessage resp = Client(pfxPath, pfxPass).SendAsync(req, limit.Token).GetAwaiter().GetResult())
+                {
+                    byte[] got = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                    return new string[] { ((int)resp.StatusCode).ToString(), Encoding.UTF8.GetString(got), "" };
+                }
             }
         }
+        catch (OperationCanceledException) { return new string[] { "0", "", "no answer within " + timeoutMs + " ms" }; }
         catch (Exception e)
         {
-            return new string[] { "0", "", e.GetType().Name + ": " + e.Message };
+            Exception inner = e;
+            while (inner.InnerException != null) inner = inner.InnerException;
+            return new string[] { "0", "", e.GetType().Name + ": " + inner.Message };
         }
     }
 }
@@ -285,7 +311,7 @@ public class SentinelLoad
 
     // Windows takes over four seconds to report a refused connection, in which all clients would wait for a node that is
     // down and the cluster would seem to stand still. A listening node on this machine accepts at once.
-    private static string[] Send(string method, string node, string path, string pfx, string pass, byte[] body)
+    public static string[] Send(string method, string node, string path, string pfx, string pass, byte[] body)
     {
         using (System.Net.Sockets.Socket s = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork,
             System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp))
@@ -378,7 +404,9 @@ public class SentinelLoad
     }
 
     // Reads everything back from one node's own storage. Returns the keys that are wrong, after trying for a while.
-    public string[] Check(string url, int seconds)
+    public string[] Check(string url, int seconds) { return CheckKeys(expected, url, seconds, reader, pass); }
+
+    public static string[] CheckKeys(Dictionary<string, string> expected, string url, int seconds, string reader, string pass)
     {
         List<KeyValuePair<string, string>> left = new List<KeyValuePair<string, string>>(expected);
         System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
@@ -410,9 +438,172 @@ public class SentinelLoad
         }
     }
 }
+// Steady load for hours on a fixed set of keys, so that nothing the cluster stores has a reason to grow. Every client has
+// its own keys and overwrites, deletes and reads them. An operation without a clear answer is repeated until it is
+// acknowledged; its key then rests for a while, because an earlier attempt could still arrive.
+public class SentinelSoak
+{
+    private const int KeysPerWorker = 150;
+    private readonly string[] urls;
+    private readonly string writer, reader, pass;
+    private readonly object gate = new object();
+    private readonly List<Thread> threads = new List<Thread>();
+    private readonly Dictionary<string, string> expected = new Dictionary<string, string>();
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    private List<double> writeMs = new List<double>(), readMs = new List<double>();
+    private volatile bool stop;
+    private long lastAck, longestGap;
+    public long Writes, Reads, Consistent, Retries;
+    public int Unfinished, Wrong;
+    public readonly List<string> WrongSample = new List<string>();
+
+    public SentinelSoak(string[] urls, string writerPfx, string readerPfx, string pass)
+    {
+        this.urls = urls; writer = writerPfx; reader = readerPfx; this.pass = pass;
+        ServicePointManager.DefaultConnectionLimit = 64;
+    }
+
+    public void Start(int workers, int pauseMs)
+    {
+        lastAck = clock.ElapsedMilliseconds;
+        for (int i = 0; i < workers; i++)
+        {
+            int id = i;
+            Thread t = new Thread(delegate () { Work(id, pauseMs); });
+            t.IsBackground = true; t.Start(); threads.Add(t);
+        }
+    }
+
+    public void Stop() { stop = true; foreach (Thread t in threads) t.Join(); }
+
+    private static double Rank(List<double> v, double q)
+    {
+        if (v.Count == 0) return -1;
+        v.Sort();
+        return v[(int)Math.Min(v.Count - 1, Math.Floor(q * v.Count))];
+    }
+
+    // Since the last call: writes, reads, median and 95th percentile of the write time, median of the read time (all in
+    // ms, -1 without any), and the longest time without an acknowledged write.
+    public double[] Take()
+    {
+        List<double> w, r; long gap;
+        lock (gate)
+        {
+            w = writeMs; r = readMs; writeMs = new List<double>(); readMs = new List<double>();
+            gap = Math.Max(longestGap, stop ? 0 : clock.ElapsedMilliseconds - lastAck);
+            longestGap = 0;
+        }
+        return new double[] { w.Count, r.Count, Rank(w, 0.5), Rank(w, 0.95), Rank(r, 0.5), gap };
+    }
+
+    private void Work(int id, int pauseMs)
+    {
+        Random rng = new Random(5000 + id);
+        long[] rest = new long[KeysPerWorker];
+        while (!stop)
+        {
+            Thread.Sleep(pauseMs);
+            int at = rng.Next(KeysPerWorker);
+            if (rest[at] > clock.ElapsedMilliseconds) continue;
+            string key = "soak-" + id + "-" + at.ToString("D3"), want;
+            bool known;
+            lock (gate) { known = expected.TryGetValue(key, out want); }
+            int dice = rng.Next(100);
+            if (dice < 50 || !known)
+            {
+                // 0.1 to 4 kB, so that a new value rarely has the old one's size.
+                StringBuilder v = new StringBuilder(Guid.NewGuid().ToString("N"));
+                v.Append('x', 70 + rng.Next(3900));
+                if (!Write(rng, key, v.ToString())) rest[at] = clock.ElapsedMilliseconds + 60000;
+            }
+            else if (dice < 55) { if (!Write(rng, key, null)) rest[at] = clock.ElapsedMilliseconds + 60000; }
+            else
+            {
+                // Half of the reads go through the leader and must see the last acknowledged write.
+                bool consistent = dice < 78;
+                string node = urls[rng.Next(urls.Length)];
+                long t0 = clock.ElapsedTicks;
+                string[] r = SentinelLoad.Send("GET", node, "/secrets/" + key + (consistent ? "?consistent=true" : ""), reader, pass, null);
+                double ms = (clock.ElapsedTicks - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                lock (gate)
+                {
+                    if (r[0] != "200" && r[0] != "404") { Retries++; continue; }
+                    Reads++; readMs.Add(ms);
+                    if (!consistent) continue;
+                    Consistent++;
+                    if ((r[0] == "200" ? r[1] : null) != want)
+                    {
+                        Wrong++;
+                        if (WrongSample.Count < 5) WrongSample.Add(key + " from " + node + ": http " + r[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    // True if the first attempt was acknowledged.
+    private bool Write(Random rng, string key, string value)
+    {
+        long stopping = 0;
+        for (int attempt = 0; ; attempt++)
+        {
+            long t0 = clock.ElapsedTicks;
+            string[] r = SentinelLoad.Send(value == null ? "DELETE" : "PUT", urls[rng.Next(urls.Length)], "/secrets/" + key, writer, pass,
+                value == null ? null : Encoding.UTF8.GetBytes(value));
+            double ms = (clock.ElapsedTicks - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            // The key of a delete can be gone already: deleted before, or by an earlier attempt.
+            if (r[0] == "200" || r[0] == "204" || (value == null && r[0] == "404"))
+            {
+                lock (gate)
+                {
+                    long now = clock.ElapsedMilliseconds;
+                    longestGap = Math.Max(longestGap, now - lastAck);
+                    lastAck = now;
+                    Writes++; writeMs.Add(ms);
+                    expected[key] = value;
+                }
+                return attempt == 0;
+            }
+            lock (gate) { Retries++; }
+            if (stop && stopping == 0) stopping = clock.ElapsedMilliseconds;
+            if (stop && clock.ElapsedMilliseconds - stopping > 30000)
+            {
+                lock (gate) { Unfinished++; expected.Remove(key); }
+                return false;
+            }
+            Thread.Sleep(100);
+        }
+    }
+
+    // The median of the slopes between all pairs of points; for a long run, of a few hundred medians of neighbours.
+    public static double Slope(double[] x, double[] y)
+    {
+        int group = Math.Max(1, y.Length / 400);
+        List<double> px = new List<double>(), py = new List<double>();
+        for (int i = 0; i + group <= y.Length; i += group)
+        {
+            List<double> g = new List<double>();
+            for (int j = 0; j < group; j++) g.Add(y[i + j]);
+            px.Add(x[i + group / 2]); py.Add(Rank(g, 0.5));
+        }
+        List<double> s = new List<double>();
+        for (int i = 0; i < px.Count; i++)
+            for (int j = i + 1; j < px.Count; j++)
+                if (px[j] > px[i]) s.Add((py[j] - py[i]) / (px[j] - px[i]));
+        return s.Count == 0 ? 0 : Rank(s, 0.5);
+    }
+
+    public int KeyCount { get { return expected.Count; } }
+
+    // Reads every key from one node's own storage. Returns the keys that are wrong, after trying for a while.
+    public string[] Check(string url, int seconds) { return SentinelLoad.CheckKeys(expected, url, seconds, reader, pass); }
+}
 '@
 if (-not ('SentinelHttp' -as [type])) {
-    Add-Type -TypeDefinition $csharp -IgnoreWarnings
+    # PowerShell 7 finds System.Net.Http by itself; Windows PowerShell has to be told.
+    if ($PSVersionTable.PSVersion.Major -lt 6) { Add-Type -TypeDefinition $csharp -IgnoreWarnings -ReferencedAssemblies 'System', 'System.Core', 'System.Net.Http' }
+    else { Add-Type -TypeDefinition $csharp -IgnoreWarnings }
 }
 if ($script:IsWin -and -not ('SentinelProc' -as [type])) {
     Add-Type -IgnoreWarnings -TypeDefinition @'
@@ -422,6 +613,7 @@ public static class SentinelProc
 {
     [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr handle);
     [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr handle);
+    [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
 }
 '@
 }
@@ -2167,6 +2359,193 @@ function Scenario-Upgrade {
     Check 'a node that loses its data after the upgrade is recognized' $named
 }
 
+# What one node uses right now: its process and its files. Audit logs (its own and its copies of the others') are counted
+# apart, because they are the one thing that is meant to grow.
+function Get-NodeUsage([int]$i) {
+    $n = $script:Nodes[$i]
+    $u = [ordered]@{ PrivateMB = $null; Handles = $null; Threads = $null; StateMB = 0.0; AuditMB = 0.0; LogMB = 0.0 }
+    if (Test-Alive $i) {
+        $n.Proc.Refresh()
+        $u.PrivateMB = [math]::Round($n.Proc.PrivateMemorySize64 / 1MB, 2)
+        # On Linux that figure includes address space reserved for thread stacks and never touched.
+        if ((-not $script:IsWin) -and ((Read-SharedText "/proc/$($n.Proc.Id)/status") -match 'RssAnon:\s+(\d+) kB')) { $u.PrivateMB = [math]::Round([double]$Matches[1] / 1024, 2) }
+        $u.Handles = $n.Proc.HandleCount
+        $u.Threads = $n.Proc.Threads.Count
+    }
+    foreach ($f in (Get-ChildItem -LiteralPath $n.Dir -Recurse -File -ErrorAction SilentlyContinue)) {
+        $rel = $f.FullName.Substring($n.Dir.Length)
+        # The size a directory lists can be stale for a file that is open; asking the file itself is not.
+        try { $len = (New-Object IO.FileInfo $f.FullName).Length } catch { continue }
+        if ($f.Name -match '^(out|err)-\d+\.log$') { $u.LogMB += $len / 1MB }
+        elseif ($rel -match 'audit') { $u.AuditMB += $len / 1MB }
+        else { $u.StateMB += $len / 1MB }
+    }
+    foreach ($k in 'StateMB', 'AuditMB', 'LogMB') { $u[$k] = [math]::Round($u[$k], 2) }
+    return $u
+}
+
+function Get-Median($Values) {
+    $v = @($Values | Where-Object { $null -ne $_ } | Sort-Object)
+    if ($v.Count -eq 0) { return $null }
+    return [double]$v[[int][math]::Floor(($v.Count - 1) / 2)]
+}
+
+# How much a measurement grew over a run, leaving out its first fifth, which is for caches to fill: the median of the slopes
+# between all pairs of samples (Theil-Sen), so that neither a few odd samples nor where the run ends decides it. Growth is a
+# failure when it is more than both the given share of where it began and the given amount.
+function Check-NoGrowth([string]$What, $Seconds, $Values, [double]$Share, [double]$Amount, [string]$Unit) {
+    $x = @($Seconds); $y = @($Values)
+    $at = New-Object 'System.Collections.Generic.List[double]'
+    $v = New-Object 'System.Collections.Generic.List[double]'
+    for ($i = [int][math]::Floor($y.Count / 5); $i -lt $y.Count; $i++) {
+        if ($null -ne $y[$i]) { $at.Add([double]$x[$i]); $v.Add([double]$y[$i]) }
+    }
+    if ($v.Count -lt 5) { Check "no steady growth: $What" $false 'not measured'; return }
+    $grew = [SentinelSoak]::Slope($at.ToArray(), $v.ToArray()) * ($at[$at.Count - 1] - $at[0])
+    $from = Get-Median $v.GetRange(0, [math]::Max(3, [int][math]::Floor($v.Count / 5)))
+    $ok = $grew -le [math]::Max($Amount, $from * $Share)
+    Check "no steady growth: $What" $ok ('from {0:N1} {2}, trend over the rest of the run {1:+0.0;-0.0;0.0} {2}' -f $from, $grew, $Unit).Replace('  ', ' ')
+}
+
+function Scenario-Soak {
+    Section "soak: $SoakMinutes minutes of steady load with random kills and pauses, watching what every node uses"
+    Ensure-ClusterReady
+    Log "random seed for the fault schedule: $script:SeedValue"
+    $rng = New-Object System.Random $script:SeedValue
+    $csv = P $script:Run 'soak.csv'
+    $stopFile = P $script:Run 'stop'
+    Log "samples: $csv; to end early: create $stopFile"
+    # Keep Windows from going to sleep while this runs (undone when this thread ends, or below).
+    if ($script:IsWin) { [void][SentinelProc]::SetThreadExecutionState([uint32]2147483649) }
+    $urls = @(1..3 | ForEach-Object { 'https://127.0.0.1:{0}' -f $script:Nodes[$_].Port })
+    $load = New-Object SentinelSoak -ArgumentList $urls, (P $script:PkiDir 'app-writer.pfx'), (P $script:PkiDir 'app-reader.pfx'), $script:PfxPass
+    $rows = New-Object System.Collections.ArrayList
+    $down = $null; $kills = 0; $pauses = 0; $failedBack = @(); $worstGap = 0.0
+    $backTimes = New-Object System.Collections.ArrayList
+    $first = $script:Nodes[1].Proc.Id
+    $sampleSec = 15.0
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $nextFault = 30.0; $nextSample = $sampleSec; $nextNote = 0.0
+    $total = $SoakMinutes * 60.0
+    $load.Start($SoakWorkers, $SoakPauseMs)
+    try {
+        while ($sw.Elapsed.TotalSeconds -lt $total) {
+            $t = $sw.Elapsed.TotalSeconds
+            if (Test-Path -LiteralPath $stopFile) { Log ('  stopped early, after {0:N1} minutes' -f ($t / 60)); break }
+            if (($null -eq $down) -and ($t -ge $nextFault)) {
+                if ($rng.Next(0, 3) -lt 2) {
+                    $v = $rng.Next(2, 4)
+                    Stop-NodeHard $v; $kills++
+                    # Mostly short, sometimes long enough to need a snapshot afterwards.
+                    $for = if ($rng.Next(0, 4) -eq 0) { 60.0 } else { 2.0 + 10.0 * $rng.NextDouble() }
+                    $down = @{ Kind = 'kill'; Node = $v; End = $t + $for }
+                }
+                else {
+                    $v = $rng.Next(1, 4)
+                    Suspend-Node $v; $pauses++
+                    $down = @{ Kind = 'pause'; Node = $v; End = $t + 3.0 + 9.0 * $rng.NextDouble() }
+                }
+                if ($script:LeaderHint -eq $v) { $script:LeaderHint = 0 }
+            }
+            elseif (($null -ne $down) -and ($t -ge $down.End)) {
+                $v = $down.Node
+                if ($down.Kind -eq 'pause') { Resume-Node $v }
+                else {
+                    $b = [Diagnostics.Stopwatch]::StartNew()
+                    Start-Node $v
+                    $ok = Wait-Until { $null -ne (Get-NodeStatus $v) } 60
+                    if ($ok) { [void]$backTimes.Add($b.Elapsed.TotalSeconds); $ok = Unseal-Node $v }
+                    if (-not $ok) { $failedBack += ('node {0} at {1:N0} s' -f $v, $t) }
+                }
+                $down = $null
+                $nextFault = $sw.Elapsed.TotalSeconds + 15.0 + 45.0 * $rng.NextDouble()
+            }
+            if ($sw.Elapsed.TotalSeconds -ge $nextSample) {
+                $nextSample = $sw.Elapsed.TotalSeconds + $sampleSec
+                $l = $load.Take()
+                $worstGap = [math]::Max($worstGap, $l[5])
+                $row = [ordered]@{ Seconds = [int]$sw.Elapsed.TotalSeconds; Fault = $(if ($null -eq $down) { '' } else { '{0} {1}' -f $down.Kind, $down.Node })
+                    Writes = [int]$l[0]; Reads = [int]$l[1]; WriteMs = [math]::Round($l[2], 1); WriteMs95 = [math]::Round($l[3], 1); ReadMs = [math]::Round($l[4], 1); GapMs = [int]$l[5] }
+                foreach ($i in 1..3) { $u = Get-NodeUsage $i; foreach ($k in $u.Keys) { $row["N$i$k"] = $u[$k] } }
+                $row['N1AuditEntries'] = $(if (Test-Reachable 1) { Get-Metric 1 'sentinel_audit_entries' } else { $null })
+                # The dashboard checks the audit chain, so its page can become slower as the log grows.
+                $dash = $null
+                if (Test-Reachable 1) {
+                    $b = [Diagnostics.Stopwatch]::StartNew()
+                    if ((Invoke-Sentinel 1 'GET' '/api/status').Status -eq 200) { $dash = [math]::Round($b.Elapsed.TotalMilliseconds, 1) }
+                }
+                $row['N1DashboardMs'] = $dash
+                $o = [pscustomobject]$row
+                [void]$rows.Add($o)
+                $o | Export-Csv -LiteralPath $csv -NoTypeInformation -Append -Encoding ASCII -WarningAction SilentlyContinue
+                $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($script:Run))).AvailableFreeSpace / 1GB
+                if ($free -lt 1.0) { Check 'the disk has room for the run' $false ('{0:N1} GB left after {1:N0} minutes' -f $free, ($sw.Elapsed.TotalMinutes)); break }
+                if ($sw.Elapsed.TotalSeconds -ge $nextNote) {
+                    $nextNote = $sw.Elapsed.TotalSeconds + [math]::Max(60.0, $total / 40)
+                    Log ('  {0,6:N1} min  node 1: {1,6:N1} MB, {2} handles, {3} audit entries | state {4:N1} MB, audit {5:N1} MB | write {6:N0} ms, read {7:N0} ms, dashboard {8:N0} ms | {9} kills, {10} pauses' -f
+                        $sw.Elapsed.TotalMinutes, $o.N1PrivateMB, $o.N1Handles, $o.N1AuditEntries, $o.N1StateMB, $o.N1AuditMB, $o.WriteMs, $o.ReadMs, $o.N1DashboardMs, $kills, $pauses)
+                }
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (($null -ne $down) -and ($down.Kind -eq 'pause')) { Resume-Node $down.Node }
+        Ensure-ClusterReady
+    }
+    finally {
+        $load.Stop()
+        if ($script:IsWin) { [void][SentinelProc]::SetThreadExecutionState([uint32]2147483648) }
+    }
+    $hours = $sw.Elapsed.TotalHours
+    Log ('load: {0} writes and deletes, {1} reads ({2} of them consistent), {3} attempts without a clear answer; {4} kills, {5} pauses' -f $load.Writes, $load.Reads, $load.Consistent, $load.Retries, $kills, $pauses)
+
+    Check 'every write was acknowledged in the end' (($load.Writes -gt 0) -and ($load.Unfinished -eq 0)) "$($load.Unfinished) were not"
+    Check 'no consistent read missed an acknowledged write' (($load.Consistent -gt 0) -and ($load.Wrong -eq 0)) (($load.WrongSample) -join '; ')
+    Check 'every killed node came back and was unsealed' ($failedBack.Count -eq 0) ($failedBack -join '; ')
+    Check 'the cluster never went more than 15 s without taking a write' ($worstGap -le 15000) ('longest: {0:N1} s' -f ($worstGap / 1000))
+    Check 'node 1 ran from the beginning to the end' ((Test-Alive 1) -and ($script:Nodes[1].Proc.Id -eq $first))
+    foreach ($i in 1..3) {
+        $bad = @($load.Check($urls[$i - 1], 60))
+        Check "node $i holds the result of every acknowledged write and delete" ($bad.Count -eq 0) ("$($load.KeyCount) keys, $($bad.Count) wrong " + (($bad | Select-Object -First 3) -join '; '))
+    }
+
+    $calm = @($rows | Where-Object { $_.Fault -eq '' })
+    if ($calm.Count -lt 24) { Log "only $($calm.Count) samples without a fault: too few to judge growth, which takes about 10 minutes" 'Yellow' }
+    else {
+        $t = @($rows | ForEach-Object { $_.Seconds }); $tc = @($calm | ForEach-Object { $_.Seconds })
+        # Memory a node has freed but its allocator keeps still counts here, and creeps up for hours before it levels off.
+        Check-NoGrowth "node 1's memory" $t @($rows | ForEach-Object { $_.N1PrivateMB }) 0.25 3 'MB'
+        # A node that wakes up to a backlog starts more threads for disk work, dozens at once, and keeps them for as long as
+        # they get something to do now and then (a handle each). That is not a leak; one that goes on is far more after hours.
+        Check-NoGrowth "node 1's open handles" $t @($rows | ForEach-Object { $_.N1Handles }) 0.2 100 ''
+        Check-NoGrowth "node 1's threads" $t @($rows | ForEach-Object { $_.N1Threads }) 0.2 80 ''
+        foreach ($i in 1..3) { Check-NoGrowth "node $i's database and Raft files" $t @($rows | ForEach-Object { $_."N${i}StateMB" }) 0.25 6 'MB' }
+        Check-NoGrowth 'the time a write takes' $tc @($calm | ForEach-Object { $_.WriteMs }) 0.5 15 'ms'
+        Check-NoGrowth 'the time a read takes' $tc @($calm | ForEach-Object { $_.ReadMs }) 0.5 15 'ms'
+        Check-NoGrowth 'the time the dashboard takes' $tc @($calm | ForEach-Object { $_.N1DashboardMs }) 0.5 25 'ms'
+    }
+    # Not a check: a node verifies its whole audit log before it answers, so this grows with the log.
+    if ($backTimes.Count -ge 6) {
+        $k = [math]::Max(3, [int][math]::Floor($backTimes.Count / 5))
+        Log ('a killed node answered again after {0:N1} s at the beginning and {1:N1} s at the end: it verifies its whole audit log first' -f
+            (Get-Median $backTimes.GetRange(0, $k)), (Get-Median $backTimes.GetRange($backTimes.Count - $k, $k)))
+    }
+    if ($rows.Count -gt 1) {
+        $a = $rows[0]; $z = $rows[$rows.Count - 1]
+        Log ('growing by design, on node 1: audit logs {0:N0} MB a day at this load (its own and its copies of two others), its log file {1:N0} MB a day, nearly all of it lines about this test''s own probes for a listening node' -f
+            (($z.N1AuditMB - $a.N1AuditMB) / $hours * 24), (($z.N1LogMB - $a.N1LogMB) / $hours * 24))
+    }
+
+    Log 'cold restart: killing all three nodes, then starting them from disk'
+    foreach ($i in 1..3) { Stop-NodeHard $i }
+    $b = [Diagnostics.Stopwatch]::StartNew()
+    Ensure-ClusterReady
+    Log ('  back and unsealed after {0:N1} s' -f $b.Elapsed.TotalSeconds)
+    foreach ($i in 1..3) {
+        $bad = @($load.Check($urls[$i - 1], 60))
+        Check "node $i still holds it all after a cold restart" ($bad.Count -eq 0) (($bad | Select-Object -First 3) -join '; ')
+    }
+}
+
 # ---------------------------------------------------------------- main
 $script:SeedValue = $Seed
 if (($NodeCount -ne 3) -and ($Scenario -ne 'bench')) { throw '-NodeCount 1 is only for -Scenario bench; the other scenarios need three nodes' }
@@ -2180,7 +2559,7 @@ if ($Scenario -eq 'members') { $script:AllN = 4 }
 # The other scenarios want snapshots to happen constantly; a benchmark wants the default behaviour of a real node.
 $script:SnapshotThreshold = 10
 if ($Scenario -eq 'bench') { $script:SnapshotThreshold = 10000 }
-if (@('large', 'replace') -contains $Scenario) { $script:SnapshotThreshold = 1000 }
+if (@('large', 'replace', 'soak') -contains $Scenario) { $script:SnapshotThreshold = 1000 }
 if ($script:SeedValue -eq 0) { $script:SeedValue = [Environment]::TickCount }
 if ($BinDir -ne '') { $script:Bin = $BinDir }
 else { $script:Bin = P (P (Split-Path -Parent $PSScriptRoot) 'target') 'debug' }
@@ -2234,6 +2613,7 @@ try {
                 'replace' { Scenario-Replace }
                 'wiped'   { Scenario-Wiped }
                 'upgrade' { Scenario-Upgrade }
+                'soak'    { Scenario-Soak }
             }
         } catch {
             Check "scenario $s ran to the end" $false $_.Exception.Message

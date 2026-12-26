@@ -26,12 +26,12 @@
 //! before it was lost.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use sentinel_audit::{AuditEntry, GENESIS_HASH, parse_log, verify_extends};
+use sentinel_audit::{AuditEntry, LogIndex, scan_log, verify_extends};
 use serde::{Deserialize, Serialize};
 
 use crate::audit_anchor::hex;
@@ -71,42 +71,32 @@ pub struct PageQuery {
 pub async fn serve_audit_log(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::extract::Query(q): axum::extract::Query<PageQuery>,
-) -> axum::Json<AuditPage> {
+) -> Result<axum::Json<AuditPage>, axum::http::StatusCode> {
     let max = q.max.unwrap_or(MAX_PAGE).clamp(1, MAX_PAGE);
     let audit = state.audit.lock().await;
-    let entries = audit.entries();
-    let start = usize::try_from(q.from)
-        .unwrap_or(usize::MAX)
-        .min(entries.len());
-    let end = start.saturating_add(max as usize).min(entries.len());
-    axum::Json(AuditPage {
+    let entries = audit.page(q.from, max as usize).map_err(|e| {
+        tracing::error!(from = q.from, error = %e, "cannot read this node's audit log back for a peer");
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(axum::Json(AuditPage {
         node: state.raft.node_id(),
-        genesis: entries.first().map(|e| e.hash),
-        length: entries.len() as u64,
-        entries: entries[start..end].to_vec(),
-    })
+        genesis: audit.genesis(),
+        length: audit.len(),
+        entries,
+    }))
 }
 
 /// What this node holds of one peer's log.
 #[derive(Debug, Default)]
 struct Held {
-    /// The hash of every entry copied, in order.
-    hashes: Vec<[u8; 32]>,
+    /// How long the copy is, its first and last hash, and where its entries are.
+    index: LogIndex,
     /// The last problem reported, if it is not solved yet.
     problem: Option<String>,
     /// Old copies kept because the peer started a new log.
     archived: u32,
     /// Loaded from disk yet (a copy that does not load is left alone).
     loaded: bool,
-}
-
-impl Held {
-    fn len(&self) -> u64 {
-        self.hashes.len() as u64
-    }
-    fn tip(&self) -> [u8; 32] {
-        self.hashes.last().copied().unwrap_or(GENESIS_HASH)
-    }
 }
 
 /// The copies this node keeps, and what it knows about each.
@@ -151,9 +141,9 @@ impl AuditReplicas {
             .map(|(node, h)| {
                 serde_json::json!({
                     "node": node,
-                    "entries": h.len(),
-                    "genesis": h.hashes.first().map(|g| hex(g)),
-                    "tip": h.hashes.last().map(|t| hex(t)),
+                    "entries": h.index.len(),
+                    "genesis": h.index.genesis().map(|g| hex(&g)),
+                    "tip": h.index.genesis().map(|_| hex(&h.index.tip())),
                     "archived": h.archived,
                     "problem": h.problem,
                 })
@@ -167,38 +157,46 @@ impl AuditReplicas {
     }
 }
 
-/// Reads a copy from disk: the hash of every entry. A final record cut short
-/// (a crash mid-write) is removed from the file; anything else that does not
-/// verify is an error, and the file is left as it is.
-fn load(path: &Path) -> Result<Vec<[u8; 32]>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+/// Reads and verifies a copy on disk. A final record cut short (a crash
+/// mid-write) is removed from the file; anything else that does not verify is
+/// an error, and the file is left as it is.
+fn load(path: &Path) -> Result<LogIndex, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LogIndex::default()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let parsed = parse_log(&text).map_err(|e| format!("{} does not parse: {e}", path.display()))?;
-    verify_extends(GENESIS_HASH, 0, &parsed.entries)
-        .map_err(|e| format!("{} does not verify: {e}", path.display()))?;
-    if parsed.torn_tail {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        file.set_len(parsed.good_len as u64)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("cannot repair {}: {e}", path.display()))?;
+    let scan =
+        scan_log(&file, 0).map_err(|e| format!("{} does not verify: {e}", path.display()))?;
+    drop(file);
+    if scan.torn_tail || scan.no_newline {
+        let repair = || {
+            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+            if scan.torn_tail {
+                file.set_len(scan.good_len)?;
+            } else {
+                file.seek(std::io::SeekFrom::End(0))?;
+                file.write_all(b"\n")?;
+            }
+            file.sync_all()
+        };
+        repair().map_err(|e| format!("cannot repair {}: {e}", path.display()))?;
     }
-    Ok(parsed.entries.iter().map(|e| e.hash).collect())
+    Ok(scan.index)
 }
 
-fn append(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
+/// Adds entries to a copy: to the file, and then to `index`.
+fn append(path: &Path, index: &mut LogIndex, entries: &[AuditEntry]) -> Result<(), String> {
     if entries.is_empty() {
         return Ok(());
     }
     let mut text = String::new();
+    let mut sizes = Vec::with_capacity(entries.len());
     for e in entries {
+        let before = text.len();
         text.push_str(&serde_json::to_string(e).expect("an audit entry always serializes"));
         text.push('\n');
+        sizes.push((text.len() - before) as u64);
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -207,7 +205,11 @@ fn append(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_data())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    for (e, size) in entries.iter().zip(sizes) {
+        index.added(e, size);
+    }
+    Ok(())
 }
 
 /// The first free `node-<id>.<n>.jsonl` name, for an old copy.
@@ -244,20 +246,30 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
     let path = AuditReplicas::path(dir, peer);
 
     // Load the copy once; a copy that does not load is reported every round
-    // and never written to.
-    let loaded = {
+    // and never written to. A long one takes seconds to verify, so that is
+    // done where it holds up neither requests nor `report`.
+    let have = {
+        let mut all = state.audit_replicas.held.lock().unwrap();
+        all.entry(peer).or_default().loaded
+    };
+    let read = if have {
+        Ok(None)
+    } else {
+        let path = path.clone();
+        match tokio::task::spawn_blocking(move || load(&path)).await {
+            Ok(index) => index.map(Some),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    let loaded = read.map(|index| {
         let mut all = state.audit_replicas.held.lock().unwrap();
         let held = all.entry(peer).or_default();
-        let ok = if held.loaded {
-            Ok(())
-        } else {
-            load(&path).map(|hashes| {
-                held.hashes = hashes;
-                held.loaded = true;
-            })
-        };
-        ok.map(|()| (held.len(), held.tip(), held.hashes.first().copied()))
-    };
+        if let Some(index) = index {
+            held.index = index;
+            held.loaded = true;
+        }
+        (held.index.len(), held.index.tip(), held.index.genesis())
+    });
     let (held_len, held_tip, held_genesis) = match loaded {
         Ok(h) => h,
         Err(e) => {
@@ -300,7 +312,7 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
         {
             let mut all = state.audit_replicas.held.lock().unwrap();
             let held = all.entry(peer).or_default();
-            held.hashes.clear();
+            held.index = LogIndex::default();
             held.problem = None;
             held.archived += 1;
         }
@@ -373,12 +385,26 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
         && anchor.genesis == genesis
     {
         let at = anchor.length.saturating_sub(1);
-        let known = {
-            let all = state.audit_replicas.held.lock().unwrap();
-            all.get(&peer)
-                .and_then(|h| h.hashes.get(at as usize).copied())
-        }
-        .or_else(|| fresh.iter().find(|e| e.index == at).map(|e| e.hash));
+        let known = if at < held_len {
+            let index = {
+                let all = state.audit_replicas.held.lock().unwrap();
+                all.get(&peer).map(|h| h.index.clone())
+            }
+            .unwrap_or_default();
+            match index.read(&path, at, 1) {
+                Ok(found) => found.first().map(|e| e.hash),
+                Err(e) => {
+                    return report(
+                        state,
+                        peer,
+                        format!("this node's copy cannot be read back: {e}"),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            fresh.iter().find(|e| e.index == at).map(|e| e.hash)
+        };
         if let Some(hash) = known
             && hash != anchor.tip
         {
@@ -393,12 +419,22 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
         }
     }
 
-    if let Err(e) = append(&path, fresh) {
+    let written = {
+        let mut all = state.audit_replicas.held.lock().unwrap();
+        let held = all.entry(peer).or_default();
+        let written = append(&path, &mut held.index, fresh);
+        if written.is_err() {
+            // Part of it may be in the file: the next round reads the copy
+            // again, which cuts off an unfinished entry.
+            held.loaded = false;
+        }
+        written
+    };
+    if let Err(e) = written {
         return report(state, peer, e).await;
     }
     let mut all = state.audit_replicas.held.lock().unwrap();
     let held = all.entry(peer).or_default();
-    held.hashes.extend(fresh.iter().map(|e| e.hash));
     if held.problem.take().is_some() {
         tracing::info!(peer, "the copy of this peer's audit log is in order again");
     }
@@ -477,6 +513,7 @@ mod tests {
     use super::*;
     use crate::state::test_support::unsealed_state;
     use sentinel_audit::AuditChain;
+    use sentinel_audit::parse_log;
     use std::sync::Arc;
 
     /// Serves pages of in-memory logs, the way `serve_audit_log` does.
@@ -715,6 +752,97 @@ mod tests {
         assert_eq!(sync_peer(&state, 2).await, Outcome::Copied(5));
     }
 
+    /// Only positions are kept of a copy, not its entries: an anchor far back
+    /// in a long one is compared with what the file has there, also after a
+    /// restart, and whether or not the last newline made it to the disk.
+    #[tokio::test]
+    async fn a_long_copy_is_checked_against_an_anchor_far_back_in_it() {
+        let (state, _d, dir, peers) = setup().await;
+        let mut peer = log("two", 2500);
+        set(&peers, 2, peer.entries());
+        run_pages(&state).await;
+        let path = AuditReplicas::path(dir.path(), 2);
+        assert_eq!(copy_of(dir.path(), 2).len(), 2500);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.trim_end()).unwrap();
+        let (mut again, _d2) = unsealed_state().await;
+        again.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf()));
+        again.audit_fetcher = peers.clone();
+
+        for (at, right) in [(700usize, true), (700, false), (2499, true), (2500, false)] {
+            peer.append(format!("before the anchor at {at}"));
+            set(&peers, 2, peer.entries());
+            let anchor = crate::audit_anchor::Anchor {
+                node: 2,
+                genesis: peer.genesis().unwrap(),
+                length: at as u64 + 1,
+                tip: if right {
+                    peer.entries()[at].hash
+                } else {
+                    [7; 32]
+                },
+            };
+            let bytes = serde_json::to_vec(&anchor).unwrap();
+            let key = crate::audit_anchor::key(2);
+            again.storage.put(&key, bytes).await.unwrap();
+            match sync_peer(&again, 2).await {
+                Outcome::Copied(n) => assert!(right && n > 0, "entry {at}: copied {n}"),
+                Outcome::Problem(p) => {
+                    assert!(!right && p.contains(&format!("another entry {at}")), "{p}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(copy_of(dir.path(), 2).len(), 2503);
+        assert!(
+            AuditChain::from_entries(copy_of(dir.path(), 2))
+                .verify()
+                .is_ok()
+        );
+    }
+
+    async fn run_pages(state: &AppState) {
+        while let Outcome::Copied(n) = sync_peer(state, 2).await {
+            if n + 1 < MAX_PAGE {
+                return;
+            }
+        }
+        panic!("the copy ran into a problem");
+    }
+
+    /// A peer that starts a copy late asks for entries this node dropped from
+    /// memory long ago.
+    #[tokio::test]
+    async fn old_entries_are_served_from_the_file() {
+        let (state, d) = unsealed_state().await;
+        let path = d.path().join("own.audit.jsonl");
+        let (mut chain, _) = sentinel_audit::open_persistent(&path).unwrap();
+        for i in 0..3000 {
+            let _ = chain.append_deferred(format!("mine {i}"));
+        }
+        assert!(chain.entries().len() < 3000);
+        *state.audit.lock().await = chain;
+        let page = |from| {
+            serve_audit_log(
+                axum::extract::State(state.clone()),
+                axum::extract::Query(PageQuery { from, max: None }),
+            )
+        };
+        let mut all = Vec::new();
+        for from in [0u64, 1000, 2000] {
+            let p = page(from).await.unwrap().0;
+            assert_eq!((p.length, p.entries.len()), (3000, 1000));
+            assert_eq!(p.genesis, state.audit.lock().await.genesis());
+            all.extend(p.entries);
+        }
+        verify_extends(sentinel_audit::GENESIS_HASH, 0, &all).unwrap();
+        // A file that lost its old part is an error, not a wrong answer.
+        std::fs::write(&path, "").unwrap();
+        assert!(page(0).await.is_err());
+        assert_eq!(page(2990).await.unwrap().0.entries.len(), 10);
+    }
+
     #[tokio::test]
     async fn a_torn_copy_is_repaired_and_a_damaged_one_is_left_alone() {
         let (state, _d, dir, peers) = setup().await;
@@ -759,6 +887,7 @@ mod tests {
             }),
         )
         .await
+        .unwrap()
         .0;
         let total = state.audit.lock().await.entries().len() as u64;
         assert_eq!(page.length, total);
@@ -772,6 +901,7 @@ mod tests {
             }),
         )
         .await
+        .unwrap()
         .0;
         assert!(past.entries.is_empty());
     }
