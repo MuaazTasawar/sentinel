@@ -55,12 +55,11 @@ pub struct Anchor {
 impl Anchor {
     /// The anchor for `node`'s chain as it is now (`None` while it is empty).
     pub fn of(node: u64, chain: &AuditChain) -> Option<Self> {
-        let entries = chain.entries();
         Some(Self {
             node,
-            genesis: entries.first()?.hash,
-            length: entries.len() as u64,
-            tip: entries.last()?.hash,
+            genesis: chain.genesis()?,
+            length: chain.len(),
+            tip: chain.tip_hash(),
         })
     }
 }
@@ -139,24 +138,26 @@ pub(crate) async fn apply(
 /// What is wrong with `chain` given the anchor the cluster holds for it, if
 /// anything. A different chain (another first entry) is not a mismatch.
 pub fn check(chain: &AuditChain, held: &Anchor) -> Option<String> {
-    let entries = chain.entries();
-    if entries.first().map(|e| e.hash) != Some(held.genesis) {
+    if chain.genesis() != Some(held.genesis) {
         return None;
     }
-    let have = entries.len() as u64;
+    let have = chain.len();
     if have < held.length {
         return Some(format!(
             "the audit log has {have} entries but the cluster holds an anchor for {}: its newest entries were removed",
             held.length
         ));
     }
-    if entries[(held.length - 1) as usize].hash != held.tip {
-        return Some(format!(
-            "entry {} of the audit log differs from the anchor the cluster holds: the log was rewritten",
-            held.length - 1
-        ));
+    let at = held.length.saturating_sub(1);
+    match chain.hash_at(at) {
+        Ok(Some(hash)) if hash == held.tip => None,
+        Ok(_) => Some(format!(
+            "entry {at} of the audit log differs from the anchor the cluster holds: the log was rewritten"
+        )),
+        Err(e) => Some(format!(
+            "entry {at} of the audit log, which the cluster holds an anchor for, cannot be read back: {e}"
+        )),
     }
-    None
 }
 
 /// This node's anchoring state, for `/readyz`, `/metrics` and the admin route.
@@ -308,6 +309,31 @@ mod tests {
         if other.entries()[0].hash != full.entries()[0].hash {
             assert_eq!(check(&other, &held), None);
         }
+    }
+
+    /// The same with a log on disk whose anchored entry is not in memory any
+    /// more.
+    #[test]
+    fn an_anchor_far_back_is_checked_against_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let (mut chain, _) = sentinel_audit::open_persistent(&path).unwrap();
+        for i in 0..500 {
+            let _ = chain.append_deferred(format!("event {i}"));
+        }
+        let held = Anchor::of(1, &chain).unwrap();
+        for i in 500..3000 {
+            let _ = chain.append_deferred(format!("event {i}"));
+        }
+        assert!(chain.entries()[0].index > held.length);
+        assert_eq!(check(&chain, &held), None);
+        let wrong = Anchor {
+            tip: [7; 32],
+            ..held.clone()
+        };
+        assert!(check(&chain, &wrong).unwrap().contains("rewritten"));
+        std::fs::write(&path, "").unwrap();
+        assert!(check(&chain, &held).unwrap().contains("cannot be read"));
     }
 
     fn anchor(node: u64, genesis: u8, length: u64, tip: u8) -> Anchor {

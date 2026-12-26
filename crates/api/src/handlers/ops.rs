@@ -175,7 +175,7 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
             "sentinel_audit_entries",
             "gauge",
             "Entries in this node's audit chain.",
-            audit.entries().len(),
+            audit.len(),
         );
     }
 

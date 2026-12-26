@@ -66,7 +66,23 @@ pub trait AuditSink: Send + std::fmt::Debug {
     fn write_deferred(&mut self, entry: &AuditEntry) -> Result<Option<Arc<GroupSync>>, AuditError> {
         self.persist(entry).map(|()| None)
     }
+
+    /// Whether [`read`](Self::read) can give back what was persisted. Only
+    /// then does the chain let go of old entries.
+    fn can_read(&self) -> bool {
+        false
+    }
+
+    /// Up to `max` persisted entries, starting with entry `from`.
+    fn read(&self, _from: u64, _max: usize) -> Result<Vec<AuditEntry>, AuditError> {
+        Err(AuditError::Io("this sink cannot be read back".into()))
+    }
 }
+
+/// How many of the newest entries a chain on disk keeps in memory. It lets
+/// them grow to twice as many before it drops the older half, so that not
+/// every append has to move them.
+pub(crate) const KEEP: usize = 1024;
 
 /// Group commit for an audit file: entries written with
 /// [`AuditSink::write_deferred`] are made durable by whichever caller syncs
@@ -179,9 +195,20 @@ impl DeferredEntry {
 /// becomes *degraded* (sticky): [`is_healthy`](Self::is_healthy) turns false
 /// and callers that must not act without a durable record (the secret
 /// handlers) refuse to proceed.
+///
+/// A chain on disk keeps only its newest entries in memory (a node that runs
+/// for months writes millions); [`page`](Self::page) and
+/// [`hash_at`](Self::hash_at) read older ones back from the file.
 #[derive(Debug, Default)]
 pub struct AuditChain {
+    /// The entries in memory: all of them, or the newest.
     entries: Vec<AuditEntry>,
+    /// The index of `entries[0]`: how many older ones are only on disk.
+    base: u64,
+    /// The hash of the entry before `entries[0]`.
+    base_hash: [u8; 32],
+    /// The hash of entry 0.
+    genesis: Option<[u8; 32]>,
     sink: Option<Box<dyn AuditSink>>,
     degraded: Option<String>,
 }
@@ -198,13 +225,30 @@ impl AuditChain {
         entries: Vec<AuditEntry>,
         sink: Box<dyn AuditSink>,
     ) -> Result<Self, AuditError> {
-        let chain = Self {
-            entries,
-            sink: Some(sink),
-            degraded: None,
-        };
+        let mut chain = Self::from_entries(entries);
+        chain.sink = Some(sink);
         chain.verify()?;
         Ok(chain)
+    }
+
+    /// A chain on disk whose older entries the caller has verified already:
+    /// `entries` are the newest, the first of them with index `base`, after
+    /// one with hash `base_hash`.
+    pub(crate) fn resume(
+        genesis: Option<[u8; 32]>,
+        base: u64,
+        base_hash: [u8; 32],
+        entries: Vec<AuditEntry>,
+        sink: Box<dyn AuditSink>,
+    ) -> Self {
+        Self {
+            entries,
+            base,
+            base_hash,
+            genesis,
+            sink: Some(sink),
+            degraded: None,
+        }
     }
 
     /// True while every entry appended so far has reached the sink (always
@@ -228,14 +272,71 @@ impl AuditChain {
     /// explicitly after loading if you need that guarantee up front.
     pub fn from_entries(entries: Vec<AuditEntry>) -> Self {
         Self {
+            genesis: entries.first().map(|e| e.hash),
             entries,
-            sink: None,
-            degraded: None,
+            ..Self::default()
         }
     }
 
+    /// The entries in memory: every one for a chain in memory, the newest for
+    /// one on disk. Use [`len`](Self::len) to count, [`page`](Self::page) to
+    /// read any part.
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
+    }
+
+    /// How many entries the whole log has.
+    pub fn len(&self) -> u64 {
+        self.base + self.entries.len() as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The hash of the first entry, which tells one log from another.
+    pub fn genesis(&self) -> Option<[u8; 32]> {
+        self.genesis
+    }
+
+    /// Up to `max` entries starting with entry `from`, from the file where
+    /// they are no longer in memory.
+    pub fn page(&self, from: u64, max: usize) -> Result<Vec<AuditEntry>, AuditError> {
+        let mut out = Vec::new();
+        if from < self.base {
+            let older = usize::try_from(self.base - from).unwrap_or(usize::MAX);
+            if let Some(sink) = &self.sink {
+                out = sink.read(from, older.min(max))?;
+            }
+        }
+        let next = from.max(self.base) - self.base;
+        let start = usize::try_from(next)
+            .unwrap_or(usize::MAX)
+            .min(self.entries.len());
+        let more = (max - out.len()).min(self.entries.len() - start);
+        out.extend_from_slice(&self.entries[start..start + more]);
+        Ok(out)
+    }
+
+    /// The hash of entry `index` (`None` past the end).
+    pub fn hash_at(&self, index: u64) -> Result<Option<[u8; 32]>, AuditError> {
+        Ok(self.page(index, 1)?.first().map(|e| e.hash))
+    }
+
+    /// Drops the older half of the entries in memory once there are enough,
+    /// if the file has them. A degraded chain keeps everything: its last
+    /// entries may be nowhere else.
+    fn trim(&mut self) {
+        if self.entries.len() < 2 * KEEP
+            || !self.is_healthy()
+            || !self.sink.as_ref().is_some_and(|s| s.can_read())
+        {
+            return;
+        }
+        let drop = self.entries.len() - KEEP;
+        self.base_hash = self.entries[drop - 1].hash;
+        self.base += drop as u64;
+        self.entries.drain(..drop);
     }
 
     /// Appends like [`append`](Self::append), but only writes the entry: the
@@ -254,6 +355,7 @@ impl AuditChain {
             }
             None => None,
         };
+        self.trim();
         DeferredEntry {
             index: entry.index,
             group,
@@ -267,10 +369,11 @@ impl AuditChain {
     }
 
     fn push(&mut self, event: String) -> &AuditEntry {
-        let index = self.entries.len() as u64;
-        let prev_hash = self.entries.last().map(|e| e.hash).unwrap_or(GENESIS_HASH);
+        let index = self.len();
+        let prev_hash = self.tip_hash();
         let timestamp = Timestamp::now();
         let hash = compute_hash(index, &timestamp, &event, &prev_hash);
+        self.genesis.get_or_insert(hash);
         self.entries.push(AuditEntry {
             index,
             timestamp,
@@ -291,24 +394,25 @@ impl AuditChain {
         {
             self.degraded.get_or_insert_with(|| e.to_string());
         }
+        self.trim();
         self.entries.last().unwrap()
     }
 
-    /// Walks the entire chain, recomputing every entry's hash from its
+    /// Walks the chain in memory, recomputing every entry's hash from its
     /// fields and checking it against the stored hash, and checking each
     /// entry's `prev_hash` matches the previous entry's actual hash.
     /// Returns the specific index and reason on the first break found,
     /// so an operator can see exactly where tampering occurred.
+    ///
+    /// For a chain on disk that is the newest entries; the older ones were
+    /// checked when the file was opened, and `sentinel-cli verify` checks the
+    /// file at any time.
     pub fn verify(&self) -> Result<(), AuditError> {
-        if self.entries.is_empty() {
-            return Ok(()); // an empty log is trivially valid
-        }
-
-        verify_extends(GENESIS_HASH, 0, &self.entries)
+        verify_extends(self.base_hash, self.base, &self.entries)
     }
 
     pub fn tip_hash(&self) -> [u8; 32] {
-        self.entries.last().map(|e| e.hash).unwrap_or(GENESIS_HASH)
+        self.entries.last().map_or(self.base_hash, |e| e.hash)
     }
 }
 

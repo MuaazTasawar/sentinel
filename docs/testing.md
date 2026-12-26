@@ -30,15 +30,15 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-crypto` | 41 + 8 property |
 | `sentinel-codec` | 7 |
 | `sentinel-storage` | 10 |
-| `sentinel-audit` | 31 + 5 |
+| `sentinel-audit` | 35 + 5 |
 | `sentinel-consensus` | 195 |
 | `sentinel-anomaly` | 18 |
-| `sentinel-node` | 244 |
+| `sentinel-node` | 247 |
 | `sentinel-sim` | 27 + 8 + 8 + 2 + 7 + 8 |
 | `sentinel-cli` | 75 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 696 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 703 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 

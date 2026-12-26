@@ -40,7 +40,7 @@ pub async fn dashboard_status(State(state): State<AppState>) -> Json<Value> {
             .collect();
         (
             verified,
-            chain.entries().len(),
+            chain.len(),
             tip_hash,
             recent,
             chain.is_persistent(),
