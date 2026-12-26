@@ -16,9 +16,9 @@ rcgen = { version = "0.13", features = ["x509-parser"] }
 ring = "0.17"
 rpassword = "7.5.4"
 rustls = "0.23.43"
-sentinel-audit = { version = "0.2.3", path = "../audit" }
-sentinel-codec = { version = "0.2.3", path = "../codec" }
-sentinel-crypto = { version = "0.2.3", path = "../crypto" }
+sentinel-audit = { version = "0.2.4", path = "../audit" }
+sentinel-codec = { version = "0.2.4", path = "../codec" }
+sentinel-crypto = { version = "0.2.4", path = "../crypto" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"
