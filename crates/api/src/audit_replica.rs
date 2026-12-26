@@ -246,20 +246,30 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
     let path = AuditReplicas::path(dir, peer);
 
     // Load the copy once; a copy that does not load is reported every round
-    // and never written to.
-    let loaded = {
+    // and never written to. A long one takes seconds to verify, so that is
+    // done where it holds up neither requests nor `report`.
+    let have = {
+        let mut all = state.audit_replicas.held.lock().unwrap();
+        all.entry(peer).or_default().loaded
+    };
+    let read = if have {
+        Ok(None)
+    } else {
+        let path = path.clone();
+        match tokio::task::spawn_blocking(move || load(&path)).await {
+            Ok(index) => index.map(Some),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    let loaded = read.map(|index| {
         let mut all = state.audit_replicas.held.lock().unwrap();
         let held = all.entry(peer).or_default();
-        let ok = if held.loaded {
-            Ok(())
-        } else {
-            load(&path).map(|index| {
-                held.index = index;
-                held.loaded = true;
-            })
-        };
-        ok.map(|()| (held.index.len(), held.index.tip(), held.index.genesis()))
-    };
+        if let Some(index) = index {
+            held.index = index;
+            held.loaded = true;
+        }
+        (held.index.len(), held.index.tip(), held.index.genesis())
+    });
     let (held_len, held_tip, held_genesis) = match loaded {
         Ok(h) => h,
         Err(e) => {
