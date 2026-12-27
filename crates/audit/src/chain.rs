@@ -27,6 +27,8 @@ pub enum AuditError {
     Io(String),
     #[error("audit log line {line} is not a valid entry: {reason}")]
     Malformed { line: usize, reason: String },
+    #[error("audit archive: {0}")]
+    Archive(String),
 }
 
 /// One tamper-evident audit entry. `hash` commits to every other field

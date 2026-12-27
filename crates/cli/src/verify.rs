@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, bail};
-use sentinel_audit::{AuditChain, parse_log};
+use anyhow::bail;
+
+use crate::audit;
 
 /// What to check beyond the chain being internally consistent.
 #[derive(Debug, Default, Clone)]
@@ -11,7 +12,7 @@ pub struct VerifyOptions {
     /// that the *newest* entries were cut off the end; this can.
     pub expect_tip: Option<String>,
     /// The number of entries you expect the log to contain (at least).
-    pub expect_entries: Option<usize>,
+    pub expect_entries: Option<u64>,
     /// Accept a final record that was cut short (what a crash mid-write
     /// leaves), instead of treating it as a failure.
     pub allow_torn_tail: bool,
@@ -22,17 +23,25 @@ pub struct VerifyOptions {
     pub node_id: Option<u64>,
 }
 
-/// Loads an audit log (the node's JSON-lines file, or a JSON-array export) and
-/// verifies it. Prints a clear pass/fail line with the exact break point on
+/// Reads an audit log (the node's JSON-lines file with its archived parts, or a
+/// JSON-array export) and verifies it. Prints a clear pass/fail line with the exact break point on
 /// failure, and returns an error so it is safe in scripts and CI
 /// (`sentinel-cli verify audit.jsonl && deploy.sh`).
 pub fn run(path: PathBuf, opts: &VerifyOptions) -> anyhow::Result<()> {
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let parsed = parse_log(&raw)
-        .map_err(|e| anyhow::anyhow!("failed to parse {} as an audit log: {e}", path.display()))?;
+    let checkpoints = match &opts.checkpoints {
+        Some(p) => Some((p, audit::read_checkpoints(p)?.0)),
+        None => None,
+    };
+    let positions = audit::positions(checkpoints.as_ref().map_or(&[], |(_, cps)| cps));
+    let log = match audit::read_facts(&path, &positions) {
+        Ok(log) => log,
+        Err(e) => {
+            outln!("audit log NOT OK: {e:#}");
+            return Err(e.context("audit chain verification failed"));
+        }
+    };
 
-    if parsed.torn_tail {
+    if log.torn_tail {
         if opts.allow_torn_tail {
             outln!(
                 "note: the final record is incomplete and was ignored (expected only after a crash)"
@@ -46,16 +55,8 @@ pub fn run(path: PathBuf, opts: &VerifyOptions) -> anyhow::Result<()> {
         }
     }
 
-    let chain = AuditChain::from_entries(parsed.entries);
-    if let Err(e) = chain.verify() {
-        outln!("chain INTEGRITY VIOLATION: {e}");
-        bail!("audit chain verification failed: {e}");
-    }
-    let tip = hex_encode(&chain.tip_hash());
-    outln!(
-        "chain OK - {} entries, tip hash {tip}",
-        chain.entries().len()
-    );
+    let tip = audit::hex(&log.tip);
+    outln!("chain OK - {} entries, tip hash {tip}", log.entries);
 
     if let Some(expected) = &opts.expect_tip {
         let expected = expected.trim().to_ascii_lowercase();
@@ -68,17 +69,16 @@ pub fn run(path: PathBuf, opts: &VerifyOptions) -> anyhow::Result<()> {
         outln!("tip hash matches the expected value");
     }
     if let Some(min) = opts.expect_entries
-        && chain.entries().len() < min
+        && log.entries < min
     {
         outln!("TOO FEW ENTRIES: expected at least {min}");
         bail!(
             "the log has {} entries but at least {min} were expected: entries may have been removed",
-            chain.entries().len()
+            log.entries
         );
     }
-    if let Some(cp_path) = &opts.checkpoints {
-        let (cps, _) = crate::audit::read_checkpoints(cp_path)?;
-        match crate::audit::check_against(chain.entries(), &cps, opts.node_id) {
+    if let Some((cp_path, cps)) = checkpoints {
+        match audit::check_against(&log, &cps, opts.node_id) {
             Ok(r) => outln!(
                 "agrees with {} checkpoint anchor(s) in {}: complete through entry {} at least",
                 r.matched,
@@ -92,10 +92,6 @@ pub fn run(path: PathBuf, opts: &VerifyOptions) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -149,7 +145,7 @@ mod tests {
         for i in 0..events {
             chain.append(format!("event {i}"));
         }
-        (path, hex_encode(&chain.tip_hash()))
+        (path, crate::audit::hex(&chain.tip_hash()))
     }
 
     #[test]

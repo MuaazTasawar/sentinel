@@ -77,6 +77,9 @@ pub async fn readyz(State(state): State<AppState>) -> Response {
     if state.audit_anchor.mismatch().is_some() {
         reasons.push("the audit log does not match the anchor the cluster holds for it");
     }
+    if state.audit_archive.problem().is_some() {
+        reasons.push("the archived part of the audit log does not verify (see the node's log)");
+    }
     if state.revocations.problem().is_some() {
         reasons.push(
             "the certificate revocation list needs attention (see GET /api/status or the node's log)",
@@ -137,6 +140,20 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         u8::from(state.audit_anchor.mismatch().is_some()),
     );
 
+    metric(
+        &mut out,
+        "sentinel_audit_archive_problem",
+        "gauge",
+        "1 if the archived part of this node's audit log does not verify, or old entries could not be archived.",
+        u8::from(state.audit_archive.problem().is_some() || state.audit_archive.error().is_some()),
+    );
+    metric(
+        &mut out,
+        "sentinel_audit_archived_entries",
+        "gauge",
+        "How many of the entries in this node's audit chain are archived.",
+        state.audit_archive.entries(),
+    );
     metric(
         &mut out,
         "sentinel_audit_replica_problems",

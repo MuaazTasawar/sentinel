@@ -18,9 +18,10 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::archive::{explain_gap, sync_dir};
 use crate::chain::KEEP;
 use crate::{
-    AuditChain, AuditEntry, AuditError, AuditSink, GENESIS_HASH, GroupSync, verify_extends,
+    Archive, AuditChain, AuditEntry, AuditError, AuditSink, GroupSync, archive_dir, verify_extends,
 };
 
 /// A log parsed from text, plus where the trustworthy part ends.
@@ -97,10 +98,15 @@ const STEP: u64 = 256;
 /// What has to be known of a JSON-lines log to extend it and to find any
 /// entry in it, without holding the entries: 8 bytes for every 256 of them.
 #[derive(Debug, Clone, Default)]
-pub struct LogIndex {
-    /// Where entry 0, 256, 512... begins in the file.
+pub(crate) struct LogIndex {
+    /// The index of the first entry in this file, and the hash of the entry
+    /// before it: 0 and zeros, unless older ones are archived.
+    first: u64,
+    before: [u8; 32],
+    /// Where the file's entry 0, 256, 512... begins in it.
     marks: Vec<u64>,
-    len: u64,
+    /// How many entries the file has.
+    count: u64,
     /// The size of the file up to the end of the last entry.
     bytes: u64,
     genesis: Option<[u8; 32]>,
@@ -108,13 +114,30 @@ pub struct LogIndex {
 }
 
 impl LogIndex {
-    /// How many entries the log has.
-    pub fn len(&self) -> u64 {
-        self.len
+    /// For a file that goes on with entry `first`, after one with hash `before`.
+    pub fn starting(first: u64, before: [u8; 32]) -> Self {
+        Self {
+            first,
+            before,
+            ..Self::default()
+        }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+    pub fn first(&self) -> u64 {
+        self.first
+    }
+
+    pub fn before(&self) -> [u8; 32] {
+        self.before
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The index the next entry gets.
+    pub fn end(&self) -> u64 {
+        self.first + self.count
     }
 
     /// The hash of the first entry.
@@ -122,20 +145,20 @@ impl LogIndex {
         self.genesis
     }
 
-    /// The hash of the last entry ([`GENESIS_HASH`] for an empty log).
+    /// The hash of the last entry, or of the one before the file.
     pub fn tip(&self) -> [u8; 32] {
-        self.tip.unwrap_or(GENESIS_HASH)
+        self.tip.unwrap_or(self.before)
     }
 
     /// Records that `entry` was added to the file as a line of `line_len`
     /// bytes, its newline included.
     pub fn added(&mut self, entry: &AuditEntry, line_len: u64) {
-        if self.len.is_multiple_of(STEP) {
+        if self.count.is_multiple_of(STEP) {
             self.marks.push(self.bytes);
         }
         self.genesis.get_or_insert(entry.hash);
         self.tip = Some(entry.hash);
-        self.len += 1;
+        self.count += 1;
         self.bytes += line_len;
     }
 
@@ -143,17 +166,19 @@ impl LogIndex {
     /// `path`. They are parsed, not verified; an entry that is not where it
     /// was written is an error.
     pub fn read(&self, path: &Path, from: u64, max: usize) -> Result<Vec<AuditEntry>, AuditError> {
-        let end = self.len.min(from.saturating_add(max as u64));
-        if from >= end {
+        let end = self.end().min(from.saturating_add(max as u64));
+        if from >= end || from < self.first {
             return Ok(Vec::new());
         }
         let io = |e: std::io::Error| AuditError::Io(format!("{}: {e}", path.display()));
         let mut file = File::open(path).map_err(io)?;
-        file.seek(SeekFrom::Start(self.marks[(from / STEP) as usize]))
-            .map_err(io)?;
+        file.seek(SeekFrom::Start(
+            self.marks[((from - self.first) / STEP) as usize],
+        ))
+        .map_err(io)?;
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
-        let mut at = from - from % STEP;
+        let mut at = from - (from - self.first) % STEP;
         let mut out = Vec::with_capacity((end - from) as usize);
         while at < end {
             line.clear();
@@ -169,7 +194,7 @@ impl LogIndex {
             if at >= from {
                 let entry: AuditEntry =
                     serde_json::from_slice(&line).map_err(|e| AuditError::Malformed {
-                        line: at as usize + 1,
+                        line: (at - self.first) as usize + 1,
                         reason: e.to_string(),
                     })?;
                 if entry.index != at {
@@ -188,7 +213,7 @@ impl LogIndex {
 
 /// A log read from a file with [`scan_log`].
 #[derive(Debug, Default)]
-pub struct ScannedLog {
+pub(crate) struct ScannedLog {
     pub index: LogIndex,
     /// The newest entries, at most as many as asked for.
     pub newest: Vec<AuditEntry>,
@@ -204,12 +229,22 @@ pub struct ScannedLog {
 }
 
 /// Reads a JSON-lines log entry by entry and verifies it from its beginning,
-/// keeping only the `keep` newest entries, so that the memory it takes does
-/// not depend on how long the log is.
-pub fn scan_log(file: &File, keep: usize) -> Result<ScannedLog, AuditError> {
+/// which must be entry `first`, after one with hash `before`. It keeps only
+/// the `keep` newest entries, so that the memory it takes does not depend on
+/// how long the log is.
+pub(crate) fn scan_log(
+    file: &File,
+    keep: usize,
+    first: u64,
+    before: [u8; 32],
+) -> Result<ScannedLog, AuditError> {
     let io = |e: std::io::Error| AuditError::Io(e.to_string());
     let mut reader = BufReader::new(file);
-    let mut scan = ScannedLog::default();
+    let mut scan = ScannedLog {
+        index: LogIndex::starting(first, before),
+        before_newest: before,
+        ..Default::default()
+    };
     let mut newest: VecDeque<AuditEntry> = VecDeque::new();
     let mut line = Vec::new();
     let mut line_no = 0usize;
@@ -243,7 +278,7 @@ pub fn scan_log(file: &File, keep: usize) -> Result<ScannedLog, AuditError> {
         };
         verify_extends(
             scan.index.tip(),
-            scan.index.len(),
+            scan.index.end(),
             std::slice::from_ref(&entry),
         )?;
         scan.no_newline = !terminated;
@@ -261,6 +296,254 @@ pub fn scan_log(file: &File, keep: usize) -> Result<ScannedLog, AuditError> {
     Ok(scan)
 }
 
+/// A log on disk: the live file, which entries are added to, and the archived
+/// parts before it (see [`crate::Archive`]). It knows where every entry is,
+/// and holds none.
+#[derive(Debug, Clone)]
+pub struct LogFile {
+    path: PathBuf,
+    live: LogIndex,
+    archive: Arc<Archive>,
+    /// Close the live file once it has this many entries. 0: never.
+    archive_after: u64,
+    /// Closing it failed: do not try again before it has this many.
+    not_before: u64,
+}
+
+/// What [`LogFile::load`] finds besides the log.
+#[derive(Debug, Default)]
+struct Found {
+    newest: Vec<AuditEntry>,
+    before_newest: [u8; 32],
+    torn_tail: bool,
+}
+
+/// Why a live file could not be closed.
+enum CloseError {
+    /// It is as it was, and can be written to.
+    StillOpen(String),
+    /// It was moved, could not be moved back, and has no successor.
+    Lost(String),
+}
+
+impl LogFile {
+    /// Reads and verifies the live file at `path`, if there is one. A final
+    /// record cut short (a crash mid-write) is removed from it; anything else
+    /// that does not verify is an error, and the file is left as it is. The
+    /// archived parts are only connected to it; [`Archive::check`] reads them.
+    pub fn open(path: &Path, archive_after: u64) -> Result<Self, AuditError> {
+        Self::load(path, archive_after, 0).map(|(log, _)| log)
+    }
+
+    fn load(path: &Path, archive_after: u64, keep: usize) -> Result<(Self, Found), AuditError> {
+        let io = |e: std::io::Error| AuditError::Io(format!("{}: {e}", path.display()));
+        // The node may change its working directory; the file stays the same.
+        let path = std::path::absolute(path).map_err(io)?;
+        let archive = Archive::open(archive_dir(&path))?;
+        let (first, before) = (archive.entries(), archive.tip());
+        let scan = match File::open(&path) {
+            // Verifies everything before the file is touched at all.
+            Ok(file) => scan_log(&file, keep, first, before).map_err(|e| match e {
+                AuditError::NonSequentialIndex { expected, .. } if expected == first => {
+                    explain_gap(e, first)
+                }
+                e => e,
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ScannedLog {
+                index: LogIndex::starting(first, before),
+                before_newest: before,
+                ..Default::default()
+            },
+            Err(e) => return Err(io(e)),
+        };
+        if scan.torn_tail || scan.no_newline {
+            let mut file = OpenOptions::new().write(true).open(&path).map_err(io)?;
+            if scan.torn_tail {
+                file.set_len(scan.good_len).map_err(io)?;
+            } else {
+                // A complete final record that merely lacks its newline: add
+                // it so the next entry starts on its own line.
+                file.seek(SeekFrom::End(0)).map_err(io)?;
+                file.write_all(b"\n").map_err(io)?;
+            }
+            file.sync_all().map_err(io)?;
+        }
+        let mut found = Found {
+            newest: scan.newest,
+            before_newest: scan.before_newest,
+            torn_tail: scan.torn_tail,
+        };
+        let log = Self {
+            path,
+            live: scan.index,
+            archive,
+            archive_after,
+            not_before: 0,
+        };
+        log.fill_up(&mut found, keep);
+        Ok((log, found))
+    }
+
+    /// Adds archived entries to the newest ones, if the live file has fewer
+    /// than `keep`. It only saves reading them back later, so if they are not
+    /// in order that is left for [`Archive::check`] to report.
+    fn fill_up(&self, found: &mut Found, keep: usize) {
+        let first = self.live.first();
+        let more = (keep.saturating_sub(found.newest.len()) as u64).min(first);
+        if more == 0 {
+            return;
+        }
+        if let Ok(mut older) = self.archive.read(first - more, more as usize)
+            && let Some(oldest) = older.first()
+            && let before = oldest.prev_hash
+            && verify_extends(before, first - more, &older).is_ok()
+            && older.last().is_some_and(|e| e.hash == self.live.before())
+        {
+            older.append(&mut found.newest);
+            *found = Found {
+                newest: older,
+                before_newest: before,
+                torn_tail: found.torn_tail,
+            };
+        }
+    }
+
+    /// How many entries the log has, the archived ones included.
+    pub fn len(&self) -> u64 {
+        self.live.end()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The hash of the log's first entry.
+    pub fn genesis(&self) -> Option<[u8; 32]> {
+        self.archive.genesis().or(self.live.genesis())
+    }
+
+    /// The hash of the last entry ([`GENESIS_HASH`] for an empty log).
+    pub fn tip(&self) -> [u8; 32] {
+        self.live.tip()
+    }
+
+    pub fn archive(&self) -> &Arc<Archive> {
+        &self.archive
+    }
+
+    /// Up to `max` entries starting with entry `from`, wherever they are.
+    /// They are parsed, not verified; an entry that is not where it was
+    /// written is an error.
+    pub fn read(&self, from: u64, max: usize) -> Result<Vec<AuditEntry>, AuditError> {
+        let mut out = if from < self.live.first() {
+            self.archive.read(from, max)?
+        } else {
+            Vec::new()
+        };
+        let at = from.saturating_add(out.len() as u64);
+        out.extend(self.live.read(&self.path, at, max - out.len())?);
+        Ok(out)
+    }
+
+    /// Adds entries, which the caller has verified, to the file, and makes
+    /// them durable.
+    pub fn append(&mut self, entries: &[AuditEntry]) -> Result<(), AuditError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if self.is_full() {
+            // Every append before this one was synced.
+            match self.close_live() {
+                Ok(_) => {}
+                Err(CloseError::StillOpen(why)) => self.put_off(why),
+                Err(CloseError::Lost(why)) => return Err(AuditError::Io(why)),
+            }
+        }
+        let io = |e: std::io::Error| AuditError::Io(format!("{}: {e}", self.path.display()));
+        let mut text = Vec::new();
+        let mut sizes = Vec::with_capacity(entries.len());
+        for e in entries {
+            let line = line_of(e)?;
+            sizes.push(line.len() as u64);
+            text.extend(line);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(io)?;
+        file.write_all(&text)
+            .and_then(|()| file.sync_data())
+            .map_err(io)?;
+        for (e, size) in entries.iter().zip(sizes) {
+            self.live.added(e, size);
+        }
+        Ok(())
+    }
+
+    /// Whether the live file is to be closed before the next entry.
+    fn is_full(&self) -> bool {
+        self.archive_after > 0 && self.live.count() >= self.archive_after.max(self.not_before)
+    }
+
+    fn put_off(&mut self, why: String) {
+        self.not_before = self.live.count() + KEEP as u64;
+        self.archive.set_error(Some(why));
+    }
+
+    /// Moves the live file, which must be synced, to the archive and creates
+    /// its successor, which is returned.
+    fn close_live(&mut self) -> Result<File, CloseError> {
+        let target = self.archive.plain_path(self.live.first());
+        let still = |e: std::io::Error| {
+            CloseError::StillOpen(format!(
+                "cannot move {} to {}: {e}",
+                self.path.display(),
+                target.display()
+            ))
+        };
+        let dir = self.archive.dir();
+        std::fs::create_dir_all(dir).map_err(still)?;
+        if target.exists() {
+            return Err(still(std::io::ErrorKind::AlreadyExists.into()));
+        }
+        std::fs::rename(&self.path, &target).map_err(still)?;
+        let parent = self.path.parent().unwrap_or(Path::new("."));
+        let successor = sync_dir(dir).and_then(|()| {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&self.path)?;
+            sync_dir(parent)?;
+            Ok(file)
+        });
+        let file = match successor {
+            Ok(file) => file,
+            Err(e) => {
+                // Moving it back also replaces a successor that got that far.
+                return Err(match std::fs::rename(&target, &self.path) {
+                    Ok(()) => still(e),
+                    Err(again) => CloseError::Lost(format!(
+                        "cannot create a new {} ({e}), nor move the old one back ({again})",
+                        self.path.display()
+                    )),
+                });
+            }
+        };
+        let next = LogIndex::starting(self.live.end(), self.live.tip());
+        self.archive.add(std::mem::replace(&mut self.live, next));
+        self.not_before = 0;
+        Ok(file)
+    }
+}
+
+fn line_of(entry: &AuditEntry) -> Result<Vec<u8>, AuditError> {
+    let mut line = serde_json::to_vec(entry).map_err(|e| AuditError::Io(e.to_string()))?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// Appends entries to a file, one JSON object per line. [`persist`] syncs
 /// each one to disk; [`write_deferred`] leaves that to a [`GroupSync`] shared
 /// by every caller.
@@ -269,21 +552,47 @@ pub fn scan_log(file: &File, keep: usize) -> Result<ScannedLog, AuditError> {
 /// [`write_deferred`]: AuditSink::write_deferred
 #[derive(Debug)]
 pub struct FileSink {
+    /// Of the live file. One that was closed keeps its own, already synced,
+    /// for those who still wait on it.
     group: Arc<GroupSync>,
-    path: PathBuf,
-    index: LogIndex,
+    log: LogFile,
+    /// Set once there is no file to write to any more.
+    lost: Option<String>,
 }
 
 impl FileSink {
     fn write(&mut self, entry: &AuditEntry) -> Result<(), AuditError> {
-        let mut line = serde_json::to_string(entry).map_err(|e| AuditError::Io(e.to_string()))?;
-        line.push('\n');
+        if self.log.is_full() {
+            self.close_live(entry.index)?;
+        }
+        if let Some(why) = &self.lost {
+            return Err(AuditError::Io(why.clone()));
+        }
+        let line = line_of(entry)?;
         // One write per line, under the chain's lock, so lines never
         // interleave.
         let mut file: &File = self.group.file();
-        file.write_all(line.as_bytes())
+        file.write_all(&line)
             .map_err(|e| AuditError::Io(e.to_string()))?;
-        self.index.added(entry, line.len() as u64);
+        self.log.live.added(entry, line.len() as u64);
+        Ok(())
+    }
+
+    /// Closes the live file and goes on in a new one, before entry `next`.
+    fn close_live(&mut self, next: u64) -> Result<(), AuditError> {
+        self.group
+            .file()
+            .sync_all()
+            .map_err(|e| AuditError::Io(e.to_string()))?;
+        if next > 0 {
+            self.group.synced_through(next - 1);
+        }
+        match self.log.close_live() {
+            Ok(file) => self.group = Arc::new(GroupSync::new(Arc::new(file), next)),
+            // Not a reason to refuse entries: they go where they went before.
+            Err(CloseError::StillOpen(why)) => self.log.put_off(why),
+            Err(CloseError::Lost(why)) => self.lost = Some(why),
+        }
         Ok(())
     }
 }
@@ -311,27 +620,38 @@ impl AuditSink for FileSink {
     }
 
     fn read(&self, from: u64, max: usize) -> Result<Vec<AuditEntry>, AuditError> {
-        self.index.read(&self.path, from, max)
+        self.log.read(from, max)
     }
 }
 
-/// Opens (creating if needed) the audit file at `path` and returns a verified
-/// chain that writes every new entry back to it, plus whether a torn final
-/// record had to be discarded.
+/// A log opened with [`open_log`].
+#[derive(Debug)]
+pub struct OpenLog {
+    pub chain: AuditChain,
+    /// A final record cut short by a crash was discarded.
+    pub torn_tail: bool,
+    /// The archived parts. Only their connection to the live file has been
+    /// checked: see [`Archive::check`].
+    pub archive: Arc<Archive>,
+}
+
+/// Opens (creating if needed) the audit log at `path` and returns a verified
+/// chain that writes every new entry back to it. Once the file has
+/// `archive_after` entries it is archived and a new one begun (0: never; what
+/// is archived already is still used).
 ///
 /// Fails, without modifying the file, if the existing log does not verify.
 ///
-/// The file is deliberately NOT opened in append-only mode: on Windows an
-/// append-only handle may not be truncated, which would make crash recovery
-/// (cutting off a torn final record) fail with "Access is denied". Instead it is
-/// opened read+write and positioned at the end before every use.
-pub fn open_persistent(path: &Path) -> Result<(AuditChain, bool), AuditError> {
+/// The file is deliberately NOT opened in append-only mode: it is opened
+/// read+write and positioned at its end, and only the chain writes to it.
+pub fn open_log(path: &Path, archive_after: u64) -> Result<OpenLog, AuditError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| AuditError::Io(e.to_string()))?;
     }
     let io = |e: std::io::Error| AuditError::Io(format!("{}: {e}", path.display()));
+    // Fails now, not at the first entry, if the file cannot be written.
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -339,45 +659,41 @@ pub fn open_persistent(path: &Path) -> Result<(AuditChain, bool), AuditError> {
         .truncate(false)
         .open(path)
         .map_err(io)?;
-
-    // Verifies everything before the file is touched at all.
-    let scan = scan_log(&file, KEEP)?;
-
-    if scan.torn_tail {
-        file.set_len(scan.good_len).map_err(io)?;
-        file.sync_all().map_err(io)?;
-    } else if scan.no_newline {
-        // A complete final record that merely lacks its newline: add it so the
-        // next entry starts on its own line.
-        file.seek(SeekFrom::End(0)).map_err(io)?;
-        file.write_all(b"\n").map_err(io)?;
-        file.sync_data().map_err(io)?;
-    }
+    let (log, found) = LogFile::load(path, archive_after, KEEP)?;
     file.seek(SeekFrom::End(0)).map_err(io)?;
 
-    let index = scan.index;
-    let group = Arc::new(GroupSync::new(Arc::new(file), index.len()));
-    let base = index.len() - scan.newest.len() as u64;
-    let genesis = index.genesis();
+    let archive = log.archive.clone();
+    let genesis = log.genesis();
+    let base = log.len() - found.newest.len() as u64;
     let sink = FileSink {
-        group,
-        // The node may change its working directory; the file stays the same.
-        path: std::path::absolute(path).map_err(io)?,
-        index,
+        group: Arc::new(GroupSync::new(Arc::new(file), log.len())),
+        log,
+        lost: None,
     };
     let chain = AuditChain::resume(
         genesis,
         base,
-        scan.before_newest,
-        scan.newest,
+        found.before_newest,
+        found.newest,
         Box::new(sink),
     );
-    Ok((chain, scan.torn_tail))
+    Ok(OpenLog {
+        chain,
+        torn_tail: found.torn_tail,
+        archive,
+    })
+}
+
+/// [`open_log`] without archiving: the chain, and whether a torn final record
+/// had to be discarded.
+pub fn open_persistent(path: &Path) -> Result<(AuditChain, bool), AuditError> {
+    open_log(path, 0).map(|log| (log.chain, log.torn_tail))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GENESIS_HASH;
 
     fn temp_log() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();

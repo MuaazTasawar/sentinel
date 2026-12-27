@@ -16,16 +16,19 @@
 //!   against the checkpoints if given, and writes all entries as one stream in
 //!   time order, each with the node it came from and its place in that chain.
 //!
+//! Logs are read one entry at a time, their archived parts (phase 63)
+//! included, so how long they are does not matter for memory.
+//!
 //! What a checkpoint cannot show: changes made before it was taken, and
 //! entries cut off since the newest one. How often to take one is the
 //! operator's choice: the last checkpoint bounds what can go unnoticed.
 
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use sentinel_audit::{AuditChain, AuditEntry, Timestamp, parse_log};
+use sentinel_audit::{AuditChain, AuditEntry, AuditError, LogReader, Timestamp, parse_log};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -171,14 +174,14 @@ pub struct CheckpointReport {
 /// the log must reach that length and have that entry there. `node`, if
 /// given, also requires that an anchor names the chain as that node's.
 pub fn check_against(
-    entries: &[AuditEntry],
+    log: &Facts,
     checkpoints: &[Checkpoint],
     node: Option<u64>,
 ) -> anyhow::Result<CheckpointReport> {
-    let Some(first) = entries.first() else {
+    let Some(first) = log.genesis else {
         bail!("the log is empty, so no checkpoint can be checked against it");
     };
-    let genesis = hex(&first.hash);
+    let genesis = hex(&first);
     let mut matched = 0;
     let mut covered_through = 0;
     let mut named = false;
@@ -194,17 +197,16 @@ pub fn check_against(
                 );
             }
             named = true;
-            let at = usize::try_from(a.length).unwrap_or(usize::MAX);
-            if at > entries.len() {
+            if a.length > log.entries {
                 bail!(
                     "checkpoint {} (taken {}) saw {} entries in this log, but it has {}: entries were removed from the end",
                     i + 1,
                     cp.taken_at,
                     a.length,
-                    entries.len()
+                    log.entries
                 );
             }
-            if hex(&entries[at - 1].hash) != a.tip {
+            if log.hash_at(a.length - 1).map(|h| hex(&h)) != Some(a.tip.clone()) {
                 bail!(
                     "checkpoint {} (taken {}) names another entry {} than this log has: the log was rewritten after it",
                     i + 1,
@@ -228,60 +230,177 @@ pub fn check_against(
     })
 }
 
-/// Reads and verifies one node's audit log file. A torn final record (a
-/// crash mid-write) is left out when `allow_torn_tail`, refused otherwise.
-pub fn load_verified(path: &Path, allow_torn_tail: bool) -> anyhow::Result<Vec<AuditEntry>> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    let parsed = parse_log(&raw)
-        .map_err(|e| anyhow::anyhow!("failed to parse {} as an audit log: {e}", path.display()))?;
-    if parsed.torn_tail && !allow_torn_tail {
-        bail!(
-            "the final record in {} is incomplete; rerun with --allow-torn-tail if it was copied while the node was writing or after a crash",
-            path.display()
-        );
+/// What one pass over a verified log keeps of it.
+#[derive(Debug, Default)]
+pub struct Facts {
+    pub entries: u64,
+    pub genesis: Option<[u8; 32]>,
+    pub tip: [u8; 32],
+    /// The final record was cut short, and left out.
+    pub torn_tail: bool,
+    /// The hashes at the positions that were asked for.
+    hashes: BTreeMap<u64, [u8; 32]>,
+}
+
+impl Facts {
+    fn hash_at(&self, index: u64) -> Option<[u8; 32]> {
+        self.hashes.get(&index).copied()
     }
-    let chain = AuditChain::from_entries(parsed.entries);
-    chain
-        .verify()
-        .map_err(|e| anyhow::anyhow!("{}: chain INTEGRITY VIOLATION: {e}", path.display()))?;
-    Ok(chain.entries().to_vec())
+}
+
+/// The positions in a log that the checkpoints name.
+pub fn positions(checkpoints: &[Checkpoint]) -> BTreeSet<u64> {
+    let anchors = checkpoints.iter().flat_map(|cp| &cp.anchors);
+    anchors.filter_map(|a| a.length.checked_sub(1)).collect()
+}
+
+/// A log's entries in order, each verified as it is read.
+enum Entries {
+    File(Box<LogReader>),
+    /// An export as one JSON array, verified as a whole.
+    Export(std::vec::IntoIter<AuditEntry>),
+}
+
+impl Entries {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        let failed = || format!("failed to read {}", path.display());
+        if path.exists() {
+            let file = std::fs::File::open(path).with_context(failed)?;
+            let first = std::io::BufReader::new(file)
+                .bytes()
+                .find(|b| !b.as_ref().is_ok_and(u8::is_ascii_whitespace));
+            if first.transpose().with_context(failed)? == Some(b'[') {
+                let raw = std::fs::read_to_string(path).with_context(failed)?;
+                let parsed = parse_log(&raw).map_err(|e| explain(path, e))?;
+                let chain = AuditChain::from_entries(parsed.entries);
+                chain.verify().map_err(|e| explain(path, e))?;
+                return Ok(Self::Export(chain.entries().to_vec().into_iter()));
+            }
+        }
+        LogReader::open(path)
+            .map(|reader| Self::File(Box::new(reader)))
+            .map_err(|e| explain(path, e))
+    }
+
+    fn next(&mut self, path: &Path) -> anyhow::Result<Option<AuditEntry>> {
+        match self {
+            Self::File(reader) => reader.next().transpose().map_err(|e| explain(path, e)),
+            Self::Export(entries) => Ok(entries.next()),
+        }
+    }
+
+    fn torn_tail(&self) -> bool {
+        matches!(self, Self::File(reader) if reader.torn_tail())
+    }
+}
+
+fn explain(path: &Path, e: AuditError) -> anyhow::Error {
+    let path = path.display();
+    match e {
+        AuditError::Io(e) => anyhow::anyhow!("failed to read the log: {e}"),
+        AuditError::Malformed { .. } => {
+            anyhow::anyhow!("failed to parse {path} as an audit log: {e}")
+        }
+        e => anyhow::anyhow!("{path}: chain INTEGRITY VIOLATION: {e}"),
+    }
+}
+
+/// Reads and verifies the log at `path` from its first entry to its last, the
+/// archived ones included, and remembers the hashes at `positions`.
+pub fn read_facts(path: &Path, positions: &BTreeSet<u64>) -> anyhow::Result<Facts> {
+    let mut entries = Entries::open(path)?;
+    let mut facts = Facts::default();
+    while let Some(entry) = entries.next(path)? {
+        facts.genesis.get_or_insert(entry.hash);
+        facts.entries = entry.index + 1;
+        facts.tip = entry.hash;
+        if positions.contains(&entry.index) {
+            facts.hashes.insert(entry.index, entry.hash);
+        }
+    }
+    facts.torn_tail = entries.torn_tail();
+    Ok(facts)
 }
 
 /// One entry of the merged view.
 #[derive(Debug, Serialize)]
-pub struct MergedEntry<'a> {
+pub struct MergedEntry {
     pub node: u64,
     pub index: u64,
     pub timestamp: String,
-    pub event: &'a str,
+    pub event: String,
     pub hash: String,
 }
 
-/// Every entry of every log, ordered by time, then node, then index. Each
-/// log's own order is kept even where its clock went backwards.
-pub fn merge(logs: &BTreeMap<u64, Vec<AuditEntry>>) -> Vec<MergedEntry<'_>> {
-    // Sort keys use the latest time seen so far in each log, so an entry never
-    // moves ahead of an earlier entry of its own log.
-    let mut keyed = Vec::new();
-    for (&node, entries) in logs {
-        let mut high = i128::MIN;
-        for e in entries {
-            high = high.max(e.timestamp.unix_timestamp_nanos());
-            keyed.push(((high, node, e.index), node, e));
+/// One log on its way into the merged view.
+struct Lane {
+    node: u64,
+    path: PathBuf,
+    entries: Entries,
+    /// How many are still to come. A log in use can have grown since it was
+    /// checked against the checkpoints; what is new stays out.
+    left: u64,
+    /// The next entry, and the latest time seen so far in this log.
+    next: Option<AuditEntry>,
+    high: i128,
+}
+
+impl Lane {
+    fn open(node: u64, path: &Path, length: u64) -> anyhow::Result<Self> {
+        let mut lane = Self {
+            node,
+            path: path.to_owned(),
+            entries: Entries::open(path)?,
+            left: length,
+            next: None,
+            high: i128::MIN,
+        };
+        lane.advance()?;
+        Ok(lane)
+    }
+
+    /// Takes the next entry out and reads the one after it.
+    fn advance(&mut self) -> anyhow::Result<Option<AuditEntry>> {
+        let following = if self.left == 0 {
+            None
+        } else {
+            self.left -= 1;
+            let entry = self.entries.next(&self.path)?;
+            if entry.is_none() {
+                bail!("{} became shorter while it was read", self.path.display());
+            }
+            entry
+        };
+        if let Some(e) = &following {
+            self.high = self.high.max(e.timestamp.unix_timestamp_nanos());
+        }
+        Ok(std::mem::replace(&mut self.next, following))
+    }
+}
+
+/// Every entry of every log, ordered by time, then node. Each log's own order
+/// is kept even where its clock went backwards: an entry counts as no earlier
+/// than the ones before it in its log.
+fn merge(
+    mut lanes: Vec<Lane>,
+    mut each: impl FnMut(MergedEntry) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    while let Some(lane) = lanes
+        .iter_mut()
+        .filter(|l| l.next.is_some())
+        .min_by_key(|l| (l.high, l.node))
+    {
+        if let Some(e) = lane.advance()? {
+            each(MergedEntry {
+                node: lane.node,
+                index: e.index,
+                timestamp: e.timestamp.to_rfc3339(),
+                event: e.event,
+                hash: hex(&e.hash),
+            })?;
         }
     }
-    keyed.sort_by_key(|(k, _, _)| *k);
-    keyed
-        .into_iter()
-        .map(|(_, node, e)| MergedEntry {
-            node,
-            index: e.index,
-            timestamp: e.timestamp.to_rfc3339(),
-            event: &e.event,
-            hash: hex(&e.hash),
-        })
-        .collect()
+    Ok(())
 }
 
 /// `node=path` as given on the command line.
@@ -297,14 +416,15 @@ pub fn parse_log_arg(arg: &str) -> anyhow::Result<(u64, PathBuf)> {
 }
 
 /// `audit merge`: verifies every log (and checks it against the checkpoints,
-/// if given), then writes the merged view as JSON lines. Returns how many
+/// if given), then writes the merged view as JSON lines to what `out` opens,
+/// which is only asked for once every log has passed. Returns how many
 /// entries it wrote.
-pub fn run_merge(
+pub fn run_merge<W: Write>(
     logs: &[(u64, PathBuf)],
     checkpoints: Option<&Path>,
     allow_torn_tail: bool,
-    out: &mut dyn Write,
-) -> anyhow::Result<usize> {
+    out: impl FnOnce() -> anyhow::Result<W>,
+) -> anyhow::Result<u64> {
     if logs.is_empty() {
         bail!("give at least one log, as --log NODE=PATH");
     }
@@ -312,29 +432,61 @@ pub fn run_merge(
         Some(p) => Some(read_checkpoints(p)?.0),
         None => None,
     };
-    let mut all = BTreeMap::new();
+    let positions = positions(checkpoints.as_deref().unwrap_or_default());
+    let mut lengths = BTreeMap::new();
     for (node, path) in logs {
-        let entries = load_verified(path, allow_torn_tail)?;
+        let facts = read_facts(path, &positions)?;
+        if facts.torn_tail && !allow_torn_tail {
+            bail!(
+                "the final record in {} is incomplete; rerun with --allow-torn-tail if it was copied while the node was writing or after a crash",
+                path.display()
+            );
+        }
         if let Some(cps) = &checkpoints {
-            check_against(&entries, cps, Some(*node))
+            check_against(&facts, cps, Some(*node))
                 .with_context(|| format!("node {node}'s log ({})", path.display()))?;
         }
-        if all.insert(*node, entries).is_some() {
+        if lengths.insert(*node, facts.entries).is_some() {
             bail!("node {node} is given twice");
         }
     }
-    let merged = merge(&all);
-    for e in &merged {
-        serde_json::to_writer(&mut *out, e)?;
+    let lanes = logs
+        .iter()
+        .map(|(node, path)| Lane::open(*node, path, lengths[node]))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut out = out()?;
+    let mut written = 0;
+    merge(lanes, |e| {
+        serde_json::to_writer(&mut out, &e)?;
         out.write_all(b"\n")?;
-    }
+        written += 1;
+        Ok(())
+    })?;
     out.flush()?;
-    Ok(merged.len())
+    Ok(written)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn facts(entries: &[AuditEntry]) -> Facts {
+        Facts {
+            entries: entries.len() as u64,
+            genesis: entries.first().map(|e| e.hash),
+            tip: entries.last().map(|e| e.hash).unwrap_or_default(),
+            torn_tail: false,
+            hashes: entries.iter().map(|e| (e.index, e.hash)).collect(),
+        }
+    }
+
+    fn merge_to(
+        logs: &[(u64, PathBuf)],
+        checkpoints: Option<&Path>,
+        out: &mut Vec<u8>,
+    ) -> anyhow::Result<u64> {
+        run_merge(logs, checkpoints, false, || Ok(out))
+    }
 
     fn chain(n: usize, tag: &str) -> Vec<AuditEntry> {
         let mut c = AuditChain::new();
@@ -370,7 +522,7 @@ mod tests {
             checkpoint(vec![anchor_of(1, &log[..7]), anchor_of(2, &chain(3, "b"))]),
         ];
         assert_eq!(
-            check_against(&log, &cps, Some(1)).unwrap(),
+            check_against(&facts(&log), &cps, Some(1)).unwrap(),
             CheckpointReport {
                 matched: 2,
                 covered_through: 7
@@ -383,7 +535,7 @@ mod tests {
         let log = chain(10, "a");
         let cps = vec![checkpoint(vec![anchor_of(1, &log[..7])])];
         // Cut back to before the checkpoint: the chain alone still verifies.
-        let err = check_against(&log[..6], &cps, None)
+        let err = check_against(&facts(&log[..6]), &cps, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("removed from the end"), "{err}");
@@ -393,25 +545,29 @@ mod tests {
         rebuilt.append("forged 6");
         rebuilt.append("forged 7");
         assert!(rebuilt.verify().is_ok());
-        let err = check_against(rebuilt.entries(), &cps, None)
+        let err = check_against(&facts(rebuilt.entries()), &cps, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("rewritten after it"), "{err}");
         // Exactly at the checkpoint passes.
-        assert!(check_against(&log[..7], &cps, None).is_ok());
+        assert!(check_against(&facts(&log[..7]), &cps, None).is_ok());
     }
 
     #[test]
     fn a_log_no_checkpoint_holds_or_held_for_another_node_is_refused() {
         let log = chain(5, "a");
         let other = checkpoint(vec![anchor_of(1, &chain(5, "b"))]);
-        let err = check_against(&log, &[other], None).unwrap_err().to_string();
+        let err = check_against(&facts(&log), &[other], None)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no checkpoint holds this log"), "{err}");
         let cps = vec![checkpoint(vec![anchor_of(2, &log)])];
-        let err = check_against(&log, &cps, Some(1)).unwrap_err().to_string();
+        let err = check_against(&facts(&log), &cps, Some(1))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("node 2's, not node 1's"), "{err}");
-        assert!(check_against(&log, &cps, Some(2)).is_ok());
-        assert!(check_against(&[], &cps, None).is_err());
+        assert!(check_against(&facts(&log), &cps, Some(2)).is_ok());
+        assert!(check_against(&facts(&[]), &cps, None).is_err());
     }
 
     #[test]
@@ -478,12 +634,78 @@ mod tests {
             }
             c.entries().to_vec()
         };
-        let mut logs = BTreeMap::new();
+        let lane = |node, entries: Vec<AuditEntry>| {
+            let mut lane = Lane {
+                node,
+                path: PathBuf::new(),
+                left: entries.len() as u64,
+                entries: Entries::Export(entries.into_iter()),
+                next: None,
+                high: i128::MIN,
+            };
+            lane.advance().unwrap();
+            lane
+        };
         // Node 2's clock steps back at its third entry.
-        logs.insert(1, mk(&[10, 20, 30], "one"));
-        logs.insert(2, mk(&[15, 25, 12], "two"));
-        let order: Vec<(u64, u64)> = merge(&logs).iter().map(|e| (e.node, e.index)).collect();
+        let lanes = vec![
+            lane(2, mk(&[15, 25, 12], "two")),
+            lane(1, mk(&[10, 20, 30], "one")),
+        ];
+        let mut order = Vec::new();
+        merge(lanes, |e| {
+            order.push((e.node, e.index));
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(order, vec![(1, 0), (2, 0), (1, 1), (2, 1), (2, 2), (1, 2)]);
+    }
+
+    /// A node's log with archived parts, next to a short one and an export.
+    #[test]
+    fn archived_parts_are_merged_and_checked_like_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = sentinel_audit::open_log(&path, 1000).unwrap();
+        for i in 0..3500 {
+            let _ = log.chain.append_deferred(format!("long {i}"));
+        }
+        log.archive.wait_idle();
+        let entries = log.chain.page(0, usize::MAX).unwrap();
+        let export = dir.path().join("export.json");
+        let short = chain(20, "short");
+        std::fs::write(&export, serde_json::to_string_pretty(&short).unwrap()).unwrap();
+        let logs = vec![(1, path.clone()), (2, export)];
+
+        let cps = dir.path().join("cp.jsonl");
+        // One anchor in an archived part, one at the end.
+        for upto in [&entries[..701], &entries[..]] {
+            append_checkpoint(&cps, 1, vec![anchor_of(1, upto), anchor_of(2, &short)]).unwrap();
+        }
+        let mut out = Vec::new();
+        assert_eq!(merge_to(&logs, Some(&cps), &mut out).unwrap(), 3520);
+        let mut next = BTreeMap::from([(1, 0), (2, 0)]);
+        for line in String::from_utf8(out).unwrap().lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let at = next.get_mut(&v["node"].as_u64().unwrap()).unwrap();
+            assert_eq!(v["index"], *at);
+            *at += 1;
+        }
+        assert_eq!(next, BTreeMap::from([(1, 3500), (2, 20)]));
+
+        // Another entry at an archived position than the checkpoint names.
+        let mut wrong = anchor_of(1, &entries[..701]);
+        wrong.tip = hex(&entries[0].hash);
+        let bad = dir.path().join("bad.jsonl");
+        append_checkpoint(&bad, 1, vec![wrong, anchor_of(2, &short)]).unwrap();
+        let err = merge_to(&logs, Some(&bad), &mut Vec::new()).unwrap_err();
+        assert!(format!("{err:#}").contains("another entry 700"), "{err:#}");
+
+        // Without the archive the log is not whole.
+        std::fs::remove_dir_all(sentinel_audit::archive_dir(&path)).unwrap();
+        let mut out = Vec::new();
+        let err = merge_to(&logs, None, &mut out).unwrap_err();
+        assert!(format!("{err:#}").contains("are missing"), "{err:#}");
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -501,7 +723,7 @@ mod tests {
         let (a, b) = (chain(4, "a"), chain(3, "b"));
         let logs = vec![(1, write("1.jsonl", &a)), (2, write("2.jsonl", &b))];
         let mut out = Vec::new();
-        assert_eq!(run_merge(&logs, None, false, &mut out).unwrap(), 7);
+        assert_eq!(merge_to(&logs, None, &mut out).unwrap(), 7);
         let lines: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -516,12 +738,12 @@ mod tests {
 
         let cps = dir.path().join("cp.jsonl");
         append_checkpoint(&cps, 1, vec![anchor_of(1, &a), anchor_of(2, &b[..2])]).unwrap();
-        assert!(run_merge(&logs, Some(&cps), false, &mut Vec::new()).is_ok());
+        assert!(merge_to(&logs, Some(&cps), &mut Vec::new()).is_ok());
         // Node 2's log cut back past its checkpoint.
         let cut = vec![(1, logs[0].1.clone()), (2, write("2cut.jsonl", &b[..1]))];
         let err = format!(
             "{:#}",
-            run_merge(&cut, Some(&cps), false, &mut Vec::new()).unwrap_err()
+            merge_to(&cut, Some(&cps), &mut Vec::new()).unwrap_err()
         );
         assert!(
             err.contains("node 2's log") && err.contains("removed"),
@@ -529,19 +751,18 @@ mod tests {
         );
         // Logs swapped between nodes.
         let swapped = vec![(1, logs[1].1.clone()), (2, logs[0].1.clone())];
-        assert!(run_merge(&swapped, Some(&cps), false, &mut Vec::new()).is_err());
+        assert!(merge_to(&swapped, Some(&cps), &mut Vec::new()).is_err());
         // A tampered log fails before anything is written.
         let mut t = a.clone();
         t[1].event = "changed".into();
         let bad = vec![(1, write("t.jsonl", &t))];
         let mut out = Vec::new();
-        assert!(run_merge(&bad, None, false, &mut out).is_err());
+        assert!(merge_to(&bad, None, &mut out).is_err());
         assert!(out.is_empty());
         assert!(
-            run_merge(
+            merge_to(
                 &[(1, logs[0].1.clone()), (1, logs[0].1.clone())],
                 None,
-                false,
                 &mut Vec::new()
             )
             .is_err()

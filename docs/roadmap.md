@@ -21,7 +21,8 @@ Everything planned is done except OCSP, which was left out on purpose: revocatio
 - [x] A node that lost its disk and is started again without being removed does not count (phase 60, [§11.15](testing.md#1115-a-node-started-again-without-its-disk-phase-60)).
 - [x] A live cluster upgraded from v0.2.1 and v0.2.2 while clients write (phase 61, [§11.16](testing.md#1116-upgrading-a-live-cluster-phase-61)).
 - [x] A long run that watches for growth, and only the newest audit entries kept in memory (phase 62, [§11.17](testing.md#1117-a-long-run-phase-62)).
-- [ ] Archiving old audit entries: the logs grow for ever, and a restart takes longer with them.
+- [x] Old audit entries are archived: compressed, still one chain, so a restart no longer takes longer as the log grows (phase 63, [§5.26](concepts.md#526-archiving-old-audit-entries-phase-63), [§11.18](testing.md#1118-archived-audit-logs-phase-63)).
+- [ ] Moving archived audit entries to other storage: nothing is deleted, so the logs still grow, about five times more slowly.
 - [x] Bind every stored value to its secret name with AES-GCM associated data (phase 31).
 - [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).
 - [x] Bulk upgrade of legacy values: `POST /sys/rewrap` / `sentinel-cli rewrap` with a replicated compare-and-swap (phase 33).

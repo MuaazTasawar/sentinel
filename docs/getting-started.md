@@ -153,6 +153,8 @@ $CLI verify data/node1.audit.jsonl
 $CLI verify data/node1.audit.jsonl --expect-tip <hash shown on the dashboard earlier>
 ```
 
+Old entries are compressed into `data/node1.audit.jsonl.archive/` ([§5.26](concepts.md#526-archiving-old-audit-entries-phase-63)). `verify` reads them too. Always copy or back up the two together.
+
 To check the logs from outside the cluster, take a checkpoint on a schedule and keep the file elsewhere, then check the logs against it or merge them into one view ([§5.21](concepts.md#521-audit-checkpoints-outside-the-cluster-and-one-merged-view-phase-54)):
 
 ```bash
@@ -210,7 +212,7 @@ scrape_configs:
       - targets: ["node1:8443"]
 ```
 
-Notes: every request needs a client certificate, so a plain HTTP probe (such as a Kubernetes `httpGet`) cannot call these routes; use a probe that can present a certificate. `/readyz` says whether *this node* should receive traffic (unsealed, audit log writable, Raft responding); it does not prove that the cluster has a leader. Useful alerts: `sentinel_sealed == 1`, `sentinel_audit_healthy == 0`, `sentinel_raft_responsive == 0`, an increase in `sentinel_auto_seals_total` or `sentinel_unseal_failures_total`, any increase in `sentinel_secret_legacy_envelope_reads_total` after legacy values were thought gone, a rapid increase in `sentinel_authz_denials_total`, any increase in `sentinel_revoked_refusals_total` (a revoked certificate is still in use), and `sentinel_crl_problem == 1` (a new revocation list was refused, or the one in force needs renewing).
+Notes: every request needs a client certificate, so a plain HTTP probe (such as a Kubernetes `httpGet`) cannot call these routes; use a probe that can present a certificate. `/readyz` says whether *this node* should receive traffic (unsealed, audit log writable, Raft responding); it does not prove that the cluster has a leader. Useful alerts: `sentinel_sealed == 1`, `sentinel_audit_healthy == 0`, `sentinel_audit_archive_problem == 1` (old audit entries were changed, are missing, or could not be archived), `sentinel_raft_responsive == 0`, an increase in `sentinel_auto_seals_total` or `sentinel_unseal_failures_total`, any increase in `sentinel_secret_legacy_envelope_reads_total` after legacy values were thought gone, a rapid increase in `sentinel_authz_denials_total`, any increase in `sentinel_revoked_refusals_total` (a revoked certificate is still in use), and `sentinel_crl_problem == 1` (a new revocation list was refused, or the one in force needs renewing).
 
 Snapshot metrics (numbers only): `sentinel_raft_snapshot_index` (gauge; the log index the Raft log is trimmed to, 0 = never) and the counters `sentinel_raft_snapshots_taken_total`, `sentinel_raft_snapshots_installed_total` and `sentinel_raft_snapshots_sent_total`.
 

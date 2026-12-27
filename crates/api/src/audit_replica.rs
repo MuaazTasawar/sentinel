@@ -21,17 +21,18 @@
 //!   tries again the next round.
 //! * A peer that starts a new log (another first entry) is not a problem:
 //!   the old copy is kept as `node-<id>.<n>.jsonl` and a new one starts.
+//! * A copy that grows long is archived like the node's own log (phase 63), in
+//!   `node-<id>.jsonl.archive/`.
 //!
 //! What a copy cannot hold: the entries a node wrote since the last round
 //! before it was lost.
 
 use std::collections::BTreeMap;
-use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use sentinel_audit::{AuditEntry, LogIndex, scan_log, verify_extends};
+use sentinel_audit::{AuditEntry, LogFile, archive_dir, verify_extends};
 use serde::{Deserialize, Serialize};
 
 use crate::audit_anchor::hex;
@@ -89,14 +90,14 @@ pub async fn serve_audit_log(
 /// What this node holds of one peer's log.
 #[derive(Debug, Default)]
 struct Held {
-    /// How long the copy is, its first and last hash, and where its entries are.
-    index: LogIndex,
+    /// How long the copy is, its first and last hash, and where its entries
+    /// are. `None` until it is loaded from disk (a copy that does not load is
+    /// left alone).
+    log: Option<LogFile>,
     /// The last problem reported, if it is not solved yet.
     problem: Option<String>,
     /// Old copies kept because the peer started a new log.
     archived: u32,
-    /// Loaded from disk yet (a copy that does not load is left alone).
-    loaded: bool,
 }
 
 /// The copies this node keeps, and what it knows about each.
@@ -104,13 +105,16 @@ struct Held {
 pub struct AuditReplicas {
     /// `None`: replication is off on this node.
     dir: Option<PathBuf>,
+    /// How many entries of a copy to archive at a time (0: none).
+    archive_after: u64,
     held: StdMutex<BTreeMap<u64, Held>>,
 }
 
 impl AuditReplicas {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, archive_after: u64) -> Self {
         Self {
             dir: Some(dir),
+            archive_after,
             held: Default::default(),
         }
     }
@@ -139,11 +143,12 @@ impl AuditReplicas {
         let copies: Vec<serde_json::Value> = held
             .iter()
             .map(|(node, h)| {
+                let log = h.log.as_ref().filter(|l| !l.is_empty());
                 serde_json::json!({
                     "node": node,
-                    "entries": h.index.len(),
-                    "genesis": h.index.genesis().map(|g| hex(&g)),
-                    "tip": h.index.genesis().map(|_| hex(&h.index.tip())),
+                    "entries": log.map_or(0, |l| l.len()),
+                    "genesis": log.and_then(|l| l.genesis()).map(|g| hex(&g)),
+                    "tip": log.map(|l| hex(&l.tip())),
                     "archived": h.archived,
                     "problem": h.problem,
                 })
@@ -157,70 +162,42 @@ impl AuditReplicas {
     }
 }
 
-/// Reads and verifies a copy on disk. A final record cut short (a crash
-/// mid-write) is removed from the file; anything else that does not verify is
-/// an error, and the file is left as it is.
-fn load(path: &Path) -> Result<LogIndex, String> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LogIndex::default()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    let scan =
-        scan_log(&file, 0).map_err(|e| format!("{} does not verify: {e}", path.display()))?;
-    drop(file);
-    if scan.torn_tail || scan.no_newline {
-        let repair = || {
-            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
-            if scan.torn_tail {
-                file.set_len(scan.good_len)?;
-            } else {
-                file.seek(std::io::SeekFrom::End(0))?;
-                file.write_all(b"\n")?;
-            }
-            file.sync_all()
-        };
-        repair().map_err(|e| format!("cannot repair {}: {e}", path.display()))?;
-    }
-    Ok(scan.index)
+/// Reads and verifies a copy on disk, its archived part included. A final
+/// record cut short (a crash mid-write) is removed from the file; anything
+/// else that does not verify is an error, and the files are left as they are.
+fn load(path: &Path, archive_after: u64) -> Result<LogFile, String> {
+    let log = LogFile::open(path, archive_after)
+        .map_err(|e| format!("{} does not verify: {e}", path.display()))?;
+    log.archive().check().map_err(|e| e.to_string())?;
+    Ok(log)
 }
 
-/// Adds entries to a copy: to the file, and then to `index`.
-fn append(path: &Path, index: &mut LogIndex, entries: &[AuditEntry]) -> Result<(), String> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let mut text = String::new();
-    let mut sizes = Vec::with_capacity(entries.len());
-    for e in entries {
-        let before = text.len();
-        text.push_str(&serde_json::to_string(e).expect("an audit entry always serializes"));
-        text.push('\n');
-        sizes.push((text.len() - before) as u64);
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_data())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    for (e, size) in entries.iter().zip(sizes) {
-        index.added(e, size);
-    }
-    Ok(())
-}
-
-/// The first free `node-<id>.<n>.jsonl` name, for an old copy.
-fn archive(dir: &Path, peer: u64) -> Result<PathBuf, String> {
+/// Gives an old copy the first free `node-<id>.<n>.jsonl` name, and its
+/// archived part the name that goes with it.
+fn set_aside(dir: &Path, peer: u64) -> Result<PathBuf, String> {
+    let path = AuditReplicas::path(dir, peer);
     for n in 1u32.. {
         let target = dir.join(format!("node-{peer}.{n}.jsonl"));
-        if !target.exists() {
-            std::fs::rename(AuditReplicas::path(dir, peer), &target)
-                .map_err(|e| format!("cannot keep the old copy as {}: {e}", target.display()))?;
-            return Ok(target);
+        if target.exists() || archive_dir(&target).exists() {
+            continue;
         }
+        let keep = |from: &Path, to: &Path| {
+            // Either may not exist: a short copy has no archived part.
+            if !from.exists() {
+                return Ok(());
+            }
+            std::fs::rename(from, to)
+                .map_err(|e| format!("cannot keep the old copy as {}: {e}", to.display()))
+        };
+        // In this order a crash in between leaves a copy that still loads, so
+        // the next round sets the rest aside too, under the next number.
+        keep(&path, &target)?;
+        if let Err(e) = keep(&archive_dir(&path), &archive_dir(&target)) {
+            // Together again, for the next round to try.
+            let _ = keep(&target, &path);
+            return Err(e);
+        }
+        return Ok(target);
     }
     unreachable!("u32 names run out first")
 }
@@ -250,32 +227,33 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
     // done where it holds up neither requests nor `report`.
     let have = {
         let mut all = state.audit_replicas.held.lock().unwrap();
-        all.entry(peer).or_default().loaded
+        all.entry(peer).or_default().log.clone()
     };
-    let read = if have {
-        Ok(None)
-    } else {
-        let path = path.clone();
-        match tokio::task::spawn_blocking(move || load(&path)).await {
-            Ok(index) => index.map(Some),
-            Err(e) => Err(e.to_string()),
+    let read = match have {
+        Some(log) => Ok(log),
+        None => {
+            let (path, after) = (path.clone(), state.audit_replicas.archive_after);
+            tokio::task::spawn_blocking(move || load(&path, after))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
         }
     };
-    let loaded = read.map(|index| {
-        let mut all = state.audit_replicas.held.lock().unwrap();
-        let held = all.entry(peer).or_default();
-        if let Some(index) = index {
-            held.index = index;
-            held.loaded = true;
-        }
-        (held.index.len(), held.index.tip(), held.index.genesis())
-    });
-    let (held_len, held_tip, held_genesis) = match loaded {
-        Ok(h) => h,
+    // Only this task changes the copy, so what it holds stays true below.
+    let held_log = match read {
+        Ok(log) => log,
         Err(e) => {
             return report(state, peer, format!("this node's copy cannot be used: {e}")).await;
         }
     };
+    state
+        .audit_replicas
+        .held
+        .lock()
+        .unwrap()
+        .entry(peer)
+        .or_default()
+        .log = Some(held_log.clone());
+    let (held_len, held_tip, held_genesis) = (held_log.len(), held_log.tip(), held_log.genesis());
 
     let from = held_len.saturating_sub(1);
     let page = match state.audit_fetcher.fetch_audit(peer, from, MAX_PAGE).await {
@@ -301,7 +279,10 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
         && held_genesis != genesis
     {
         // A new log: keep the old copy, start a new one next round.
-        let kept = match archive(dir, peer) {
+        let archive = held_log.archive().clone();
+        // Its files cannot be moved while they are written.
+        let _ = tokio::task::spawn_blocking(move || archive.wait_idle()).await;
+        let kept = match set_aside(dir, peer) {
             Ok(p) => p,
             Err(e) => return report(state, peer, e).await,
         };
@@ -312,7 +293,7 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
         {
             let mut all = state.audit_replicas.held.lock().unwrap();
             let held = all.entry(peer).or_default();
-            held.index = LogIndex::default();
+            held.log = None;
             held.problem = None;
             held.archived += 1;
         }
@@ -386,12 +367,7 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
     {
         let at = anchor.length.saturating_sub(1);
         let known = if at < held_len {
-            let index = {
-                let all = state.audit_replicas.held.lock().unwrap();
-                all.get(&peer).map(|h| h.index.clone())
-            }
-            .unwrap_or_default();
-            match index.read(&path, at, 1) {
+            match held_log.read(at, 1) {
                 Ok(found) => found.first().map(|e| e.hash),
                 Err(e) => {
                     return report(
@@ -419,19 +395,20 @@ pub async fn sync_peer(state: &AppState, peer: u64) -> Outcome {
         }
     }
 
-    let written = {
-        let mut all = state.audit_replicas.held.lock().unwrap();
-        let held = all.entry(peer).or_default();
-        let written = append(&path, &mut held.index, fresh);
-        if written.is_err() {
-            // Part of it may be in the file: the next round reads the copy
-            // again, which cuts off an unfinished entry.
-            held.loaded = false;
-        }
-        written
-    };
+    let mut log = held_log;
+    let written = log.append(fresh);
+    // Part of it may be in the file: the next round then reads the copy again,
+    // which cuts off an unfinished entry.
+    state
+        .audit_replicas
+        .held
+        .lock()
+        .unwrap()
+        .entry(peer)
+        .or_default()
+        .log = written.is_ok().then_some(log);
     if let Err(e) = written {
-        return report(state, peer, e).await;
+        return report(state, peer, format!("cannot write this node's copy: {e}")).await;
     }
     let mut all = state.audit_replicas.held.lock().unwrap();
     let held = all.entry(peer).or_default();
@@ -552,7 +529,7 @@ mod tests {
         let (mut state, d) = unsealed_state().await;
         let dir = tempfile::tempdir().unwrap();
         let peers = Arc::new(Peers::default());
-        state.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf()));
+        state.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf(), 0));
         state.audit_fetcher = peers.clone();
         (state, d, dir, peers)
     }
@@ -585,7 +562,7 @@ mod tests {
 
         // A fresh start of this node reads the copy back and carries on.
         let (mut again, _d2) = unsealed_state().await;
-        again.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf()));
+        again.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf(), 0));
         again.audit_fetcher = peers.clone();
         peer.append("two 7");
         set(&peers, 2, peer.entries());
@@ -718,6 +695,80 @@ mod tests {
         );
     }
 
+    /// Archived copies: made while copying, checked after a restart, compared
+    /// with an anchor, and set aside as a whole.
+    #[tokio::test]
+    async fn a_long_copy_is_archived_and_stays_with_its_archive() {
+        let (mut state, _d, dir, peers) = setup().await;
+        let fresh = || Arc::new(AuditReplicas::new(dir.path().to_path_buf(), 1000));
+        state.audit_replicas = fresh();
+        let mut peer = log("two", 4500);
+        set(&peers, 2, peer.entries());
+        run_pages(&state).await;
+        let path = AuditReplicas::path(dir.path(), 2);
+        let idle = |state: &AppState| {
+            let held = state.audit_replicas.held.lock().unwrap();
+            let archive = held[&2].log.as_ref().unwrap().archive().clone();
+            archive.wait_idle();
+            (archive.parts(), archive.error())
+        };
+        let (parts, error) = idle(&state);
+        assert!(parts == 2 && error.is_none(), "{parts} parts, {error:?}");
+        let all = |path: &Path| -> Result<Vec<AuditEntry>, _> {
+            sentinel_audit::LogReader::open(path).unwrap().collect()
+        };
+        assert_eq!(all(&path).unwrap().len(), 4500);
+        assert_eq!(state.audit_replicas.report()["copies"][0]["entries"], 4500);
+
+        // After a restart, with an anchor in the archived part.
+        state.audit_replicas = fresh();
+        peer.append("two 4500");
+        set(&peers, 2, peer.entries());
+        for right in [false, true] {
+            let anchor = crate::audit_anchor::Anchor {
+                node: 2,
+                genesis: peer.genesis().unwrap(),
+                length: 701,
+                tip: if right {
+                    peer.entries()[700].hash
+                } else {
+                    [7; 32]
+                },
+            };
+            let bytes = serde_json::to_vec(&anchor).unwrap();
+            let key = crate::audit_anchor::key(2);
+            state.storage.put(&key, bytes).await.unwrap();
+            match sync_peer(&state, 2).await {
+                Outcome::Copied(1) => assert!(right),
+                Outcome::Problem(p) => assert!(!right && p.contains("another entry 700"), "{p}"),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // A changed archive: the copy is not used, and not written to.
+        let part = archive_dir(&path).join("000000000000.jsonl.gz");
+        let good = std::fs::read(&part).unwrap();
+        std::fs::write(&part, &good[..good.len() - 9]).unwrap();
+        state.audit_replicas = fresh();
+        let Outcome::Problem(p) = sync_peer(&state, 2).await else {
+            panic!("a damaged archive must be a problem");
+        };
+        assert!(p.contains("cannot be used") && p.contains("SHA-256"), "{p}");
+        std::fs::write(&part, &good).unwrap();
+        assert_eq!(sync_peer(&state, 2).await, Outcome::Copied(0));
+        assert_eq!(state.audit_replicas.problems(), 0);
+
+        // The peer starts over: both halves are kept, under one name.
+        set(&peers, 2, log("new", 3).entries());
+        assert_eq!(
+            sync_peer(&state, 2).await,
+            Outcome::StartedOver("node-2.1.jsonl".into())
+        );
+        assert_eq!(sync_peer(&state, 2).await, Outcome::Copied(3));
+        assert_eq!(all(&path).unwrap().len(), 3);
+        assert_eq!(all(&dir.path().join("node-2.1.jsonl")).unwrap().len(), 4501);
+    }
+
     #[tokio::test]
     async fn a_copy_that_disagrees_with_the_cluster_anchor_is_a_problem() {
         let (state, _d, _dir, peers) = setup().await;
@@ -767,7 +818,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, text.trim_end()).unwrap();
         let (mut again, _d2) = unsealed_state().await;
-        again.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf()));
+        again.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf(), 0));
         again.audit_fetcher = peers.clone();
 
         for (at, right) in [(700usize, true), (700, false), (2499, true), (2500, false)] {
@@ -860,7 +911,7 @@ mod tests {
 
         // A copy changed on disk does not verify: reported, never written to.
         let (mut other, _d2) = unsealed_state().await;
-        other.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf()));
+        other.audit_replicas = Arc::new(AuditReplicas::new(dir.path().to_path_buf(), 0));
         other.audit_fetcher = peers.clone();
         let damaged = std::fs::read_to_string(&path)
             .unwrap()

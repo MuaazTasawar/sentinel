@@ -1,4 +1,5 @@
 mod audit_anchor;
+mod audit_archive;
 mod audit_replica;
 mod auto_unseal;
 mod aws_kms;
@@ -185,13 +186,22 @@ async fn main() -> anyhow::Result<()> {
     // and the existing file is verified before anything else runs. A log that
     // fails verification is refused, never quietly replaced.
     let audit_path = cfg.audit_path();
-    let (mut chain, recovered_torn_tail) = sentinel_audit::open_persistent(&audit_path).map_err(|e| {
+    let opened = sentinel_audit::open_log(&audit_path, cfg.audit_archive_entries()?).map_err(|e| {
         anyhow::anyhow!(
             "the audit log {} failed to open or verify: {e}. Refusing to start. Investigate, and move the file aside only once you have preserved it as evidence",
             audit_path.display()
         )
     })?;
-    if recovered_torn_tail {
+    let mut chain = opened.chain;
+    if opened.archive.entries() > 0 {
+        tracing::info!(
+            archived = opened.archive.entries(),
+            parts = opened.archive.parts(),
+            dir = %opened.archive.dir().display(),
+            "part of the audit log is archived; it is verified in the background"
+        );
+    }
+    if opened.torn_tail {
         tracing::warn!(
             "the audit log ended in an incomplete record (a crash mid-write); it was discarded"
         );
@@ -347,8 +357,9 @@ async fn main() -> anyhow::Result<()> {
         peers: peer_directory,
         leader_forwarder,
         audit_anchor: Default::default(),
+        audit_archive: Arc::new(audit_archive::ArchiveStatus::new(opened.archive)),
         audit_replicas: Arc::new(if cfg.audit_replication_interval_secs > 0 {
-            audit_replica::AuditReplicas::new(cfg.audit_replica_dir())
+            audit_replica::AuditReplicas::new(cfg.audit_replica_dir(), cfg.audit_archive_entries()?)
         } else {
             audit_replica::AuditReplicas::default()
         }),
@@ -359,6 +370,7 @@ async fn main() -> anyhow::Result<()> {
         allow_legacy_envelopes: cfg.allow_legacy_envelopes,
         linearizable_reads: cfg.linearizable_reads,
     };
+    audit_archive::spawn(app_state.clone());
     if cfg.audit_anchor_interval_secs > 0 {
         audit_anchor::spawn(
             app_state.clone(),

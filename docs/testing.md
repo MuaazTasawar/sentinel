@@ -30,15 +30,15 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-crypto` | 41 + 8 property |
 | `sentinel-codec` | 7 |
 | `sentinel-storage` | 10 |
-| `sentinel-audit` | 35 + 5 |
+| `sentinel-audit` | 49 + 5 |
 | `sentinel-consensus` | 195 |
 | `sentinel-anomaly` | 18 |
-| `sentinel-node` | 247 |
+| `sentinel-node` | 250 |
 | `sentinel-sim` | 27 + 8 + 8 + 2 + 7 + 8 |
-| `sentinel-cli` | 75 + 2 |
+| `sentinel-cli` | 76 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 703 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 721 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -397,10 +397,11 @@ The other scenarios on this version: the default set 108 of 108, `replace` 17 of
 
 ### 11.16 Upgrading a live cluster (phase 61)
 
-`cluster-test.ps1 -Scenario upgrade -OldBinDir <folder>` (19 checks) sets up three real nodes with an earlier release and moves them to this version one by one, while nine clients work:
+`cluster-test.ps1 -Scenario upgrade -OldBinDir <folder>` (20 checks) sets up three real nodes with an earlier release and moves them to this version one by one, while nine clients work:
 
 - they write new keys, overwrite and delete them, on any node, and read them back with `?consistent=true`, which must return what was last acknowledged;
 - a follower is upgraded, **taken back to the old version**, and upgraded again; then the leader; then the last node, which is first frozen until it needs a snapshot from a leader of the new version;
+- once no node has to go back any more, the audit logs are archived every 1,000 entries (since phase 63), and every node must have archived some, those written by the old version included;
 - at the end every node must hold the result of every acknowledged write and delete, and no audit log may report a command it could not decode;
 - finally one node loses its data, and must be recognized ([§11.15](#1115-a-node-started-again-without-its-disk-phase-60)) in a cluster that began without that protection.
 
@@ -431,10 +432,37 @@ What was behind them:
 - **A restart takes longer as the audit log grows**, by design: a node verifies its whole log before it answers. About 450,000 entries (163 MB) took 7 s with a debug build. The script now reports this and no longer fails on it. The copies of the other nodes' logs are verified too, and that used to hold up requests; it now happens in the background.
 - **Memory is not a leak, as far as could be measured.** Node 1 went from 38 MB after half an hour to 46 MB after eight and a half hours, and stayed there for the last three. Counted inside the program, what it uses moved between 13 and 20 MB for an hour, with no trend. The rest is memory it has freed and the allocator keeps. The limit was raised from 15% to 25%: that passes the twelve hours (21%), and still fails both recorded runs of the version without the fix.
 
-**What still grows, on purpose:** the audit logs, 727 MB a day on each node at this load (its own and two copies). Nothing archives or removes old entries.
+**What still grows, on purpose:** the audit logs, 727 MB a day on each node at this load (its own and two copies). Since phase 63 old entries are compressed ([§11.18](#1118-archived-audit-logs-phase-63)); nothing removes them.
 
 **Use a machine that does nothing else.** The response-time checks cannot tell a slower node from a busier computer. The final version ran twice for 13 minutes on a Windows desktop in use, with the same seed. The first run failed the three response-time checks (writes from 48 ms, rising by 33 ms); the second passed all 24. In the second, a fixed piece of computing was timed alongside and took between 133 and 1,084 ms, so the desktop's own speed varied that much. It was not timed in the first, so that this was the cause there is likely, not shown; 16,000 reads on that run's data afterwards showed no slowdown.
 
 **Use an hour or more.** Under a much heavier load (24 clients without a pause) memory still climbed from 76 to 118 MB within 11 minutes, which the check calls a failure. In a second run like it, the allocator reported 28 MB in use after three minutes and 29 MB after six. How high it goes under such a load was not measured.
 
 **Not verified:** more than twelve hours, several hosts, release builds, and a large store. The database may use up to 1 GiB for its cache ([§9](configuration.md#9-configuration)); the test's store is far too small to show that.
+
+### 11.18 Archived audit logs (phase 63)
+
+**What it gains.** 500,000 entries on one Windows desktop, release build, one run:
+
+| | One file | Archived every 100,000 |
+|---|---|---|
+| Opening the log at a start | 2.1 to 2.2 s, and more with every entry | 0.4 s, however long the log is |
+| On disk | 188 MB | 65 MB, 38 of them the live file |
+| Reading one old entry | 0.1 ms | 0.6 ms |
+| The slowest append | 2 ms | 96 ms, when a file is closed |
+
+Checking the 400,000 archived entries took another 2.1 s, in the background.
+
+**Unit tests** cover a crash after each of the steps ([§5.26](concepts.md#526-archiving-old-audit-entries-phase-63)), archives that were changed, cut, swapped or removed, an index that does not fit, a directory that cannot be written, waiting for entries across a change of files, copies, and reading a log that is in use. The crashes are made by hand: the test puts the files into the state each would leave.
+
+**`cluster-test.ps1 -Scenario archive`** (18 checks): three real nodes archive every 1,000 entries while clients write and nodes are killed at random. Afterwards every log and every copy must be one chain. Then a node loses its log with the archive and gets both back from another node's copy; an archived part is changed, then removed, and the node must start, say so and not be ready; with the part back it is ready again.
+
+**From v0.2.4**, the upgrade scenario passed 20 of 20 checks with a v0.2.4 built from its tag. The v0.2.4 `sentinel-cli` refuses an archived log, as expected, and accepts the same log put together with `zcat`.
+
+**A bug the tests found:** `verify` could fail if a node closed its very first file at the moment that file was being opened. Nothing was wrong with the log.
+
+**A false lead.** In one run two writes were still unanswered 30 seconds after the load had stopped, and restarted nodes stood still for up to 20 seconds. That was not the archive: with it turned off, 545 requests waited in vain in the same way. The harness trims the Raft log every 10 entries so that snapshots happen often, and under this load a restarted node then needs one snapshot after another. With the default of 1,000 no request waited in vain, and the scenario now uses that.
+
+**Mutation checks:** 16 breakages of the new code. The first round missed five, which led to three more tests and a stricter one, and one of those found the bug above. All 16 are caught now.
+
+**Not verified:** a power failure (as opposed to a killed process), a full disk, several hosts, and a long run: the twelve hours of [§11.17](#1117-a-long-run-phase-62) have not been repeated with archiving.

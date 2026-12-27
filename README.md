@@ -103,6 +103,7 @@ Everything below is implemented and tested, and the cluster behaviour is also ex
 |---|---|
 | A hash-chained log on every node, synced to disk; if it cannot be written, secret operations are refused | [§12](docs/security.md#12-security-model) |
 | Every node holds every other node's tip and a copy of its log, so a log that is cut or rewritten is reported, and a lost one can be put back | [§5.16](docs/concepts.md#516-audit-tip-anchoring-phase-47), [§5.23](docs/concepts.md#523-copies-of-every-nodes-audit-log-phase-55) |
+| Old entries are compressed and put aside, still part of the same chain, so restarts stay quick however long the log is | [§5.26](docs/concepts.md#526-archiving-old-audit-entries-phase-63) |
 | Checkpoints kept outside the cluster catch every log rewritten together; one merged view of all logs | [§5.21](docs/concepts.md#521-audit-checkpoints-outside-the-cluster-and-one-merged-view-phase-54) |
 | Checkpoints published to a public transparency log (Sigstore's Rekor) catch the checkpoint file itself being cut back. Published to the real log once, as a test | [§5.25](docs/concepts.md#525-checkpoints-in-a-public-transparency-log-phase-58) |
 
@@ -157,6 +158,6 @@ The house rule from this project's history: *write it, prove it runs, then ship 
 
 <div align="center">
 
-*Built across 62 phases, each compiled and tested before being called done.*
+*Built across 63 phases, each compiled and tested before being called done.*
 
 </div>

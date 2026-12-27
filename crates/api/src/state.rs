@@ -58,6 +58,8 @@ pub struct AppState {
     /// Whether this node's audit log matches the anchor the cluster holds
     /// for it (see `audit_anchor`).
     pub audit_anchor: Arc<crate::audit_anchor::AnchorStatus>,
+    /// The archived part of this node's audit log (see `audit_archive`).
+    pub audit_archive: Arc<crate::audit_archive::ArchiveStatus>,
     /// This node's copies of the other nodes' audit logs (see `audit_replica`).
     pub audit_replicas: Arc<crate::audit_replica::AuditReplicas>,
     /// How this node asks a peer for part of its audit log.
@@ -235,6 +237,7 @@ pub mod test_support {
             peers: Arc::new(crate::transport::NoForwarder),
             leader_forwarder: Arc::new(crate::transport::NoForwarder),
             audit_anchor: Default::default(),
+            audit_archive: Default::default(),
             audit_replicas: Default::default(),
             audit_fetcher: Arc::new(crate::transport::NoForwarder),
             auto_unseal: Default::default(),
