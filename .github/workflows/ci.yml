@@ -198,7 +198,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $failed = 0
-          foreach ($tag in 'v0.2.2', 'v0.2.3') {
+          foreach ($tag in 'v0.2.2', 'v0.2.3', 'v0.2.4') {
             Write-Host "===== from $tag"
             $name = "sentinel-$tag-x86_64-pc-windows-msvc"
             gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "$name.zip" --dir old-release
