@@ -40,6 +40,10 @@
     upgrade  not part of 'all', needs -OldBinDir: a cluster set up with an earlier release is moved to this one node by node
              while clients write, overwrite, delete and read consistently. The first node goes back to the old version once
              and forward again; then the leader, then the last node, which must first follow a leader of the new version
+             Once it no longer has to go back, the audit logs are archived every 1000 entries
+    archive  not part of 'all': audit logs archived every 1000 entries while clients write and nodes are killed at random.
+             Every log and every copy is whole afterwards; a lost log is put back from a copy with its archive; an archived
+             part that is changed or missing is reported by its node
     soak     not part of 'all': -SoakMinutes (60) of steady load on a fixed set of keys while nodes are killed, paused and
              restarted at random. Records every node's memory, handles, threads, files and the clients' response times in
              soak.csv, and fails if any of them keeps climbing. Node 1 is paused but never killed, so that its memory has one
@@ -57,7 +61,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped', 'upgrade', 'soak')]
+    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped', 'upgrade', 'archive', 'soak')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -793,6 +797,7 @@ function Initialize-Environment {
             'anomaly_min_burst = 100000',
             'audit_anchor_interval_secs = 2',
             'audit_replication_interval_secs = 2',
+            ('audit_archive_entries = {0}' -f $script:ArchiveEntries),
             "auto_unseal_kms_key_id = 'alias/sentinel-test'",
             "aws_region = 'eu-west-1'",
             ("kms_endpoint = 'http://127.0.0.1:{0}'" -f $script:KmsPort),
@@ -2287,6 +2292,124 @@ function Switch-NodeVersion([int]$i, [string]$BinFolder, [string]$What, $Load) {
     return $snap
 }
 
+# For nodes started from now on.
+function Set-ArchiveEntries([int]$Entries) {
+    foreach ($i in 1..3) {
+        $cfg = P $script:Nodes[$i].Dir '.env.toml'
+        Write-Utf8NoBom $cfg ([IO.File]::ReadAllText($cfg) -replace 'audit_archive_entries = \d+', "audit_archive_entries = $Entries")
+    }
+}
+
+# Everything in node $i's audit log, the archived part included.
+function Get-WholeAuditText([int]$i) {
+    $out = P $script:Run ('audit-whole-{0}.jsonl' -f $i)
+    $r = Invoke-Native $script:Cli @('audit', 'merge', '--log', ('{0}={1}' -f $i, $script:Nodes[$i].Audit), '--allow-torn-tail', '--out', $out)
+    if ($r.Code -ne 0) { throw ("cannot read node $i's audit log: " + ($r.Out + $r.Err).Trim()) }
+    return [IO.File]::ReadAllText($out)
+}
+
+function Test-Copies {
+    $bad = @()
+    foreach ($h in 1..3) {
+        foreach ($o in 1..3) {
+            if ($h -eq $o) { continue }
+            $copy = P ($script:Nodes[$h].Audit + '.replicas') ('node-{0}.jsonl' -f $o)
+            $v = Invoke-Native $script:Cli @('verify', $copy, '--allow-torn-tail')
+            $parts = @(Get-ChildItem -LiteralPath ($copy + '.archive') -Filter '*.jsonl.gz' -ErrorAction SilentlyContinue).Count
+            if (($v.Code -ne 0) -or ($parts -lt 1)) { $bad += ('node {0} of {1}: {2} parts, {3}' -f $h, $o, $parts, ($v.Out + $v.Err).Trim()) }
+        }
+    }
+    return $bad
+}
+
+function Scenario-Archive {
+    Section 'archive: old audit entries are archived while clients write and nodes are killed'
+    Ensure-ClusterReady
+    $urls = @(1..3 | ForEach-Object { 'https://127.0.0.1:{0}' -f $script:Nodes[$_].Port })
+    $load = New-Object SentinelLoad -ArgumentList $urls, (P $script:PkiDir 'app-writer.pfx'), (P $script:PkiDir 'app-reader.pfx'), $script:PfxPass
+    $rng = New-Object Random($script:SeedValue)
+    Log "seed: $($script:SeedValue)"
+    $kills = 0
+    $load.Start(16)
+    try {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt 480) {
+            $least = (@(1..3 | ForEach-Object { Get-Metric $_ 'sentinel_audit_archived_entries' }) | Measure-Object -Minimum).Minimum
+            if (($least -ge 2000) -and ($kills -ge 6)) { break }
+            $v = $rng.Next(1, 4)
+            # Most kills come right after a node has closed a part, when it is busy compressing it.
+            $before = Get-Metric $v 'sentinel_audit_archived_entries'
+            [void](Wait-Until { (Get-Metric $v 'sentinel_audit_archived_entries') -gt $before } 15)
+            Stop-NodeHard $v
+            $kills++
+            Start-Sleep -Milliseconds ($rng.Next(200, 1500))
+            Start-Node $v
+            if (-not (Wait-Until { $null -ne (Get-NodeStatus $v) } 40)) { throw "node $v does not start again" }
+            if (-not (Unseal-Node $v)) { throw "could not unseal node $v" }
+        }
+    } finally { $load.Stop() }
+    $archived = @(1..3 | ForEach-Object { Get-Metric $_ 'sentinel_audit_archived_entries' })
+    Check 'every node archived at least 2000 entries, killed or not' (($archived | Measure-Object -Minimum).Minimum -ge 2000) ('{0}; {1} kills, {2} writes' -f ($archived -join ', '), $kills, $load.Acked)
+    Check 'every write was acknowledged in the end, and no consistent read missed one' (($load.Unfinished -eq 0) -and ($load.Wrong.Count -eq 0) -and ($load.Reads -gt 0)) "$($load.Unfinished) unfinished, $($load.Wrong.Count) wrong"
+    foreach ($i in 1..3) {
+        # The node may add an entry in between.
+        $n = Get-Metric $i 'sentinel_audit_entries'
+        $a = Test-AuditChain $i
+        Check "node $i's log is one chain from its first entry to its last" ($a.Ok -and ($a.Note -match '(\d+) entries') -and ([int64]$Matches[1] -ge $n) -and ([int64]$Matches[1] -le ($n + 20))) ('{0}; the node counts {1}' -f $a.Note, $n)
+    }
+    [void](Wait-Until { foreach ($h in 1..3) { foreach ($o in 1..3) { if (($h -ne $o) -and ((Get-CopyLength $h $o) -lt ((Get-Metric $o 'sentinel_audit_entries') - 5))) { return $false } } }; return $true } 60)
+    $bad = @(Test-Copies)
+    Check 'every copy of another node''s log is archived too, and verifies' ($bad.Count -eq 0) ($bad -join '; ')
+    $problems = @(1..3 | ForEach-Object { Get-Metric $_ 'sentinel_audit_archive_problem'; Get-Metric $_ 'sentinel_audit_replica_problems'; Get-Metric $_ 'sentinel_audit_anchor_mismatch' })
+    Check 'no node reports a problem with its log, its archive or a copy' (@($problems | Where-Object { $_ -ne 0 }).Count -eq 0) ($problems -join ' ')
+
+    # A log is lost with its archive, and put back from another node's copy with its archive.
+    $f = Pick-Follower (Wait-ForLeader)
+    $o = @(1..3 | Where-Object { $_ -ne $f })[0]
+    $af = $script:Nodes[$f].Audit
+    $caught = Wait-Until { (Get-CopyLength $o $f) -ge (Get-Metric $f 'sentinel_audit_entries') } 20
+    Stop-NodeHard $f
+    Move-Item -LiteralPath $af -Destination ($af + '.lost')
+    Move-Item -LiteralPath ($af + '.archive') -Destination ($af + '.lost.archive')
+    $copy = P ($script:Nodes[$o].Audit + '.replicas') ('node-{0}.jsonl' -f $f)
+    Copy-Item -LiteralPath $copy -Destination $af
+    Copy-Item -LiteralPath ($copy + '.archive') -Destination ($af + '.archive') -Recurse
+    Start-Node $f
+    [void](Wait-Until { $null -ne (Get-NodeStatus $f) } 30)
+    [void](Unseal-Node $f)
+    $a = Test-AuditChain $f
+    $j = Get-Json $f '/sys/audit-anchors'
+    Check "node $f goes on with its log put back from node $o's copy, and it matches its anchor" ($caught -and $a.Ok -and ($null -ne $j) -and ($null -eq $j.mismatch)) $a.Note
+
+    # Something changed in an archived part; then the part is gone.
+    $part = @(Get-ChildItem -LiteralPath ($af + '.archive') -Filter '*.jsonl.gz' | Sort-Object Name)[1].FullName
+    foreach ($what in 'changed', 'missing') {
+        Stop-NodeHard $f
+        $bytes = [IO.File]::ReadAllBytes($part)
+        if ($what -eq 'changed') {
+            $edited = [byte[]]$bytes.Clone(); $k = [int]($edited.Length / 2); $edited[$k] = $edited[$k] -bxor 1
+            [IO.File]::WriteAllBytes($part, $edited)
+        } else { Remove-Item -LiteralPath $part }
+        Start-Node $f
+        $up = Wait-Until { $null -ne (Get-NodeStatus $f) } 30
+        [void](Unseal-Node $f)
+        $seen = Wait-Until { (Get-ReadyDetail $f) -match 'archived part of the audit log does not verify' } 30
+        $gauge = Get-Metric $f 'sentinel_audit_archive_problem'
+        $v = Invoke-Native $script:Cli @('verify', $af, '--allow-torn-tail')
+        Check "with an archived part $what, node $f starts, is not ready and says why; verify fails too" ($up -and $seen -and ($gauge -eq 1) -and ($v.Code -ne 0)) ($v.Out + $v.Err).Trim()
+        Stop-NodeHard $f
+        [IO.File]::WriteAllBytes($part, $bytes)
+    }
+    Ensure-ClusterReady
+    Check 'with the part back, the node is ready again' ((Wait-Until { (Get-Ready $f) -eq 200 } 20) -and ((Get-Metric $f 'sentinel_audit_archive_problem') -eq 0))
+    foreach ($i in 1..3) { Stop-NodeHard $i }
+    Ensure-ClusterReady
+    foreach ($i in 1..3) {
+        $bad = @($load.Check($urls[$i - 1], 60))
+        Check "node $i holds the result of every acknowledged write and delete after a cold restart" ($bad.Count -eq 0) (($bad | Select-Object -First 3) -join '; ')
+    }
+}
+
 function Scenario-Upgrade {
     Section 'upgrade: from an earlier release to this one, node by node, while clients write'
     Ensure-ClusterReady
@@ -2295,6 +2418,9 @@ function Scenario-Upgrade {
         Log ('  {0}  sha256 {1}' -f $exe, (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.Substring(0, 12).ToLower())
     }
     $old = $script:Bin; $new = $script:NewBin
+    # A node that has archived entries cannot go back to a version from before phase 63, so not until that is over. The old
+    # versions ignore the setting.
+    Set-ArchiveEntries 0
     $urls = @(1..3 | ForEach-Object { 'https://127.0.0.1:{0}' -f $script:Nodes[$_].Port })
     $load = New-Object SentinelLoad -ArgumentList $urls, (P $script:PkiDir 'app-writer.pfx'), (P $script:PkiDir 'app-reader.pfx'), $script:PfxPass
     $load.Start(6)
@@ -2309,6 +2435,7 @@ function Scenario-Upgrade {
         else {
             $snaps += Switch-NodeVersion $first $old 'the old version again' $load
             $gaps += $load.TakeLongestGap()
+            Set-ArchiveEntries 1000
             $snaps += Switch-NodeVersion $first $new 'the new version after that' $load
             $gaps += $load.TakeLongestGap()
         }
@@ -2348,7 +2475,10 @@ function Scenario-Upgrade {
         $bad = @($load.Check($urls[$i - 1], 60))
         Check "node $i holds the result of every acknowledged write and delete" ($bad.Count -eq 0) ("$($bad.Count) wrong " + (($bad | Select-Object -First 3) -join '; '))
     }
-    $odd = @(1..3 | Where-Object { (Read-SharedText $script:Nodes[$_].Audit) -match 'undecodable' })
+    $archived = @(1..3 | ForEach-Object { Get-Metric $_ 'sentinel_audit_archived_entries' })
+    $problems = @(1..3 | ForEach-Object { Get-Metric $_ 'sentinel_audit_archive_problem'; Get-Metric $_ 'sentinel_audit_replica_problems' })
+    Check 'every node has archived old audit entries, also those the old version wrote, and all copies are in order' (($archived -notcontains $null) -and (($archived | Measure-Object -Minimum).Minimum -ge 1000) -and (@($problems | Where-Object { $_ -ne 0 }).Count -eq 0)) ('archived: ' + ($archived -join ', '))
+    $odd = @(1..3 | Where-Object { (Get-WholeAuditText $_) -match 'undecodable' })
     Check 'no node met a command it could not decode' ($odd.Count -eq 0) ($odd -join ', ')
 
     # What phase 60 adds has to work in a cluster that began without it.
@@ -2523,10 +2653,10 @@ function Scenario-Soak {
         Check-NoGrowth 'the time a read takes' $tc @($calm | ForEach-Object { $_.ReadMs }) 0.5 15 'ms'
         Check-NoGrowth 'the time the dashboard takes' $tc @($calm | ForEach-Object { $_.N1DashboardMs }) 0.5 25 'ms'
     }
-    # Not a check: a node verifies its whole audit log before it answers, so this grows with the log.
+    # Not a check: it depends on how much is in the live audit log, which a node verifies before it answers.
     if ($backTimes.Count -ge 6) {
         $k = [math]::Max(3, [int][math]::Floor($backTimes.Count / 5))
-        Log ('a killed node answered again after {0:N1} s at the beginning and {1:N1} s at the end: it verifies its whole audit log first' -f
+        Log ('a killed node answered again after {0:N1} s at the beginning and {1:N1} s at the end: it verifies the part of its audit log that is not archived first' -f
             (Get-Median $backTimes.GetRange(0, $k)), (Get-Median $backTimes.GetRange($backTimes.Count - $k, $k)))
     }
     if ($rows.Count -gt 1) {
@@ -2559,7 +2689,10 @@ if ($Scenario -eq 'members') { $script:AllN = 4 }
 # The other scenarios want snapshots to happen constantly; a benchmark wants the default behaviour of a real node.
 $script:SnapshotThreshold = 10
 if ($Scenario -eq 'bench') { $script:SnapshotThreshold = 10000 }
-if (@('large', 'replace', 'soak') -contains $Scenario) { $script:SnapshotThreshold = 1000 }
+if (@('large', 'replace', 'archive', 'soak') -contains $Scenario) { $script:SnapshotThreshold = 1000 }
+$script:ArchiveEntries = 100000
+if ($Scenario -eq 'archive') { $script:ArchiveEntries = 1000 }
+if ($Scenario -eq 'soak') { $script:ArchiveEntries = 5000 }
 if ($script:SeedValue -eq 0) { $script:SeedValue = [Environment]::TickCount }
 if ($BinDir -ne '') { $script:Bin = $BinDir }
 else { $script:Bin = P (P (Split-Path -Parent $PSScriptRoot) 'target') 'debug' }
@@ -2613,6 +2746,7 @@ try {
                 'replace' { Scenario-Replace }
                 'wiped'   { Scenario-Wiped }
                 'upgrade' { Scenario-Upgrade }
+                'archive' { Scenario-Archive }
                 'soak'    { Scenario-Soak }
             }
         } catch {

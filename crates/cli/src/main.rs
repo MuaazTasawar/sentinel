@@ -105,7 +105,7 @@ enum Commands {
         expect_tip: Option<String>,
         /// Fail if the log has fewer entries than this.
         #[arg(long)]
-        expect_entries: Option<usize>,
+        expect_entries: Option<u64>,
         /// Accept a final record cut short by a crash.
         #[arg(long)]
         allow_torn_tail: bool,
@@ -883,29 +883,20 @@ fn main() -> anyhow::Result<()> {
                 .iter()
                 .map(|l| audit::parse_log_arg(l))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            let n = match &out {
-                // Everything is verified before the file is created, so a log
-                // that fails leaves no partial view behind.
-                Some(path) => {
-                    let mut merged = Vec::new();
-                    let n = audit::run_merge(
-                        &logs,
-                        checkpoints.as_deref(),
-                        allow_torn_tail,
-                        &mut merged,
-                    )?;
-                    anyhow::Context::with_context(std::fs::write(path, merged), || {
-                        format!("failed to write {}", path.display())
-                    })?;
-                    n
-                }
-                None => audit::run_merge(
-                    &logs,
-                    checkpoints.as_deref(),
-                    allow_torn_tail,
-                    &mut std::io::stdout().lock(),
-                )?,
-            };
+            // Everything is verified before the file is created, so a log that
+            // fails leaves no partial view behind.
+            let n = audit::run_merge(&logs, checkpoints.as_deref(), allow_torn_tail, || {
+                Ok(match &out {
+                    Some(path) => {
+                        let file =
+                            anyhow::Context::with_context(std::fs::File::create(path), || {
+                                format!("failed to write {}", path.display())
+                            })?;
+                        Box::new(std::io::BufWriter::new(file)) as Box<dyn std::io::Write>
+                    }
+                    None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
+                })
+            })?;
             if let Some(path) = &out {
                 outln!(
                     "{} logs verified, {n} entries merged into {}",

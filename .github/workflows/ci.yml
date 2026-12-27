@@ -189,6 +189,13 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario wiped -WorkDir "$PWD\cluster-out\wiped" -BasePort 18941
           exit $LASTEXITCODE
 
+      - name: Run the audit archive scenario (PowerShell 7)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\cluster-test.ps1 -Scenario archive -WorkDir "$PWD\cluster-out\archive" -BasePort 19141
+          exit $LASTEXITCODE
+
       # From published releases to this commit, under load. Add each new release;
       # v0.2.2 is the last one from before nodes had instance ids.
       - name: Run the live upgrade scenario (PowerShell 7)

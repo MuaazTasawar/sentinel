@@ -137,6 +137,7 @@ flowchart LR
 | Storage | `storage_path` | A directory holding one `redb` database file, `data.redb` (since phase 37; before, a `sled` store, which phases 37 to 50 migrated on the first start and phase 51 refuses: [§13.2-19](security.md#132-remaining)). Only the Raft apply loop writes secrets into it. |
 | Raft state | `raft_dir` (default `<storage_path>.raft`) | CRC-checked write-ahead log + atomically replaced vote file; fsync'd before the node replies. |
 | Audit log | `audit_path` (default `<storage_path>.audit.jsonl`) | JSON lines, one hash-chained entry per line, fsync'd per entry, verified at startup. |
+| Archived audit entries | `<audit_path>.archive/` | gzip files of the oldest entries and an index of them, verified in the background ([§5.26](concepts.md#526-archiving-old-audit-entries-phase-63)). |
 | Logging | stdout, JSON lines | `tracing` + `EnvFilter`. The default level is `info` (start-up lines, warnings, errors); `RUST_LOG` overrides it (`RUST_LOG=warn` is quieter, `RUST_LOG=debug` is louder). A `RUST_LOG` that does not parse falls back to `info` with a message on stderr. |
 
 ### 3.5 Node lifecycle

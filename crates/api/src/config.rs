@@ -156,6 +156,11 @@ pub struct NodeConfig {
     /// it off.
     #[serde(default = "default_audit_replication_interval_secs")]
     pub audit_replication_interval_secs: u64,
+    /// Once this node's audit log, or its copy of another node's, has this
+    /// many entries, they are compressed into `<audit_path>.archive/` and a
+    /// new file is begun (see `audit_archive`). 0 turns it off.
+    #[serde(default = "default_audit_archive_entries")]
+    pub audit_archive_entries: u64,
     /// The AWS KMS key (id, ARN or alias) that wraps the root key for
     /// auto-unseal (see `auto_unseal`). Unset: this node never unseals
     /// itself, whatever the cluster holds.
@@ -173,6 +178,10 @@ pub struct NodeConfig {
 
 fn default_audit_replication_interval_secs() -> u64 {
     30
+}
+
+fn default_audit_archive_entries() -> u64 {
+    100_000
 }
 
 fn default_crl_reload_secs() -> u64 {
@@ -240,6 +249,17 @@ impl NodeConfig {
         match &self.audit_path {
             Some(path) => std::path::PathBuf::from(path),
             None => std::path::PathBuf::from(format!("{}.audit.jsonl", self.storage_path)),
+        }
+    }
+
+    /// `audit_archive_entries`, checked: a file for every few entries would
+    /// only be a mistake.
+    pub fn audit_archive_entries(&self) -> anyhow::Result<u64> {
+        match self.audit_archive_entries {
+            n @ 1..1000 => {
+                anyhow::bail!("audit_archive_entries must be 0 (off) or at least 1000 (got {n})")
+            }
+            n => Ok(n),
         }
     }
 
@@ -506,6 +526,25 @@ mod tests {
         assert_eq!(cfg.peer_cns.len(), 3);
         let policy = crate::middleware::authz::Policy::new(&cfg.policy_config(), true).unwrap();
         assert!(policy.is_revoked("ab") && policy.is_revoked("CD"));
+    }
+
+    #[test]
+    fn audit_archiving_is_on_by_default_can_be_turned_off_and_refuses_tiny_parts() {
+        let with = |value: Option<&str>| {
+            let mut env = base_env();
+            if let Some(v) = value {
+                env.insert("SENTINEL__AUDIT_ARCHIVE_ENTRIES".into(), v.into());
+            }
+            let cfg = NodeConfig::build(None, Some(env)).unwrap();
+            cfg.audit_archive_entries()
+        };
+        assert_eq!(with(None).unwrap(), 100_000);
+        assert_eq!(with(Some("0")).unwrap(), 0);
+        assert_eq!(with(Some("1000")).unwrap(), 1000);
+        for tiny in ["1", "999"] {
+            let e = with(Some(tiny)).unwrap_err().to_string();
+            assert!(e.contains("at least 1000"), "{e}");
+        }
     }
 
     #[test]

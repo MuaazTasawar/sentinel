@@ -273,7 +273,7 @@ An explicit byte layout (not `serde_json`) is hashed, so the encoding is unambig
 
 > **Persistence.** The node opens `audit_path` at startup, verifies the whole chain, and appends every new entry to it as one JSON line, fsync'd (since phase 45, concurrent secret operations share the fsync: [§5.14](#514-group-commit-phase-45)). A log that fails verification stops the node; a half-written final record from a crash is cut off and reported. If the file ever cannot be written, the chain is marked *degraded* and the secret endpoints refuse to operate until it is restored. `sentinel-cli verify` reads exactly this file. Truncation of the **newest** entries cannot be seen from the file alone; compare the tip hash against a copy recorded elsewhere (`--expect-tip`).
 
-> **In memory (phase 62).** Only the newest entries stay in memory, between 1,024 and 2,048 of them; older ones are read from the file when another node asks for them. The whole file is still verified at startup, so a restart takes longer as the log grows. The dashboard's "verified" covers the entries in memory; `sentinel-cli verify` checks the whole file.
+> **In memory (phase 62).** Only the newest entries stay in memory, between 1,024 and 2,048 of them; older ones are read from the file when another node asks for them. What is not archived yet ([§5.26](#526-archiving-old-audit-entries-phase-63)) is verified at startup. The dashboard's "verified" covers the entries in memory; `sentinel-cli verify` checks the whole log.
 
 ### 5.10 Rolling z-score anomaly detection
 
@@ -532,9 +532,9 @@ Anchors and checkpoints show that a node's log was cut or rewritten; they cannot
 - **Copying.** Every `audit_replication_interval_secs` (30 by default), a node asks each peer for the entries it does not have yet (`GET /raft/audit-log`, peers only, up to 1,000 per request, repeated until it has caught up), starting one entry back, at the last one it already holds.
 - **Checking before writing.** That first entry must be the one it holds (otherwise the peer's log was rewritten); the new entries must continue the chain from there, each hash recomputed; the peer must answer as itself; a peer whose log is shorter than the copy has had entries removed; and the copy must agree with the anchor the cluster holds for that peer. On any of these the copy is left exactly as it is, because it is the evidence. The node logs the problem, writes it to its own audit log (once per new problem), and reports it in `GET /sys/audit-replicas`, `sentinel-cli audit replicas` (which then exits non-zero) and `sentinel_audit_replica_problems`. It tries again each round, and the problem clears when the peer's log is in order again.
 - **A new log is not a problem.** A peer that starts a new log (another first entry) gets a new copy; the old one is kept as `node-<id>.<n>.jsonl`, and the change is recorded.
-- **Recovering a lost log.** Stop the node, put another node's copy of its log in place of its `audit_path`, and start it. The chain continues from there and is checked against the node's anchor as usual. `sentinel-cli verify` and `audit merge` read copies like originals.
+- **Recovering a lost log.** Stop the node, put another node's copy of its log in place of its `audit_path` (and the copy's `node-<id>.jsonl.archive` directory, if there is one, in place of `<audit_path>.archive`), and start it. The chain continues from there and is checked against the node's anchor as usual. `sentinel-cli verify` and `audit merge` read copies like originals.
 
-A node keeps positions in each copy, not its entries, and verifies a copy once after a start, in the background (phase 62).
+A node keeps positions in each copy, not its entries, and verifies a copy once after a start, in the background (phase 62). A long copy is archived like the original (phase 63).
 
 **What it cannot hold:** the entries a node wrote after the last round before it was lost (at most one interval's worth, unless the peer was unreachable longer). A node whose copies all live on the same machines as the original gains nothing; the copies matter because nodes run on separate disks.
 
@@ -569,3 +569,18 @@ The signing key belongs with whoever takes the checkpoints, not on a node, and s
 **What it cannot show:** anything before the first publication or after the newest one. A search comes from the log unsigned, so a log that hides an entry from it is not noticed (the CLI warns when receipts are missing from it, and receipts themselves need no search). The CLI also does not check that the log's tree today extends the tree it saw before; other people monitor Rekor for that. A stolen key lets the thief add entries, never remove any.
 
 **Why Rekor v1.** Version 2 runs beside it, but has no search, and its address changes from time to time. Version 1 is still the default log, and Sigstore has promised a year's notice before it stops taking entries. Receipts stay checkable offline after that.
+
+### 5.26 Archiving old audit entries (phase 63)
+
+An audit log only grows, and a node verifies its log before it answers, so every restart used to take longer than the one before. Now a log file that has `audit_archive_entries` entries (100,000 by default, about 36 MB) is closed, compressed and put aside, and a new one is begun.
+
+- **Where.** In `<audit_path>.archive/`: one `<first entry>.jsonl.gz` for each closed file, and `index.jsonl`, which says for each which entries it has, the hashes at both ends, its size and SHA-256. The copies of other nodes' logs are archived the same way, next to each copy.
+- **Still one chain.** Entry numbers go on, and the first entry of the new file names the hash of the last archived one. Anchors, checkpoints and copies name entries by number and hash, so nothing changes for them, and nodes send each other the same messages as before.
+- **When it is checked.** Before a node answers, it verifies the live file and that it continues the archived part; if not, the node does not start. The archived entries are verified in the background, after every start and once a day. A part that is missing or changed is an error in the node's log, an entry in its audit log, `sentinel_audit_archive_problem 1`, and `/readyz` not ready until a later check finds it in order.
+- **Reading it.** `sentinel-cli verify` and `audit merge` take the path of the live file and read the archived part with it. They read one entry at a time, so memory does not depend on the length. Without Sentinel: `zcat <audit_path>.archive/*.jsonl.gz | cat - <audit_path>` is the whole log as one file.
+- **Crashes.** Closing, compressing, listing and deleting the uncompressed file are separate steps, each synced before the next. Stopped anywhere, the next start goes on from there; no entry is ever only in a file that is not synced.
+- **If it cannot archive** (no space, no permission), entries go on being written to the file as it is. The node logs a warning, sets the same metric, and tries again.
+
+**What changes for you.** An entry changed far back in the log used to stop a node from starting. In the archived part it no longer does: the node starts, and reports it moments later. Back up the directory together with the file; one is not whole without the other. Nothing is ever deleted, so the logs still grow, about five times more slowly. To begin a new log, move both aside.
+
+**Upgrading and going back.** A log from an earlier version becomes the first archived part once it is long enough. Versions up to 0.2.4 refuse to open a log that has an archived part. To keep the way back open during an upgrade, set `audit_archive_entries = 0` until it is over. To go back later, stop the node, put the log together as shown above, and move the directory aside.
