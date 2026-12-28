@@ -20,7 +20,7 @@ name: Release
 # commit". How to check one: docs/getting-started.md, 10.1.
 #
 # Because that identity vouches for the files, this workflow runs only actions
-# made by GitHub, pinned to a commit, and builds without a cache. Only the two
+# made by GitHub, pinned to a commit, and builds without a cache. Only the
 # jobs that sign can get a signing identity.
 #
 # To run it again for a tag that exists (the run must be ON the tag, or the
@@ -29,7 +29,12 @@ name: Release
 #   gh workflow run release.yml --ref v0.2.0
 #
 # macOS has never been tested by the author (see scheduled.yml); its archive is built
-# but labelled untested in the release notes.
+# but labelled untested in the release notes. GitHub often has no macOS machine
+# free and cancels the job after 15 minutes, so nothing else waits for it: the
+# release is published without that archive, which is added when it is built. If
+# only the macOS jobs failed, add it later (within 7 days) with
+#
+#   gh run rerun <run id> --failed
 
 on:
   push:
@@ -77,8 +82,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "" }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
-          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
-    steps:
+    steps: &build
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Rust
         run: rustup toolchain install stable --profile minimal --no-self-update --target ${{ matrix.target }}
@@ -118,6 +122,17 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 7
+
+  build-macos:
+    name: build (${{ matrix.target }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
+    steps: *build
 
   # Built from source like the archives (it needs an older glibc than theirs),
   # checked by running it, and only then pushed: the very image that was checked.
@@ -182,7 +197,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    steps:
+    steps: &publish
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: release-*
@@ -219,7 +234,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           IMAGE: ${{ needs.image.outputs.ref }}
         run: |
-          notes="Binaries for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon, untested by the author).
+          notes="Binaries for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon, untested by the author; added later if it is not in the list yet).
 
           Every file is signed. Check that a download was built by this repository's release workflow from this tag:
 
@@ -234,3 +249,16 @@ jobs:
             pre=(); case "$TAG" in *-*) pre=(--prerelease) ;; esac
             gh release create "$TAG" dist/* --verify-tag --title "Sentinel $TAG" --notes "$notes" --generate-notes "${pre[@]}"
           fi
+
+  # The same steps once more, with the macOS archive: the other archives are the
+  # same files as before, the checksums and the signature then cover all three.
+  publish-macos:
+    name: add the macOS archive to the release
+    needs: [build-macos, image, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps: *publish
