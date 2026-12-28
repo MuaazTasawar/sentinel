@@ -405,7 +405,7 @@ The other scenarios on this version: the default set 108 of 108, `replace` 17 of
 - at the end every node must hold the result of every acknowledged write and delete, and no audit log may report a command it could not decode;
 - finally one node loses its data, and must be recognized ([§11.15](#1115-a-node-started-again-without-its-disk-phase-60)) in a cluster that began without that protection.
 
-**Results.** From v0.2.2: every run passed, the last two with the scenario as it is now (three before that did not yet force the snapshot from new to old). From v0.2.1: two runs of two, with that earlier form. The old versions were built from their tags; the same scenario then passed in CI, on another Windows machine and under PowerShell 7, from the published v0.2.2 binaries, and later from v0.2.3 as well. Each run had about 1,300 to 2,300 acknowledged writes.
+**Results.** From v0.2.2: every run passed, the last two with the scenario as it is now (three before that did not yet force the snapshot from new to old). From v0.2.1: two runs of two, with that earlier form. The old versions were built from their tags; the same scenario then passed in CI, on another Windows machine and under PowerShell 7, from the published v0.2.2 binaries, and later from v0.2.3 and v0.2.4 as well. Each run had about 1,300 to 2,300 acknowledged writes.
 
 **The longest time in which no node took a write:** about a second or less when a follower was restarted, 1 to 3 seconds when the leader was, and up to 7 seconds when a leader was frozen instead of stopped, because requests already sent to it have to time out. These are debug builds on one busy desktop machine.
 
@@ -457,7 +457,7 @@ Checking the 400,000 archived entries took another 2.1 s, in the background.
 
 **`cluster-test.ps1 -Scenario archive`** (18 checks): three real nodes archive every 1,000 entries while clients write and nodes are killed at random. Afterwards every log and every copy must be one chain. Then a node loses its log with the archive and gets both back from another node's copy; an archived part is changed, then removed, and the node must start, say so and not be ready; with the part back it is ready again.
 
-**From v0.2.4**, the upgrade scenario passed 20 of 20 checks with a v0.2.4 built from its tag. The v0.2.4 `sentinel-cli` refuses an archived log, as expected, and accepts the same log put together with `zcat`.
+**From v0.2.4**, the upgrade scenario passed 20 of 20 checks with a v0.2.4 built from its tag, and in CI from the published v0.2.2, v0.2.3 and v0.2.4. The v0.2.4 `sentinel-cli` refuses an archived log, as expected, and accepts the same log put together with `zcat`.
 
 **A bug the tests found:** `verify` could fail if a node closed its very first file at the moment that file was being opened. Nothing was wrong with the log.
 
