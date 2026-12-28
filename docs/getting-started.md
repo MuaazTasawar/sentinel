@@ -12,7 +12,7 @@ A C compiler is needed (`ring` and `aws-lc-sys` contain C); no system libraries 
 
 #### Or use a prebuilt release
 
-Each [release](https://github.com/MuaazTasawar/sentinel/releases) carries `sentinel-node` and `sentinel-cli` for Linux (x86_64, glibc), Windows (x86_64) and macOS (Apple silicon), with the README, the docs, the license and `.env.toml.example`, plus a `SHA256SUMS.txt`. No Rust toolchain is needed.
+Each [release](https://github.com/MuaazTasawar/sentinel/releases) carries `sentinel-node` and `sentinel-cli` for Linux (x86_64, glibc), Windows (x86_64) and macOS (Apple silicon), with the README, the docs, the license and `.env.toml.example`, plus a `SHA256SUMS.txt`. The macOS archive can appear later than the others (GitHub often has no macOS machine free); `SHA256SUMS.txt` and the signatures are then replaced by ones that cover it too. No Rust toolchain is needed.
 
 ```bash
 # Linux / macOS (any directory)
