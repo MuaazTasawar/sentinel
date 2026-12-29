@@ -28,11 +28,17 @@
 //! 4. The uncompressed part is deleted.
 //!
 //! Nothing here ever deletes an archived entry.
+//!
+//! Only one [`Archive`] at a time may write to a directory: two compressing
+//! the same part would write over each other's file. The thread that does it
+//! can outlive the log it was started for, so opening a directory again first
+//! stops the one before and waits for its thread.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use flate2::Compression;
 use flate2::bufread::MultiGzDecoder;
@@ -233,8 +239,25 @@ struct Inner {
     parts: Vec<Part>,
     /// A thread is compressing.
     packing: bool,
+    /// The directory was opened again: this one must not write any more.
+    retired: bool,
     /// Why the last attempt to close or compress a part failed.
     error: Option<String>,
+}
+
+/// Who writes to a directory at present. The lock is held while it is opened.
+type Writer = Arc<Mutex<Weak<Archive>>>;
+
+fn writer_of(dir: &Path) -> Result<Writer, AuditError> {
+    static WRITERS: Mutex<Option<HashMap<PathBuf, Writer>>> = Mutex::new(None);
+    let dir = std::path::absolute(dir).map_err(io_at(dir))?;
+    let mut writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let writers = writers.get_or_insert_default();
+    // Nobody is opening these, and nobody has them open.
+    writers.retain(|_, w| {
+        Arc::strong_count(w) > 1 || w.try_lock().map_or(true, |w| w.strong_count() > 0)
+    });
+    Ok(writers.entry(dir).or_default().clone())
 }
 
 /// The archived parts of one log.
@@ -248,7 +271,16 @@ pub struct Archive {
 impl Archive {
     /// Reads what is there. Parts not compressed yet are verified; of the
     /// others only the index is read here (see [`check`](Self::check)).
+    ///
+    /// Whoever had the directory open in this process stops writing to it.
+    /// That can take as long as compressing one part does.
     pub(crate) fn open(dir: PathBuf) -> Result<Arc<Self>, AuditError> {
+        let writer = writer_of(&dir)?;
+        let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(before) = writer.upgrade() {
+            before.lock().retired = true;
+            before.wait_idle();
+        }
         let listing = Listing::read(&dir)?;
         if let Some(good) = listing.torn_index {
             // A crash while a line was added. The part it was about is still
@@ -301,6 +333,7 @@ impl Archive {
             }),
             idle: Condvar::new(),
         });
+        *writer = Arc::downgrade(&archive);
         archive.compress();
         Ok(archive)
     }
@@ -364,7 +397,10 @@ impl Archive {
     pub fn compress(self: &Arc<Self>) {
         {
             let mut inner = self.lock();
-            if inner.packing || !inner.parts.iter().any(|p| matches!(p, Part::Plain(_))) {
+            if inner.packing
+                || inner.retired
+                || !inner.parts.iter().any(|p| matches!(p, Part::Plain(_)))
+            {
                 return;
             }
             inner.packing = true;
@@ -406,10 +442,16 @@ impl Archive {
     fn compress_all(&self) -> Result<(), AuditError> {
         loop {
             // Always the oldest first, so `index.jsonl` is in order.
-            let next = self.lock().parts.iter().enumerate().find_map(|(at, p)| {
-                let Part::Plain(index) = p else { return None };
-                Some((at, index.clone()))
-            });
+            let next = {
+                let inner = self.lock();
+                if inner.retired {
+                    return Ok(());
+                }
+                inner.parts.iter().enumerate().find_map(|(at, p)| {
+                    let Part::Plain(index) = p else { return None };
+                    Some((at, index.clone()))
+                })
+            };
             let Some((at, index)) = next else {
                 return Ok(());
             };
@@ -1328,6 +1370,27 @@ mod tests {
         assert_eq!(log.archive.parts(), 9);
         drop(chain);
         assert_whole(&path, 40, 400, tip);
+    }
+
+    /// Opened again while the first one is still compressing: the two must
+    /// not write the same files. (Loading a copy again did that in 0.2.5.)
+    #[test]
+    fn opening_a_log_again_waits_for_the_compression_under_way() {
+        for _ in 0..5 {
+            let (_dir, path) = temp_log();
+            let mut first = open_log(&path, 2000).unwrap();
+            add(&mut first.chain, 2100);
+            let tip = first.chain.tip_hash();
+            let second = open_log(&path, 2000).unwrap();
+            let third = open_log(&path, 2000).unwrap();
+            for log in [&first, &second, &third] {
+                log.archive.wait_idle();
+                assert_eq!(log.archive.error(), None);
+            }
+            assert_eq!(third.archive.check().unwrap(), 2000);
+            drop((first, second, third));
+            assert_whole(&path, 2000, 2100, tip);
+        }
     }
 
     /// Closing a file syncs it, so nobody has to do that again.
