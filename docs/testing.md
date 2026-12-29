@@ -30,7 +30,7 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-crypto` | 41 + 8 property |
 | `sentinel-codec` | 7 |
 | `sentinel-storage` | 10 |
-| `sentinel-audit` | 49 + 5 |
+| `sentinel-audit` | 50 + 5 |
 | `sentinel-consensus` | 195 |
 | `sentinel-anomaly` | 18 |
 | `sentinel-node` | 250 |
@@ -38,7 +38,7 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-cli` | 76 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 721 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 722 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -110,7 +110,7 @@ Two findings from building it, neither a mutation result: a hang in my own HTTP 
 | `cargo-fuzz` campaigns longer than 10 minutes per target | The weekly `fuzz-long` workflow gives each of the three targets 10 minutes; all seven runs from 2026-11-09 to 2026-12-21 passed without a crash. Before it there was only the smoke run: A **non-blocking** CI job (`continue-on-error`) fuzzes each of the three targets for 45 s. In CI run #8 the individual steps were checked and ticked (the fuzz step took 2 min 46 s) and no crash was reported. 45 s per target is a smoke test, not a campaign: it shows the targets build and survive a short run, not that `decrypt` and friends are robust. Since the job is non-blocking, check its steps (not just the overall tick) after any change to the crypto crate |
 | Miri | Needs nightly; the crypto crate calls `mlock`/`VirtualLock`, which Miri cannot execute |
 | Clusters larger than 5 nodes; load for longer than twelve hours ([§11.17](#1117-a-long-run-phase-62)); anything on several hosts beyond one three-node run | Most runs were on one machine over loopback. Three-host clusters in three AWS availability zones ran twice, each for under an hour ([§11.11](#1111-three-hosts-on-aws-and-real-kms-phase-56), [§11.12](#1112-large-values-and-a-replaced-node-phase-57)) |
-| macOS | The **non-blocking** CI job built and tested phase 20a green, checked step by step on the pull request (not just the overall tick). Since then it has passed on many changes, among them phases 55, 57 and 58; but GitHub often had no macOS machine free, cancelled the job after 15 minutes and marked the whole CI run failed. So it now runs weekly, in `scheduled.yml`, where it has not run yet. The release workflow also builds for macOS, without running the tests there. For v0.2.5 no machine was free twice in a row, which held up the whole release; since then a release does not wait for macOS, and that archive is added when it is built. Nobody has run the node on a Mac |
+| macOS | The **non-blocking** CI job built and tested phase 20a green, checked step by step on the pull request (not just the overall tick). Since then it has passed on many changes, among them phases 55, 57 and 58; but GitHub often had no macOS machine free, cancelled the job after 15 minutes and marked the whole CI run failed. So it now runs weekly, in `scheduled.yml`; its first run there, with the code of v0.2.5, passed. The release workflow also builds for macOS, without running the tests there. For v0.2.5 no machine was free twice in a row, which held up the whole release; since then a release does not wait for macOS, and that archive is added when it is built. Nobody has run the node on a Mac |
 | Real power loss and the fsync-before-rename ordering of snapshot and WAL replacement | The crash tests copy the data directory between the steps; they cannot cut power or reorder disk writes. The ordering is correct by construction (and was reviewed), but not something a test here can prove |
 | A cluster of mixed versions for longer than an upgrade takes, or across hosts | Upgrades from v0.2.1 and v0.2.2 were run on one Windows machine, each in about two minutes ([§11.16](#1116-upgrading-a-live-cluster-phase-61)). No release before v0.2.1 was tried |
 
@@ -460,6 +460,8 @@ Checking the 400,000 archived entries took another 2.1 s, in the background.
 **From v0.2.4**, the upgrade scenario passed 20 of 20 checks with a v0.2.4 built from its tag, and in CI from the published v0.2.2, v0.2.3 and v0.2.4. The v0.2.4 `sentinel-cli` refuses an archived log, as expected, and accepts the same log put together with `zcat`.
 
 **A bug the tests found:** `verify` could fail if a node closed its very first file at the moment that file was being opened. Nothing was wrong with the log.
+
+**A bug that got into v0.2.5.** The unit test for archived copies failed in CI on `main`, once on Linux and once on Windows, and passed when run again; it had found a real fault. A node that loads its copy of another node's log a second time, after a problem with the copy, could do so while the first load was still compressing it. Two threads then wrote the same archive file, the damaged one could stay, and the original was deleted. A node opens its own log only once, so only copies were at risk, and the checks report such a copy. Since v0.2.6 opening a log first stops whoever had it open and waits for the compression under way. A new test failed three times of three without the fix.
 
 **A false lead.** In one run two writes were still unanswered 30 seconds after the load had stopped, and restarted nodes stood still for up to 20 seconds. That was not the archive: with it turned off, 545 requests waited in vain in the same way. The harness trims the Raft log every 10 entries so that snapshots happen often, and under this load a restarted node then needs one snapshot after another. With the default of 1,000 no request waited in vain, and the scenario now uses that.
 
