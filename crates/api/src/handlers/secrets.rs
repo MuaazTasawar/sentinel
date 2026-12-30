@@ -897,6 +897,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_burst_right_after_the_start_triggers_auto_seal() {
+        // No earlier reads at all: a node that was just started and unsealed.
+        // One bucket of an hour, so that a slow machine cannot spread the burst.
+        let detector =
+            sentinel_anomaly::AnomalyDetector::new(std::time::Duration::from_secs(3600), 10, 3.0)
+                .with_min_burst(8);
+        let (state, _dir) = test_state_with_detector(detector).await;
+        let kek = state.kek.clone();
+        let router = app(state);
+        let put = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/secrets/db-password")
+            .body(axum::body::Body::from("hunter2"))
+            .unwrap();
+        router.clone().oneshot(put).await.unwrap();
+
+        for i in 1..=8 {
+            let expected = if i < 8 {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(
+                status_of(&router, "/secrets/db-password").await,
+                expected,
+                "read #{i}"
+            );
+        }
+        assert!(kek.lock().await.is_none(), "the vault sealed itself");
+    }
+
+    #[tokio::test]
     async fn list_while_sealed_returns_503() {
         let (state, _dir) = sealed_state().await;
         state.storage.put("secrets/hidden", vec![1]).await.unwrap();

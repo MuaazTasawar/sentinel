@@ -22,6 +22,8 @@ Everything planned is done except OCSP, which was left out on purpose: revocatio
 - [x] A live cluster upgraded from v0.2.1 and v0.2.2 while clients write (phase 61, [§11.16](testing.md#1116-upgrading-a-live-cluster-phase-61)).
 - [x] A long run that watches for growth, and only the newest audit entries kept in memory (phase 62, [§11.17](testing.md#1117-a-long-run-phase-62)).
 - [x] Old audit entries are archived: compressed, still one chain, so a restart no longer takes longer as the log grows (phase 63, [§5.26](concepts.md#526-archiving-old-audit-entries-phase-63), [§11.18](testing.md#1118-archived-audit-logs-phase-63)).
+- [x] The auto-seal watches from the first read after a start (phase 64, [§11.19](testing.md#1119-the-auto-seal-right-after-a-start-phase-64)).
+- [ ] A read limit per client, for a thief who reads slowly or speeds up step by step ([§13.2](security.md#132-remaining), item 8).
 - [ ] Moving archived audit entries to other storage: nothing is deleted, so the logs still grow, about five times more slowly.
 - [x] Bind every stored value to its secret name with AES-GCM associated data (phase 31).
 - [x] Shamir hardening: branch-free field arithmetic, no share at `x = 0`, zeroized coefficients (phase 32).

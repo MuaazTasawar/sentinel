@@ -1,6 +1,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// The baseline covers at least this many buckets. Until that many have
+/// closed, the missing ones count as silence.
+const MIN_BASELINE_BUCKETS: usize = 5;
+
 /// The result of a detection check: the current bucket's raw count
 /// alongside the historical baseline it was compared against, so a
 /// caller (or an audit-log entry) can explain *why* something looked
@@ -16,9 +20,8 @@ pub struct AnomalyReport {
 /// A read-only, display-oriented view of a detector's current state —
 /// separate from `AnomalyReport` because a snapshot is taken on demand
 /// for observability (e.g. a dashboard poll) and always returns
-/// something, even during warm-up before enough history exists to ever
-/// flag an anomaly; `AnomalyReport` only ever exists at the moment a
-/// real detection fires.
+/// something, even before the first access; `AnomalyReport` only ever
+/// exists at the moment a real detection fires.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DetectorSnapshot {
     pub current_count: u32,
@@ -43,7 +46,6 @@ pub struct DetectorSnapshot {
 pub struct AnomalyDetector {
     bucket_duration: Duration,
     max_history: usize,
-    min_history_for_detection: usize,
     z_threshold: f64,
     min_burst: u32,
     history: VecDeque<u32>,
@@ -63,7 +65,6 @@ impl AnomalyDetector {
         Self {
             bucket_duration,
             max_history,
-            min_history_for_detection: 5,
             z_threshold,
             min_burst: 1,
             history: VecDeque::new(),
@@ -92,12 +93,10 @@ impl AnomalyDetector {
 
     /// Records one access at time `now`. Returns `Some(report)` if,
     /// after recording this access, the current bucket's count is
-    /// anomalous relative to history — `None` otherwise, including
-    /// during the initial warm-up period before enough history has
-    /// accumulated (a documented limitation: this detector cannot flag
-    /// anomalies before it has a baseline to compare against, so an
-    /// attack starting the instant a node comes online would not be
-    /// caught until `min_history_for_detection` buckets have elapsed).
+    /// anomalous relative to history — `None` otherwise. There is no
+    /// warm-up: before the first accesses the baseline is silence, so a
+    /// burst right after a node starts is flagged once it reaches the
+    /// count floor.
     pub fn record_access(&mut self, now: Instant) -> Option<AnomalyReport> {
         self.roll_to(now);
         self.current_count += 1;
@@ -127,27 +126,10 @@ impl AnomalyDetector {
 
     /// A point-in-time view for display purposes — safe to call as often
     /// as needed (e.g. every dashboard poll), and never mutates state or
-    /// affects detection logic. Always returns real numbers, even before
-    /// `min_history_for_detection` buckets have accumulated (mean/stddev
-    /// are simply computed over however much history exists so far,
-    /// which may be zero, in which case both are 0.0).
+    /// affects detection logic. The mean and stddev are the ones the next
+    /// check would use; before the first access both are 0.0.
     pub fn snapshot(&self) -> DetectorSnapshot {
-        let n = self.history.len() as f64;
-        let (mean, stddev) = if n == 0.0 {
-            (0.0, 0.0)
-        } else {
-            let mean = self.history.iter().map(|&c| c as f64).sum::<f64>() / n;
-            let variance = self
-                .history
-                .iter()
-                .map(|&c| {
-                    let d = c as f64 - mean;
-                    d * d
-                })
-                .sum::<f64>()
-                / n;
-            (mean, variance.sqrt())
-        };
+        let (mean, stddev) = self.baseline();
         DetectorSnapshot {
             current_count: self.current_count,
             recent_history: self.history.iter().copied().collect(),
@@ -156,25 +138,27 @@ impl AnomalyDetector {
         }
     }
 
+    /// Mean and standard deviation of the closed buckets. Seconds before the
+    /// first access count as silent ones, up to `MIN_BASELINE_BUCKETS`: a
+    /// node that has just started is judged like one after a quiet spell.
+    fn baseline(&self) -> (f64, f64) {
+        let n = self.history.len().max(MIN_BASELINE_BUCKETS) as f64;
+        let missing = n - self.history.len() as f64;
+        let mean = self.history.iter().map(|&c| c as f64).sum::<f64>() / n;
+        let squares = self
+            .history
+            .iter()
+            .map(|&c| (c as f64 - mean).powi(2))
+            .sum::<f64>()
+            + missing * mean * mean;
+        (mean, (squares / n).sqrt())
+    }
+
     fn check_anomaly(&self) -> Option<AnomalyReport> {
-        if self.history.len() < self.min_history_for_detection {
-            return None;
-        }
         if self.current_count < self.min_burst {
             return None;
         }
-        let n = self.history.len() as f64;
-        let mean = self.history.iter().map(|&c| c as f64).sum::<f64>() / n;
-        let variance = self
-            .history
-            .iter()
-            .map(|&c| {
-                let d = c as f64 - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / n;
-        let stddev = variance.sqrt();
+        let (mean, stddev) = self.baseline();
 
         if stddev == 0.0 {
             return if self.current_count as f64 > mean {
@@ -212,11 +196,45 @@ mod tests {
     }
 
     #[test]
-    fn no_detection_during_warmup_regardless_of_count() {
-        let mut d = AnomalyDetector::new(Duration::from_secs(1), 10, 3.0);
+    fn a_burst_in_the_very_first_bucket_is_flagged_at_the_floor() {
+        // A node that has just started has no history. That must not switch the
+        // detector off: whoever restarts a node could then read everything.
+        let mut d = AnomalyDetector::new(Duration::from_secs(1), 60, 3.0).with_min_burst(10);
         let t0 = base();
-        for _ in 0..100 {
-            assert!(d.record_access(t0).is_none());
+        for i in 1..=9 {
+            assert!(
+                d.record_access(t0).is_none(),
+                "read #{i} is below the floor"
+            );
+        }
+        let report = d.record_access(t0).expect("the 10th read is flagged");
+        assert_eq!(report.current_count, 10);
+        assert_eq!(report.baseline_mean, 0.0);
+    }
+
+    #[test]
+    fn a_burst_soon_after_the_first_reads_is_flagged() {
+        // One read a second, then a burst after 1, 2, ... 6 seconds of history.
+        for quiet in 1..=6 {
+            let mut d = AnomalyDetector::new(Duration::from_secs(1), 60, 3.0).with_min_burst(10);
+            let t0 = base();
+            for s in 0..quiet {
+                assert!(d.record_access(t0 + Duration::from_secs(s)).is_none());
+            }
+            let burst = t0 + Duration::from_secs(quiet);
+            let first = (1..=40).find(|_| d.record_access(burst).is_some());
+            assert_eq!(first, Some(10), "after {quiet} s of history");
+        }
+    }
+
+    #[test]
+    fn traffic_below_the_floor_is_never_flagged_from_the_start() {
+        let mut d = AnomalyDetector::new(Duration::from_secs(1), 60, 3.0).with_min_burst(10);
+        let t0 = base();
+        for s in 0..90 {
+            for _ in 0..9 {
+                assert!(d.record_access(t0 + Duration::from_secs(s)).is_none());
+            }
         }
     }
 
@@ -399,14 +417,14 @@ mod tests {
     fn bare_rule_flags_a_lone_read_after_a_quiet_spell() {
         // Documents the flaw the floor exists to fix: with the node's real
         // settings (1 s buckets, 60-bucket window, z = 3.0) and no floor,
-        // two ordinary reads 20 s apart trip the detector.
+        // ordinary reads 20 s apart trip the detector.
         let mut d = AnomalyDetector::new(Duration::from_secs(1), 60, 3.0);
         let t0 = base();
         let flagged = reads_at(&mut d, t0, &[0, 20]);
         assert_eq!(
             flagged,
-            vec![false, true],
-            "the bare rule flags the second, lone read"
+            vec![true, true],
+            "the bare rule flags every lone read, the first one too"
         );
     }
 

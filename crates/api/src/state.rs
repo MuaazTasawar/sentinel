@@ -142,7 +142,8 @@ pub mod test_support {
     }
 
     pub fn default_detector() -> AnomalyDetector {
-        AnomalyDetector::new(std::time::Duration::from_secs(3600), 20, 3.0)
+        // Never flags: for tests that are not about the auto-seal.
+        AnomalyDetector::new(std::time::Duration::from_secs(3600), 20, 3.0).with_min_burst(u32::MAX)
     }
 
     /// Sends the tests' `tracing` output to the test harness, so that a test

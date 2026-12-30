@@ -290,13 +290,13 @@ z    = (current_count − mean) / stddev        flag if  z > threshold
 | Bucket width | 1 s | Resolution of the rate signal |
 | `max_history` | 60 buckets | Rolling baseline length |
 | `z_threshold` | 3.0 | Std-devs above mean that counts as anomalous |
-| `min_history_for_detection` | 5 | Warm-up — **no detection before 5 closed buckets** |
+| `MIN_BASELINE_BUCKETS` | 5 | The baseline covers at least this many buckets; until that many have closed, the missing ones count as silence. **There is no warm-up** (phase 64) |
 | `min_burst` (`anomaly_min_burst`) | 10 | Count floor — **a bucket with fewer reads than this is never flagged**, whatever its z-score |
 
 Behaviours worth knowing:
 
-- **Idle gaps count as zero buckets** — silence is part of the baseline.
-- **Flat baseline (stddev = 0):** *any* count above the mean is flagged (`z = ∞`) — which is exactly why the count floor exists. After a quiet spell the baseline is all zeros, and without a floor a **single ordinary read** scores as an infinite-sigma outlier: with the node's old settings (1 s buckets, 60-bucket window, `z = 3.0`) two reads 20 s apart gave `z = 4.36` and would have sealed the vault. A bucket now needs at least `anomaly_min_burst` reads before it can flag (the library default is 1, i.e. no floor; the node sets 10). An application that reads N secrets in one burst at start-up needs a value greater than N, or it will seal its own vault.
+- **Idle gaps count as zero buckets** — silence is part of the baseline. So is the time before the first read: a node that has just started is judged like one after a quiet spell, and a burst is flagged at its 10th read. Until phase 64 nothing was flagged in the first five seconds ([§11.19](testing.md#1119-the-auto-seal-right-after-a-start-phase-64)).
+- **Flat baseline (stddev = 0):** *any* count above the mean is flagged (`z = ∞`) — which is exactly why the count floor exists. After a quiet spell the baseline is all zeros, and without a floor a **single ordinary read** scores as an infinite-sigma outlier: with the node's old settings (1 s buckets, 60-bucket window, `z = 3.0`) two reads 20 s apart gave `z = 4.36` and would have sealed the vault. A bucket now needs at least `anomaly_min_burst` reads before it can flag (the library default is 1, i.e. no floor; the node sets 10). An application that reads N secrets in one burst at start-up, or that normally reads N a second, needs a value greater than N, or it will seal its own vault: after a quiet spell, and since phase 64 also right after a node has started or when clients move to a node that has served no reads yet.
 - **Worked example:** a baseline alternating 2 and 4 reads/second has mean 3, stddev 1, so with `z = 3.0` the current bucket is flagged once it exceeds `3 + 3×1 = 6` → on the **7th read** within that second.
 - Detection fires *during* a burst, not after (tested: flagged well before 40 requests land).
 - One detector covers **aggregate** node traffic, so a coordinated multi-identity attack still shows as one spike. Only **successful** reads count: lookups of names that do not exist (404), requests while sealed, and failed decryptions do not, so a client looping over made-up names cannot lock the vault.
