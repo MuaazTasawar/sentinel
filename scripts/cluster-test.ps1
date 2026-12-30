@@ -46,8 +46,9 @@
              part that is changed or missing is reported by its node
     soak     not part of 'all': -SoakMinutes (60) of steady load on a fixed set of keys while nodes are killed, paused and
              restarted at random. Records every node's memory, handles, threads, files and the clients' response times in
-             soak.csv, and fails if any of them keeps climbing. Node 1 is paused but never killed, so that its memory has one
-             unbroken history. To end a run early, with all its checks, create a file named 'stop' in the run folder.
+             soak.csv, and fails if any of them keeps climbing. Audit logs are archived every -SoakArchiveEntries (5000), and
+             every -SoakRemakeMinutes (15) a node loses a copy of another node's log and is disturbed while it makes a new one.
+             Node 1 is paused but never killed, so that its memory has one unbroken history. To end a run early, with all its checks, create a file named 'stop' in the run folder.
              Give it an hour or more, on a computer that does nothing else. Only the audit logs may grow; for a night, point -WorkDir at a disk with some GB free
     bench    not part of 'all': measures throughput and latency with `sentinel-cli bench` against the leader of a
              -NodeCount 1 or -NodeCount 3 cluster and saves the numbers as bench.json in the run folder. Use release builds
@@ -76,6 +77,8 @@ param(
     [int]$SoakMinutes = 60,
     [int]$SoakWorkers = 6,
     [int]$SoakPauseMs = 60,
+    [int]$SoakArchiveEntries = 5000,
+    [double]$SoakRemakeMinutes = 15,
     [int]$Seed = 0
 )
 
@@ -1111,10 +1114,11 @@ function Unseal-Node([int]$i) {
 
 function Test-AuditChain([int]$i) {
     $f = $script:Nodes[$i].Audit
-    $r = Invoke-Native $script:Cli @('verify', $f)
+    # After a long run a log takes a while, more so when nodes that have just started check their own archives at the same time.
+    $r = Invoke-Native $script:Cli @('verify', $f) $null '' 900
     if ($r.Code -eq 0) { return @{ Ok = $true; Note = ($r.Out.Trim().Split("`n") | Select-Object -Last 1).Trim() } }
     if ((($r.Out + $r.Err) -match 'INCOMPLETE FINAL RECORD')) {
-        $r2 = Invoke-Native $script:Cli @('verify', $f, '--allow-torn-tail')
+        $r2 = Invoke-Native $script:Cli @('verify', $f, '--allow-torn-tail') $null '' 900
         if ($r2.Code -eq 0) { return @{ Ok = $true; Note = 'chain OK; an unfinished last record was ignored' } }
     }
     return @{ Ok = $false; Note = (($r.Out + $r.Err).Trim()) }
@@ -2314,7 +2318,7 @@ function Test-Copies {
         foreach ($o in 1..3) {
             if ($h -eq $o) { continue }
             $copy = P ($script:Nodes[$h].Audit + '.replicas') ('node-{0}.jsonl' -f $o)
-            $v = Invoke-Native $script:Cli @('verify', $copy, '--allow-torn-tail')
+            $v = Invoke-Native $script:Cli @('verify', $copy, '--allow-torn-tail') $null '' 900
             $parts = @(Get-ChildItem -LiteralPath ($copy + '.archive') -Filter '*.jsonl.gz' -ErrorAction SilentlyContinue).Count
             if (($v.Code -ne 0) -or ($parts -lt 1)) { $bad += ('node {0} of {1}: {2} parts, {3}' -f $h, $o, $parts, ($v.Out + $v.Err).Trim()) }
         }
@@ -2537,6 +2541,66 @@ function Check-NoGrowth([string]$What, $Seconds, $Values, [double]$Share, [doubl
     Check "no steady growth: $What" $ok ('from {0:N1} {2}, trend over the rest of the run {1:+0.0;-0.0;0.0} {2}' -f $from, $grew, $Unit).Replace('  ', ' ')
 }
 
+# What is wrong with a node's own archive or with its copies of the other logs, as it reports it. A copy that cannot be
+# written is left out: the soak scenario does that on purpose.
+function Get-AuditTrouble([int]$i) {
+    $out = @()
+    $j = Get-Json $i '/sys/audit-replicas'
+    if ($null -ne $j) {
+        foreach ($c in @($j.copies)) {
+            if (($null -ne $c.problem) -and ($c.problem -notmatch 'cannot write this node''s copy')) { $out += ('node {0}, copy of node {1}: {2}' -f $i, $c.node, $c.problem) }
+        }
+    }
+    if ((Get-Metric $i 'sentinel_audit_archive_problem') -eq 1) { $out += "node ${i}: its own archive" }
+    return $out
+}
+
+# Files that only two threads compressing the same part leave behind: a part is compressed into a .tmp file, which gets its
+# name before the uncompressed part is deleted. So one without that part belongs to a thread that came too late. The archive
+# can be whole all the same, which is why this is looked for (v0.2.5 did it).
+function Get-StrayParts([string]$Parts) {
+    $files = @(Get-ChildItem -LiteralPath $Parts -Filter '*.jsonl.gz.tmp' -ErrorAction SilentlyContinue)
+    return @($files | Where-Object { (-not (Test-Path -LiteralPath ($_.FullName -replace '\.gz\.tmp$', ''))) -and (Test-Path -LiteralPath $_.FullName) } | ForEach-Object { $_.FullName })
+}
+
+# Node $h loses its copy of node $o's log and has to make it again, which closes one part after another, faster than they are
+# compressed. In the middle of that either the copy cannot be written for some seconds, so that the node reads it again every
+# round, or the node is killed. Returns whether parts were waiting to be compressed at that moment.
+function Start-Remake([int]$h, [int]$o, [bool]$Kill) {
+    $copy = P ($script:Nodes[$h].Audit + '.replicas') ('node-{0}.jsonl' -f $o)
+    $parts = $copy + '.archive'
+    Stop-NodeHard $h
+    foreach ($f in $copy, $parts) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force } }
+    Start-Node $h
+    $r = @{ Back = $false; Waiting = 0; Reread = $false }
+    $r.Back = (Wait-Until { $null -ne (Get-NodeStatus $h) } 60) -and (Unseal-Node $h)
+    $waiting = { @(Get-ChildItem -LiteralPath $parts -Filter '*.jsonl' -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+\.jsonl$' }).Count }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (($sw.Elapsed.TotalSeconds -lt 30) -and ((& $waiting) -lt 2)) { Start-Sleep -Milliseconds 50 }
+    $r.Waiting = & $waiting
+    if ($Kill) {
+        Stop-NodeHard $h
+        Start-Node $h
+        $r.Back = $r.Back -and (Wait-Until { $null -ne (Get-NodeStatus $h) } 60) -and (Unseal-Node $h)
+        return $r
+    }
+    $sw.Restart()
+    while ($sw.Elapsed.TotalSeconds -lt 7) {
+        # Again and again: a file closed meanwhile has a successor that can be written.
+        try { (New-Object IO.FileInfo $copy).IsReadOnly = $true } catch { }
+        if (-not $r.Reread) {
+            $c = @((Get-Json $h '/sys/audit-replicas').copies) | Where-Object { $_.node -eq $o }
+            $r.Reread = ($null -ne $c) -and ($c.problem -match 'cannot write this node''s copy')
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    # The one that was made read-only may have been closed since.
+    foreach ($f in @($copy) + @(Get-ChildItem -LiteralPath $parts -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) {
+        try { (New-Object IO.FileInfo $f).IsReadOnly = $false } catch { }
+    }
+    return $r
+}
+
 function Scenario-Soak {
     Section "soak: $SoakMinutes minutes of steady load with random kills and pauses, watching what every node uses"
     Ensure-ClusterReady
@@ -2551,6 +2615,7 @@ function Scenario-Soak {
     $load = New-Object SentinelSoak -ArgumentList $urls, (P $script:PkiDir 'app-writer.pfx'), (P $script:PkiDir 'app-reader.pfx'), $script:PfxPass
     $rows = New-Object System.Collections.ArrayList
     $down = $null; $kills = 0; $pauses = 0; $failedBack = @(); $worstGap = 0.0
+    $remakes = 0; $reread = 0; $midway = 0; $notRemade = @(); $trouble = @(); $stray = @(); $nextRemake = $SoakRemakeMinutes * 60
     $backTimes = New-Object System.Collections.ArrayList
     $first = $script:Nodes[1].Proc.Id
     $sampleSec = 15.0
@@ -2562,7 +2627,29 @@ function Scenario-Soak {
         while ($sw.Elapsed.TotalSeconds -lt $total) {
             $t = $sw.Elapsed.TotalSeconds
             if (Test-Path -LiteralPath $stopFile) { Log ('  stopped early, after {0:N1} minutes' -f ($t / 60)); break }
-            if (($null -eq $down) -and ($t -ge $nextFault)) {
+            if (($null -eq $down) -and ($t -ge $nextRemake)) {
+                $v = $rng.Next(2, 4); $o = @(1..3 | Where-Object { $_ -ne $v })[$rng.Next(0, 2)]
+                if ($script:LeaderHint -eq $v) { $script:LeaderHint = 0 }
+                $r = Start-Remake $v $o (($remakes % 3) -eq 2)
+                $remakes++
+                if ($r.Waiting -gt 0) { $midway++ }
+                if ($r.Reread) { $reread++ }
+                if (-not $r.Back) { $failedBack += ('node {0} at {1:N0} s' -f $v, $t) }
+                $down = @{ Kind = 'remake'; Node = $v; Of = $o; End = $t; GiveUp = $sw.Elapsed.TotalSeconds + 900 }
+            }
+            elseif (($null -ne $down) -and ($down.Kind -eq 'remake')) {
+                $v = $down.Node; $o = $down.Of
+                $length = Get-Metric $down.Of 'sentinel_audit_entries'
+                if (($null -ne $length) -and ((Get-CopyLength $down.Node $down.Of) -ge ($length - 200))) { $down = $null }
+                elseif ($t -ge $down.GiveUp) { $notRemade += ('node {0} of node {1} at {2:N0} s' -f $down.Node, $down.Of, $t); $down = $null }
+                if ($null -eq $down) {
+                    # Now: the next loss of this copy takes the traces with it.
+                    $stray += @(Get-StrayParts (P ($script:Nodes[$v].Audit + '.replicas') ('node-{0}.jsonl.archive' -f $o)) | Where-Object { $stray -notcontains $_ })
+                    $nextRemake = $sw.Elapsed.TotalSeconds + $SoakRemakeMinutes * 60
+                    $nextFault = $sw.Elapsed.TotalSeconds + 15.0
+                }
+            }
+            elseif (($null -eq $down) -and ($t -ge $nextFault)) {
                 if ($rng.Next(0, 3) -lt 2) {
                     $v = $rng.Next(2, 4)
                     Stop-NodeHard $v; $kills++
@@ -2605,6 +2692,9 @@ function Scenario-Soak {
                     if ((Invoke-Sentinel 1 'GET' '/api/status').Status -eq 200) { $dash = [math]::Round($b.Elapsed.TotalMilliseconds, 1) }
                 }
                 $row['N1DashboardMs'] = $dash
+                foreach ($i in 1..3) {
+                    if (Test-Reachable $i) { foreach ($x in @(Get-AuditTrouble $i)) { if ($trouble -notcontains $x) { $trouble += $x; Log ('  {0:N1} min  {1}' -f $sw.Elapsed.TotalMinutes, $x) 'Red' } } }
+                }
                 $o = [pscustomobject]$row
                 [void]$rows.Add($o)
                 $o | Export-Csv -LiteralPath $csv -NoTypeInformation -Append -Encoding ASCII -WarningAction SilentlyContinue
@@ -2612,8 +2702,8 @@ function Scenario-Soak {
                 if ($free -lt 1.0) { Check 'the disk has room for the run' $false ('{0:N1} GB left after {1:N0} minutes' -f $free, ($sw.Elapsed.TotalMinutes)); break }
                 if ($sw.Elapsed.TotalSeconds -ge $nextNote) {
                     $nextNote = $sw.Elapsed.TotalSeconds + [math]::Max(60.0, $total / 40)
-                    Log ('  {0,6:N1} min  node 1: {1,6:N1} MB, {2} handles, {3} audit entries | state {4:N1} MB, audit {5:N1} MB | write {6:N0} ms, read {7:N0} ms, dashboard {8:N0} ms | {9} kills, {10} pauses' -f
-                        $sw.Elapsed.TotalMinutes, $o.N1PrivateMB, $o.N1Handles, $o.N1AuditEntries, $o.N1StateMB, $o.N1AuditMB, $o.WriteMs, $o.ReadMs, $o.N1DashboardMs, $kills, $pauses)
+                    Log ('  {0,6:N1} min  node 1: {1,6:N1} MB, {2} handles, {3} audit entries | state {4:N1} MB, audit {5:N1} MB | write {6:N0} ms, read {7:N0} ms, dashboard {8:N0} ms | {9} kills, {10} pauses, {11} copies made again' -f
+                        $sw.Elapsed.TotalMinutes, $o.N1PrivateMB, $o.N1Handles, $o.N1AuditEntries, $o.N1StateMB, $o.N1AuditMB, $o.WriteMs, $o.ReadMs, $o.N1DashboardMs, $kills, $pauses, $remakes)
                 }
             }
             Start-Sleep -Milliseconds 500
@@ -2636,6 +2726,30 @@ function Scenario-Soak {
     foreach ($i in 1..3) {
         $bad = @($load.Check($urls[$i - 1], 60))
         Check "node $i holds the result of every acknowledged write and delete" ($bad.Count -eq 0) ("$($load.KeyCount) keys, $($bad.Count) wrong " + (($bad | Select-Object -First 3) -join '; '))
+    }
+
+    [void](Wait-Until { foreach ($h in 1..3) { foreach ($o in 1..3) { if (($h -ne $o) -and ((Get-CopyLength $h $o) -lt ((Get-Metric $o 'sentinel_audit_entries') - 5))) { return $false } } }; return $true } 600)
+    foreach ($i in 1..3) { $trouble += @(Get-AuditTrouble $i | Where-Object { $trouble -notcontains $_ }) }
+    Check 'no node reported a problem with its archive or a copy' ($trouble.Count -eq 0) (($trouble | Select-Object -First 5) -join '; ')
+    foreach ($i in 1..3) {
+        $n = Get-Metric $i 'sentinel_audit_entries'
+        $a = Test-AuditChain $i
+        Check "node $i's log is one chain from its first entry to its last" ($a.Ok -and ($a.Note -match '(\d+) entries') -and ([int64]$Matches[1] -ge $n)) ('{0}; {1} of them archived' -f $a.Note, (Get-Metric $i 'sentinel_audit_archived_entries'))
+    }
+    $bad = @(Test-Copies)
+    Check 'every copy of another node''s log is archived too, and verifies' ($bad.Count -eq 0) ($bad -join '; ')
+    foreach ($i in 1..3) {
+        $dirs = @($script:Nodes[$i].Audit + '.archive') + @(1..3 | Where-Object { $_ -ne $i } | ForEach-Object { P ($script:Nodes[$i].Audit + '.replicas') ('node-{0}.jsonl.archive' -f $_) })
+        foreach ($d in $dirs) { $stray += @(Get-StrayParts $d | Where-Object { $stray -notcontains $_ }) }
+    }
+    Check 'no part was ever compressed by two threads at once' ($stray.Count -eq 0) ('{0} files left behind {1}' -f $stray.Count, (($stray | Select-Object -First 3) -join '; '))
+    # Also one that was in order again a round later. (Windows refuses to delete a file that was made read-only here.)
+    $said = @(1..3 | ForEach-Object { Get-ChildItem -LiteralPath $script:Nodes[$_].Dir -Filter 'out-*.log' } | Select-String -SimpleMatch 'copy cannot be used' | Where-Object { $_.Line -notmatch 'os error 5\)' })
+    Check 'no node ever found a copy it could not use' ($said.Count -eq 0) ('{0} times {1}' -f $said.Count, $(if ($said.Count -gt 0) { $said[0].Line } else { '' }))
+    if ($remakes -gt 0) {
+        Check 'every copy that was lost was made again' ($notRemade.Count -eq 0) ('{0} times; not: {1}' -f $remakes, ($notRemade -join '; '))
+        # Without this the run says nothing about the fault of v0.2.5.
+        Check 'copies were read again, or their node killed, while parts of them were waiting to be compressed' (($midway -gt 0) -and ($reread -gt 0)) ("parts waiting $midway times, copy read again $reread times, of $remakes")
     }
 
     $calm = @($rows | Where-Object { $_.Fault -eq '' })
@@ -2692,7 +2806,7 @@ if ($Scenario -eq 'bench') { $script:SnapshotThreshold = 10000 }
 if (@('large', 'replace', 'archive', 'soak') -contains $Scenario) { $script:SnapshotThreshold = 1000 }
 $script:ArchiveEntries = 100000
 if ($Scenario -eq 'archive') { $script:ArchiveEntries = 1000 }
-if ($Scenario -eq 'soak') { $script:ArchiveEntries = 5000 }
+if ($Scenario -eq 'soak') { $script:ArchiveEntries = $SoakArchiveEntries }
 if ($script:SeedValue -eq 0) { $script:SeedValue = [Environment]::TickCount }
 if ($BinDir -ne '') { $script:Bin = $BinDir }
 else { $script:Bin = P (P (Split-Path -Parent $PSScriptRoot) 'target') 'debug' }

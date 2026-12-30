@@ -428,7 +428,7 @@ The other scenarios on this version: the default set 108 of 108, `replace` 17 of
 
 What was behind them:
 
-- **The response times were the test's own.** A new client on the same nodes and the same data, right afterwards, measured 38 ms for a write and 6 ms for a read. The test's client kept a little memory for every request, and after a million requests it was slow. It now keeps one client for each certificate. With that, memory stayed flat over 9,000 requests, and response times stayed flat over an 11-minute run at higher load. The twelve hours have **not** been repeated with it.
+- **The response times were the test's own.** A new client on the same nodes and the same data, right afterwards, measured 38 ms for a write and 6 ms for a read. The test's client kept a little memory for every request, and after a million requests it was slow. It now keeps one client for each certificate. With that, memory stayed flat over 9,000 requests, and response times stayed flat over an 11-minute run at higher load. The twelve hours were repeated with it later, with archiving on ([§11.18](#1118-archived-audit-logs-phase-63)).
 - **A restart takes longer as the audit log grows**, by design: a node verifies its whole log before it answers. About 450,000 entries (163 MB) took 7 s with a debug build. The script now reports this and no longer fails on it. The copies of the other nodes' logs are verified too, and that used to hold up requests; it now happens in the background.
 - **Memory is not a leak, as far as could be measured.** Node 1 went from 38 MB after half an hour to 46 MB after eight and a half hours, and stayed there for the last three. Counted inside the program, what it uses moved between 13 and 20 MB for an hour, with no trend. The rest is memory it has freed and the allocator keeps. The limit was raised from 15% to 25%: that passes the twelve hours (21%), and still fails both recorded runs of the version without the fix.
 
@@ -463,8 +463,22 @@ Checking the 400,000 archived entries took another 2.1 s, in the background.
 
 **A bug that got into v0.2.5.** The unit test for archived copies failed in CI on `main`, once on Linux and once on Windows, and passed when run again; it had found a real fault. A node that loads its copy of another node's log a second time, after a problem with the copy, could do so while the first load was still compressing it. Two threads then wrote the same archive file, the damaged one could stay, and the original was deleted. A node opens its own log only once, so only copies were at risk, and the checks report such a copy. Since v0.2.6 opening a log first stops whoever had it open and waits for the compression under way. A new test failed three times of three without the fix.
 
+**Twelve hours with archiving** (v0.2.6, December 2026; the machine, load and faults of [§11.17](#1117-a-long-run-phase-62), a part closed every 5,000 entries). About every 15 minutes a node also lost its copy of another node's log and had to make it again. While parts of that copy were waiting to be compressed, either the copy could not be written for some seconds, so that the node read it again every round, or the node was killed. `cluster-test.ps1 -Scenario soak` now always does this.
+
+- **The load:** 1,137,758 writes and deletes, 863,437 reads, 494 kills, 235 pauses, 43 copies made again (in 38 of them parts were waiting when it was disturbed). No acknowledged write was lost, no consistent read was stale; the longest time without a write was 8.2 s.
+- **The archives:** 1,927,560 entries in the three logs, all but 7,560 of them archived. Every log and every copy verified, and no part was compressed twice.
+- **A killed node answered again after 0.5 s,** at the beginning as at the end. Without archiving that took longer with every entry (7 s at 450,000).
+- **Memory** of node 1: 40 MB in the second hour, 49 MB in the last; the trend, 8.5 MB, is within the limit.
+- **32 of 33 checks passed.** The last one, `verify` on node 1's log, was cut off by the script's limit of 60 s: all three nodes had just been started and were checking their archives, on two processors. Repeated afterwards it took 14 s and passed. The limit is now 15 minutes.
+
+**What it costs: a node checks its whole archive, and its copies, after every start.** That is in the background, but it uses a processor, and it takes longer the longer the log is. Up to a minute after a restart, reads took 30 ms instead of 18 in the last three hours. More than 100 s after one they took 21 ms, against 18 ms in the first three. With a restart every minute and a half that is most of the time; a node that is restarted now and then will not show it.
+
+**Does that run notice the fault of v0.2.5?** At first it did not: v0.2.5 passed all 22 checks, probably because the slower of the two threads usually puts the damaged file right again. Now it also looks for what a second thread leaves behind, and for a copy that could not be used even for one round. With these, v0.2.5 failed in a run on Windows (both checks) and one on Linux (the first).
+
+**A short run says little about memory:** in 12 minutes under a heavier load v0.2.6 failed that check (55 MB, rising by 34 MB) and v0.2.5 passed it.
+
 **A false lead.** In one run two writes were still unanswered 30 seconds after the load had stopped, and restarted nodes stood still for up to 20 seconds. That was not the archive: with it turned off, 545 requests waited in vain in the same way. The harness trims the Raft log every 10 entries so that snapshots happen often, and under this load a restarted node then needs one snapshot after another. With the default of 1,000 no request waited in vain, and the scenario now uses that.
 
 **Mutation checks:** 16 breakages of the new code. The first round missed five, which led to three more tests and a stricter one, and one of those found the bug above. All 16 are caught now.
 
-**Not verified:** a power failure (as opposed to a killed process), a full disk, several hosts, and a long run: the twelve hours of [§11.17](#1117-a-long-run-phase-62) have not been repeated with archiving.
+**Not verified:** a power failure (as opposed to a killed process), a full disk, several hosts, a release build under this load, and more than twelve hours.
