@@ -16,16 +16,16 @@ Each [release](https://github.com/MuaazTasawar/sentinel/releases) carries `senti
 
 ```bash
 # Linux / macOS (any directory)
-gh release download v0.2.6 -R MuaazTasawar/sentinel     # or download from the release page
+gh release download v0.2.7 -R MuaazTasawar/sentinel     # or download from the release page
 sha256sum -c SHA256SUMS.txt --ignore-missing             # macOS: shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf sentinel-v0.2.6-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf sentinel-v0.2.7-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ```powershell
 # Windows
-gh release download v0.2.6 -R MuaazTasawar/sentinel -p "*windows*" -p SHA256SUMS.txt
-Get-FileHash .\sentinel-v0.2.6-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
-Expand-Archive .\sentinel-v0.2.6-x86_64-pc-windows-msvc.zip -DestinationPath .
+gh release download v0.2.7 -R MuaazTasawar/sentinel -p "*windows*" -p SHA256SUMS.txt
+Get-FileHash .\sentinel-v0.2.7-x86_64-pc-windows-msvc.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
+Expand-Archive .\sentinel-v0.2.7-x86_64-pc-windows-msvc.zip -DestinationPath .
 ```
 
 Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, and start the node with the extracted `sentinel-node` instead of `cargo run`. On Linux both need nothing beyond glibc; release archives built before phase 43 still need `libpcsclite1` for `sentinel-cli`.
@@ -33,7 +33,7 @@ Then follow 10.3 onwards with `CLI` pointing at the extracted `sentinel-cli`, an
 **Check who built it.** Releases from v0.2.0 on are signed (phase 53): every archive, and `SHA256SUMS.txt`, has a provenance attestation that says which workflow built it, in which repository, from which tag. The checksums alone only show that a download is intact: whoever could replace an archive on the release page could replace the checksums too. With the [GitHub CLI](https://cli.github.com):
 
 ```bash
-TAG=v0.2.6        # the release you downloaded
+TAG=v0.2.7        # the release you downloaded
 gh attestation verify sentinel-$TAG-x86_64-unknown-linux-gnu.tar.gz --repo MuaazTasawar/sentinel \
   --source-ref refs/tags/$TAG --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
 ```
@@ -134,8 +134,8 @@ Unseal the new node too. The other nodes learn its address from the cluster conf
 docker build -f deploy/docker/Dockerfile -t sentinel:release .
 
 # Check a published image's signature, and use the digest it was checked at
-gh attestation verify oci://ghcr.io/muaaztasawar/sentinel:0.2.6 --repo MuaazTasawar/sentinel \
-  --source-ref refs/tags/v0.2.6 --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
+gh attestation verify oci://ghcr.io/muaaztasawar/sentinel:0.2.7 --repo MuaazTasawar/sentinel \
+  --source-ref refs/tags/v0.2.7 --signer-workflow MuaazTasawar/sentinel/.github/workflows/release.yml
 
 docker run -d --name node1 --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 8443:8443 -v node1-data:/data -v "$PWD/pki:/pki:ro" \
@@ -259,7 +259,7 @@ Then set the new address in the other nodes' `peers` when convenient; until then
 
 ### 10.12 Upgrade a running cluster
 
-From v0.2.1 or later, one node at a time, followers first and the leader last (`sentinel-cli members list` on any node says whether it leads). Clients can keep working ([how this was tested](testing.md#1116-upgrading-a-live-cluster-phase-61)). For each node:
+From v0.2.1 or later, one node at a time, followers first and the leader last (`sentinel-cli members list` on any node says whether it leads). Clients can keep working ([how this was tested](testing.md#1116-upgrading-a-live-cluster-phase-61)). If your applications read ten or more secrets a second, raise `anomaly_min_burst` above that on every node as you upgrade it: after v0.2.6 a node also watches the first seconds after its start, and a burst there seals the whole cluster. For each node:
 
 1. Take it out of your load balancer, if you use one.
 2. Stop it, replace the two binaries, start it with the same configuration **and the same data directories**, and unseal it (with auto-unseal armed, it does that itself).
