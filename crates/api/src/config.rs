@@ -715,6 +715,18 @@ mod tests {
     }
 
     #[test]
+    fn the_node_detector_flags_a_burst_right_after_the_start() {
+        let cfg = NodeConfig::build(None, Some(base_env())).unwrap();
+        let mut d = cfg.anomaly_detector();
+        let now = std::time::Instant::now();
+        assert_eq!(
+            (1..=100).find(|_| d.record_access(now).is_some()),
+            Some(10),
+            "the first reads ever made on a node are watched too"
+        );
+    }
+
+    #[test]
     fn malformed_peer_entry_fails_loudly() {
         let mut env = base_env();
         env.insert("SENTINEL__PEERS".into(), "not-a-valid-entry".into());

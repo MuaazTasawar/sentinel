@@ -335,8 +335,8 @@ async fn main() -> anyhow::Result<()> {
     // this in production should expect to tune bucket width and
     // threshold against their own access patterns before trusting it to
     // seal automatically. On top of the z-score, a bucket needs at least
-    // `anomaly_min_burst` reads before it can flag: after a quiet spell the
-    // baseline is all zeros, and without the floor one ordinary read is an
+    // `anomaly_min_burst` reads before it can flag: after a quiet spell, or
+    // right after the node starts, the baseline is all zeros, and without the floor one ordinary read is an
     // infinite-sigma outlier that would seal the vault.
     let anomaly_detector = Arc::new(tokio::sync::Mutex::new(cfg.anomaly_detector()));
 

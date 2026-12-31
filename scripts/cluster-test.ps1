@@ -44,6 +44,8 @@
     archive  not part of 'all': audit logs archived every 1000 entries while clients write and nodes are killed at random.
              Every log and every copy is whole afterwards; a lost log is put back from a copy with its archive; an archived
              part that is changed or missing is reported by its node
+    burst    not part of 'all': with the default anomaly_min_burst, secrets are read as fast as possible from a node that
+             has only just started. It must hand out a few at most, and every node must seal itself
     soak     not part of 'all': -SoakMinutes (60) of steady load on a fixed set of keys while nodes are killed, paused and
              restarted at random. Records every node's memory, handles, threads, files and the clients' response times in
              soak.csv, and fails if any of them keeps climbing. Audit logs are archived every -SoakArchiveEntries (5000), and
@@ -62,7 +64,7 @@
   The exit code is 0 only if every check passed.
 #>
 param(
-    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped', 'upgrade', 'archive', 'soak')]
+    [ValidateSet('smoke', 'outside', 'replicas', 'restart', 'pause', 'chaos', 'autounseal', 'all', 'bench', 'members', 'large', 'replace', 'wiped', 'upgrade', 'archive', 'burst', 'soak')]
     [string]$Scenario = 'all',
     [ValidateSet(1, 3)]
     [int]$NodeCount = 3,
@@ -2414,6 +2416,55 @@ function Scenario-Archive {
     }
 }
 
+# Reads secrets as fast as it can. Returns how many were handed out before the first refusal.
+function Read-Burst([int]$i, [string[]]$Keys) {
+    $got = 0
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($k in $Keys) {
+        $r = Invoke-Sentinel $i 'GET' "/secrets/$k" 'app-reader' $null 'application/octet-stream' 4000
+        if ($r.Status -ne 200) { break }
+        $got++
+    }
+    return @{ Got = $got; Ms = $sw.ElapsedMilliseconds }
+}
+
+function Scenario-Burst {
+    Section 'burst: a thief reads everything from a node that has only just started'
+    foreach ($i in 1..3) {
+        Stop-NodeHard $i
+        $cfg = P $script:Nodes[$i].Dir '.env.toml'
+        Write-Utf8NoBom $cfg ([IO.File]::ReadAllText($cfg).Replace('anomaly_min_burst = 100000', 'anomaly_min_burst = 10'))
+    }
+    Ensure-ClusterReady
+    $keys = @(1..100 | ForEach-Object { "burst-$_" })
+    $written = 0
+    foreach ($k in $keys) { if (Put-SecretRetry $k "value-$k") { $written++ } }
+    Check '100 secrets written; writes never count towards the auto-seal' (($written -eq 100) -and ((Get-Sealed 1) -eq 0)) "$written written"
+
+    # Once on the leader and once on a follower, each time the first reads since the start.
+    foreach ($who in 'leader', 'follower') {
+        foreach ($i in 1..3) { Stop-NodeHard $i }
+        Ensure-ClusterReady
+        $l = Wait-ForLeader
+        $target = $(if ($who -eq 'leader') { $l } else { Pick-Follower $l })
+        $b = Read-Burst $target $keys
+        # 10 in one second. A burst that crosses into the next second can get a few more.
+        Check "right after a restart, the $who hands out few secrets, not all" ($b.Got -le 25) "$($b.Got) of 100 in $($b.Ms) ms"
+        $all = Wait-Until { ((Get-Sealed 1) -eq 1) -and ((Get-Sealed 2) -eq 1) -and ((Get-Sealed 3) -eq 1) } 15
+        Check "and every node seals itself" $all
+    }
+
+    foreach ($i in 1..3) { Stop-NodeHard $i }
+    Ensure-ClusterReady
+    $ok = 0
+    foreach ($k in $keys[0..19]) {
+        $r = Invoke-Sentinel 1 'GET' "/secrets/$k" 'app-reader' $null 'application/octet-stream' 4000
+        if (($r.Status -eq 200) -and ([string]$r.Body -eq "value-$k")) { $ok++ }
+        Start-Sleep -Milliseconds 250
+    }
+    Check 'ordinary reads right after a restart are all served' (($ok -eq 20) -and ((Get-Sealed 1) -eq 0)) "$ok of 20, four a second"
+}
+
 function Scenario-Upgrade {
     Section 'upgrade: from an earlier release to this one, node by node, while clients write'
     Ensure-ClusterReady
@@ -2861,6 +2912,7 @@ try {
                 'wiped'   { Scenario-Wiped }
                 'upgrade' { Scenario-Upgrade }
                 'archive' { Scenario-Archive }
+                'burst'   { Scenario-Burst }
                 'soak'    { Scenario-Soak }
             }
         } catch {

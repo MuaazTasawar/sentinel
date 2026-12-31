@@ -32,13 +32,13 @@ This table is the only place the test counts are written down. CI (the `build an
 | `sentinel-storage` | 10 |
 | `sentinel-audit` | 50 + 5 |
 | `sentinel-consensus` | 195 |
-| `sentinel-anomaly` | 18 |
-| `sentinel-node` | 250 |
+| `sentinel-anomaly` | 20 |
+| `sentinel-node` | 252 |
 | `sentinel-sim` | 27 + 8 + 8 + 2 + 7 + 8 |
 | `sentinel-cli` | 76 + 2 |
 
 <!-- the CI check reads the next line -->
-**Total: 722 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
+**Total: 726 tests, all passing; `cargo clippy --workspace --all-targets -- -D warnings` is clean.**
 
 ### 11.2 The simulator
 
@@ -482,3 +482,24 @@ Checking the 400,000 archived entries took another 2.1 s, in the background.
 **Mutation checks:** 16 breakages of the new code. The first round missed five, which led to three more tests and a stricter one, and one of those found the bug above. All 16 are caught now.
 
 **Not verified:** a power failure (as opposed to a killed process), a full disk, several hosts, a release build under this load, and more than twelve hours.
+
+### 11.19 The auto-seal right after a start (phase 64)
+
+**Someone testing v0.2.6 from outside the project** read 100 of 100 secrets within half a second from a node that had just been restarted, and the vault stayed open. The documentation listed this as a limit: the detector flagged nothing until it had five seconds of history. But a restart must not switch a protection off, least of all one that whoever can restart a node could use.
+
+**Now the missing seconds count as silence** ([§5.10](concepts.md#510-rolling-z-score-anomaly-detection)), so a node that has just started is judged like one after a quiet spell.
+
+**`cluster-test.ps1 -Scenario burst`** (10 checks) restarts three real nodes with the default floor of 10 and reads 100 secrets as fast as it can, once from the leader and once from a follower. The first reads after the start are the burst.
+
+| | Secrets handed out | Vault |
+|---|---|---|
+| v0.2.6 | 100 of 100, from the leader and from a follower | stays open |
+| This version | 9 of 100, from the leader and from a follower | every node seals itself |
+
+Twenty reads at four a second, right after a restart, are all served.
+
+**Unit tests:** a burst in the first second, and after one to six seconds of history; traffic just below the floor from the start; the node's real settings; and the whole read path. Against the old code the ones about bursts failed.
+
+**What changes for you:** an application that reads ten or more secrets a second needs a higher `anomaly_min_burst`. That was already so after a quiet spell; now it also holds right after a node has started.
+
+**Not stopped:** a thief who stays below the floor, or who knows the rule and speeds up step by step: about 700 secrets in ten seconds, calculated from the rule ([§13.2](security.md#132-remaining), item 8). That needs a limit per client.
