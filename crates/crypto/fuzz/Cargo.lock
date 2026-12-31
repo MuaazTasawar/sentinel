@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "sentinel-crypto"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aes-gcm",
  "argon2",
