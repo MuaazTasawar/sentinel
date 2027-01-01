@@ -144,7 +144,8 @@ impl AnomalyDetector {
     fn baseline(&self) -> (f64, f64) {
         let n = self.history.len().max(MIN_BASELINE_BUCKETS) as f64;
         let missing = n - self.history.len() as f64;
-        let mean = self.history.iter().map(|&c| c as f64).sum::<f64>() / n;
+        // Counted as an integer: a float sum over nothing is -0.0.
+        let mean = self.history.iter().map(|&c| u64::from(c)).sum::<u64>() as f64 / n;
         let squares = self
             .history
             .iter()
@@ -209,7 +210,11 @@ mod tests {
         }
         let report = d.record_access(t0).expect("the 10th read is flagged");
         assert_eq!(report.current_count, 10);
-        assert_eq!(report.baseline_mean, 0.0);
+        assert_eq!(
+            format!("{:.1}", report.baseline_mean),
+            "0.0",
+            "as the audit log prints it, not -0.0"
+        );
     }
 
     #[test]
