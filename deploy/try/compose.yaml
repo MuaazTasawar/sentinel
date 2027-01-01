@@ -1,0 +1,175 @@
+# Sentinel test kit: a three-node secrets vault on your own computer.
+# Needs Docker with Compose, nothing else. Opens no ports. Use made-up secrets only.
+#
+#   docker compose up -d --build            start
+#   docker compose exec client bash         open a shell; type `vault` for the commands
+#   docker compose down -v --rmi all        remove everything again
+#
+# Source and documentation: https://github.com/MuaazTasawar/sentinel
+
+name: sentinel-try
+
+x-node: &node
+  image: ${SENTINEL_IMAGE:-ghcr.io/muaaztasawar/sentinel:0.2.7}
+  platform: linux/amd64
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    setup: { condition: service_completed_successfully }
+
+x-env: &env
+  SENTINEL__API_BIND_ADDR: "0.0.0.0:8443"
+  SENTINEL__STORAGE_PATH: /data/store
+  SENTINEL__CA_CERT_PATH: /pki/ca.crt
+  SENTINEL__CANARY_FILE: /pki/vault/canary.bin
+  SENTINEL__UNSEAL_THRESHOLD: "2"
+  SENTINEL__ADMIN_CNS: admin
+  SENTINEL__WRITER_CNS: writer
+  SENTINEL__READER_CNS: reader
+  SENTINEL__PEER_CNS: node1,node2,node3
+
+services:
+  node1:
+    <<: *node
+    volumes: ["pki:/pki:ro", "node1:/data"]
+    environment:
+      <<: *env
+      SENTINEL__NODE_ID: "1"
+      SENTINEL__TLS_CERT_PATH: /pki/node1.crt
+      SENTINEL__TLS_KEY_PATH: /pki/node1.key
+      SENTINEL__PEERS: "2=https://node2:8443,3=https://node3:8443"
+  node2:
+    <<: *node
+    volumes: ["pki:/pki:ro", "node2:/data"]
+    environment:
+      <<: *env
+      SENTINEL__NODE_ID: "2"
+      SENTINEL__TLS_CERT_PATH: /pki/node2.crt
+      SENTINEL__TLS_KEY_PATH: /pki/node2.key
+      SENTINEL__PEERS: "1=https://node1:8443,3=https://node3:8443"
+  node3:
+    <<: *node
+    volumes: ["pki:/pki:ro", "node3:/data"]
+    environment:
+      <<: *env
+      SENTINEL__NODE_ID: "3"
+      SENTINEL__TLS_CERT_PATH: /pki/node3.crt
+      SENTINEL__TLS_KEY_PATH: /pki/node3.key
+      SENTINEL__PEERS: "1=https://node1:8443,2=https://node2:8443"
+
+  # Runs once: makes the certificates and the vault's key shares.
+  setup: &client
+    image: sentinel-try-client
+    platform: linux/amd64
+    build: &build
+      platforms: [linux/amd64]
+      dockerfile_inline: |
+        FROM ${SENTINEL_IMAGE:-ghcr.io/muaaztasawar/sentinel:0.2.7} AS sentinel
+        FROM debian:bookworm-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates jq less nano
+        COPY --from=sentinel /usr/local/bin/sentinel-cli /usr/local/bin/
+    configs:
+      - { source: vault, target: /usr/local/bin/vault, mode: 0755 }
+    volumes: ["pki:/pki"]
+    command: ["vault", "setup"]
+
+  client:
+    <<: *client
+    command: ["sleep", "infinity"]
+    init: true
+    working_dir: /root
+    volumes: ["pki:/pki:ro", "node1:/logs/node1:ro", "node2:/logs/node2:ro", "node3:/logs/node3:ro"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
+volumes: { pki: {}, node1: {}, node2: {}, node3: {} }
+
+configs:
+  vault:
+    content: |
+      #!/bin/bash
+      # Small helper for trying Sentinel out. (A doubled dollar sign in the Compose file is a plain one here.)
+      # The demo passphrases below are public: never use this setup for real secrets.
+      export DEMO_ALICE=alice-demo-passphrase DEMO_BOB=bob-demo-passphrase DEMO_CAROL=carol-demo-passphrase
+
+      id() { echo --cert "/pki/$$1.crt" --key "/pki/$$1.key"; }
+      # call WHO METHOD NODE PATH [curl options]: prints the answer, then its status code
+      call() {
+        local who=$$1 method=$$2 node=$$3 path=$$4; shift 4
+        curl -sS --path-as-is --max-time 15 --cacert /pki/ca.crt $$(id "$$who") -X "$$method" \
+          -w '\n[%{http_code} from '"$$node"']\n' "$$@" "https://$$node:8443$$path"
+      }
+      nodes() { if [ "$${1:-all}" = all ]; then echo node1 node2 node3; else echo "$$1"; fi; }
+
+      cmd=$${1:-help}; shift
+      case "$$cmd" in
+      setup)
+        [ -f /pki/vault/canary.bin ] && exit 0
+        set -e; cd /pki
+        # The certificate authority's key stays in this container, which is used only once.
+        sentinel-cli pki ca --out /root/ca; cp /root/ca/ca.crt .
+        for n in node1 node2 node3; do sentinel-cli pki issue --ca /root/ca --out . --cn $$n --kind node --san $$n; done
+        for c in admin writer reader; do sentinel-cli pki issue --ca /root/ca --out . --cn $$c --kind client; done
+        sentinel-cli init --holder alice --holder bob --holder carol --threshold 2 --out vault --passphrase-env-prefix DEMO
+        chown -R 10001 /pki ;;
+      status)
+        for n in $$(nodes "$$1"); do
+          if ! ready=$$(call admin GET $$n /readyz --max-time 3 2>/dev/null); then echo "$$n: not running"; continue; fi
+          echo "$$n: $$(call admin GET $$n /cluster/status | head -1 | jq -r '.role // "?"'), $$(head -1 <<< "$$ready")"
+        done ;;
+      unseal)
+        for n in $$(nodes "$$1"); do
+          if call admin GET $$n /readyz --max-time 3 2>/dev/null | grep -q '"ready":true'; then echo "$$n is already unsealed"; continue; fi
+          echo "$$n:"
+          for h in alice bob; do
+            sentinel-cli unseal-file --node https://$$n:8443 --ca /pki/ca.crt $$(id admin) --file /pki/vault/share-$$h.enc --passphrase-env DEMO_$${h^^}
+        done; done ;;
+      put)    call writer PUT "$${3:-node1}" "/secrets/$$1" --data-binary "$$2" ;;
+      get)    call reader GET "$${2:-node1}" "/secrets/$$1" ;;
+      delete) call writer DELETE "$${2:-node1}" "/secrets/$$1" ;;
+      seal)   for n in $$(nodes "$$1"); do echo "$$n: $$(sentinel-cli seal --node https://$$n:8443 --ca /pki/ca.crt $$(id admin) 2>&1)"; done ;;
+      fill)
+        ok=0; : > /root/written
+        for i in $$(seq "$${1:-200}"); do
+          for n in node1 node2 node3; do
+            c=$$(call writer PUT $$n "/secrets/fill-$$i" --data-binary "value-$$i" --max-time 5 -o /dev/null 2>/dev/null | grep -o '\[[0-9]*')
+            case "$$c" in '[2'*) echo $$i >> /root/written; ok=$$((ok + 1)); break ;; esac
+          done
+          printf '\r%s of %s writes acknowledged' $$ok $$i
+        done; echo ;;
+      check)
+        # Slowly: many reads in one second look like theft and seal the vault.
+        n=$${1:-node1}; bad=0; all=0
+        while read -r i; do
+          v=$$(call reader GET $$n "/secrets/fill-$$i" 2>/dev/null | head -1)
+          all=$$((all + 1)); [ "$$v" = "value-$$i" ] || { bad=$$((bad + 1)); echo; echo "fill-$$i: got '$$v'"; }
+          printf '\r%s checked on %s, %s missing or wrong' $$all $$n $$bad; sleep 0.2
+        done < /root/written; echo ;;
+      flood)
+        call writer PUT node1 /secrets/fill-1 --data-binary value-1 > /dev/null
+        echo "answers by status code (200 = secret handed out, 503 = locked):"
+        for i in $$(seq "$${1:-300}"); do echo "url = https://node1:8443/secrets/fill-1"; echo 'output = /dev/null'; done > /tmp/urls
+        curl -sS --no-progress-meter --parallel --parallel-immediate --parallel-max 20 --max-time 60 --cacert /pki/ca.crt $$(id reader) -w '%{http_code}\n' -K /tmp/urls | sort | uniq -c ;;
+      verify)
+        for n in $$(nodes "$$1"); do echo "$$n:"; sentinel-cli verify /logs/$$n/store.audit.jsonl --allow-torn-tail; done ;;
+      api)
+        if [ $$# -lt 4 ]; then echo "vault api admin|writer|reader METHOD NODE PATH [curl options]"; exit 2; fi
+        call "$$@" ;;
+      *) cat <<'EOF'
+      vault status                      each node: leader or follower, sealed or ready
+      vault unseal [NODE]               unseal one node, or all (two of three key shares)
+      vault put NAME VALUE [NODE]       store a secret
+      vault get NAME [NODE]             read it (from another node, if you like)
+      vault delete NAME [NODE]
+      vault seal [NODE]                 lock one node, or all
+      vault fill [COUNT]                write many secrets, and remember which were acknowledged
+      vault check [NODE]                are all of those still there, and right?
+      vault flood [COUNT]               read many at once, like a thief would
+      vault verify [NODE]               check the tamper-evident audit logs (in /logs, read-only)
+      vault api WHO METHOD NODE PATH    any request, as admin, writer or reader
+
+      NODE is node1, node2 or node3. The full tool is `sentinel-cli --help`.
+      EOF
+      ;;
+      esac

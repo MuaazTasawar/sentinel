@@ -21,6 +21,39 @@ tamper-evident audit log · statistical auto-seal · deterministic simulation te
 
 ---
 
+## See it running
+
+[![A stolen reader certificate sends 300 reads at once. After nine answers, all three nodes lock themselves.](docs/media/auto-seal.gif)](docs/media/walkthrough.mp4)
+
+A stolen reader certificate sends 300 reads at once. Nine are answered, then the vault locks itself on all three nodes.
+
+**[Watch the whole walkthrough](docs/media/walkthrough.mp4)** (1 min 52 s, no sound, captions in the picture): start, unseal, store and read a secret, kill the leader during writes, bring it back, a refused write, the thief, and an edited audit log.
+
+| In normal use | After the thief |
+|---|---|
+| ![Dashboard: vault unsealed, audit chain verified, a few reads per second](docs/media/dashboard-open.png) | ![Dashboard: vault sealed, a spike in the read rate, AUTO-SEAL in the audit events](docs/media/dashboard-locked.png) |
+
+<details>
+<summary>More screenshots: a killed leader, an edited audit log, a sealed node</summary>
+
+**The leader is killed while secrets are being written.** The other two nodes elect a new one and carry on. In this run 37 of 40 writes were acknowledged, and all 37 were there when read back from the restarted node.
+
+![node3 is not running, node2 is the new leader, writes continue](docs/media/leader-killed.png)
+
+**One word is changed in a copy of the audit log.** `sentinel-cli verify` names the entry.
+
+![sentinel-cli verify reports an integrity violation at index 54](docs/media/tamper-detected.png)
+
+**A node that has just started.** It is sealed until two of the three key holders have given their share.
+
+![Dashboard: vault sealed, no secrets can be read or written](docs/media/dashboard-sealed.png)
+
+</details>
+
+These are recordings of a real three-node cluster running v0.2.7 in Docker on one computer, with made-up secrets. Two waits in the video play at four times the speed and say so. The dashboard was opened with an administrator's certificate, which a small local proxy presented. To run the same cluster yourself, see [Quick Start](#quick-start).
+
+---
+
 ## Documentation
 
 | Read this | For |
@@ -124,6 +157,15 @@ Everything below is implemented and tested, and the cluster behaviour is also ex
 ---
 
 ## Quick Start
+
+**Try it.** With Docker and a copy of this repository, this starts the three-node cluster from the video. It opens no ports, and its passphrases are public, so use made-up secrets only.
+
+```bash
+cd deploy/try
+docker compose up -d --build
+docker compose exec client bash        # then type: vault
+docker compose down -v --rmi all       # removes everything again
+```
 
 **Use a release.** Binaries for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon) are attached to each [release](https://github.com/MuaazTasawar/sentinel/releases/latest), signed and with SHA-256 checksums. [How to download and check one](docs/getting-started.md#or-use-a-prebuilt-release).
 
