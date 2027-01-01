@@ -40,6 +40,7 @@ sentinel/
 ├── README.md                     # overview, status, quick start
 ├── LICENSE                       # MIT
 ├── docs/                         # the full documentation, one file per topic (docs/README.md is the index)
+├── deploy/try/                   # compose.yaml: a throw-away 3-node cluster to try out, from the released image
 ├── deploy/docker/                # Dockerfile (node + CLI; production and test images) and compose.yml: a 3-node cluster in containers (§11.7)
 ├── scripts/
 │   ├── check-test-count.sh       # CI: the documented test total must match cargo test (§11.1)
